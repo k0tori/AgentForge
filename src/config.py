@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     TOKEN_BUDGET: int = 150_000
     TIMEOUT_SECONDS: int = 300
 
+    # Replan: how many times a stalled Generator may send the task back to the
+    # Planner.  A replan resets retry_count, so the worst-case number of
+    # Generator attempts is (MAX_REPLANS + 1) * (MAX_SPRINT_RETRIES + 1).
+    # Keep this at 1 unless you are prepared to pay for that worst case.
+    MAX_REPLANS: int = 1
+
     # API Security (empty means no auth required in dev)
     API_KEY: str = ""
 

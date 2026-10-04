@@ -53,6 +53,11 @@ class AgentState(TypedDict, total=False):
     current_sprint: int  # Current sprint number
     final_verdict: str | None  # Sprint-level verdict (report only, not routing)
     sensor_target: str  # Path sensors actually tested (auditable evidence)
+    loop_stop_reason: str  # Why the Generator's tool loop ended (diagnostic, not routing)
+    writes_completed: int  # Successful write_file calls in the last attempt
+    generator_stuck: bool  # True when the last attempt produced 0 file writes
+    replan_count: int  # How many times the task was sent back to the Planner
+    replan_reason: str | None  # Why the Planner was asked to re-plan
     error: str | None  # Error message if task failed
     cost_tracker: object  # CostTracker instance (typed as object to avoid circular import)
     cost_breakdown: dict  # Serialized per-role cost breakdown for API response

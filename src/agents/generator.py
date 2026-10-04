@@ -78,11 +78,25 @@ class GeneratorAgent(BaseAgent):
         tool_calls_log: list[dict] = []
         iteration = 0
 
-        # Reset token baseline so the budget measures THIS loop's consumption,
-        # not the cumulative total across all agents sharing the same LLMClient.
-        self.loop_controller.reset_token_baseline(self.llm.total_tokens_used)
+        # Reset ALL per-attempt state: budgets, repeat counts and the timeout clock
+        # must measure THIS attempt.  Carrying repeat counts across retries is what
+        # made the Generator unable to even read the files it had to fix (缺陷 14).
+        self.loop_controller.reset_for_new_loop(self.llm.total_tokens_used)
+        stop_reason = "iteration_budget"
 
-        while self.loop_controller.can_continue(iteration, self.llm.total_tokens_used):
+        while True:
+            # Check the three budgets separately so the stop reason is recorded
+            # rather than silently ending the loop with no explanation.
+            if not self.loop_controller.check_iteration_budget(iteration):
+                stop_reason = "iteration_budget"
+                break
+            if not self.loop_controller.check_token_budget(self.llm.total_tokens_used):
+                stop_reason = "token_budget"
+                break
+            if not self.loop_controller.check_timeout():
+                stop_reason = "timeout"
+                break
+
             iteration += 1
 
             # Call LLM with tools
@@ -99,6 +113,7 @@ class GeneratorAgent(BaseAgent):
                     "result": summary[:self.MAX_SUMMARY_CHARS],
                     "timestamp": time.time(),
                 })
+                stop_reason = "final_response"
                 break
 
             # Execute each tool call
@@ -107,6 +122,7 @@ class GeneratorAgent(BaseAgent):
                 tool_name = tc["name"]
                 tool_args = dict(tc["args"])  # copy to avoid mutating the original
                 result_str = ""
+                blocked = False
 
                 # Resolve relative paths against sprint workspace so that
                 # pre_write_hook sees the correct absolute path and tools
@@ -115,14 +131,9 @@ class GeneratorAgent(BaseAgent):
 
                 # Check for repeated actions
                 action_hash = LoopController.hash_action(tool_name, tool_args)
-                if self.loop_controller.should_force_strategy_change(action_hash):
-                    result_str = "BLOCKED: Action repeated too many times. Try a different approach."
-                    tool_calls_log.append({
-                        "tool_name": tool_name,
-                        "args": tool_args,
-                        "result": result_str,
-                        "timestamp": time.time(),
-                    })
+                if self.loop_controller.should_force_strategy_change(action_hash, tool_name):
+                    result_str = self._blocked_message(tool_name, tool_args)
+                    blocked = True
                 elif tool_name == "write_file":
                     # Safety check for write_file
                     hook_result = pre_write_hook(
@@ -132,30 +143,26 @@ class GeneratorAgent(BaseAgent):
                     )
                     if hook_result.exit_code != 0:
                         result_str = f"BLOCKED: {hook_result.reason}"
-                        tool_calls_log.append({
-                            "tool_name": tool_name,
-                            "args": tool_args,
-                            "result": result_str,
-                            "timestamp": time.time(),
-                        })
+                        blocked = True
                     else:
                         self.loop_controller.record_action(action_hash)
                         result_str = await self._execute_tool(tool_name, tool_args)
-                        tool_calls_log.append({
-                            "tool_name": tool_name,
-                            "args": tool_args,
-                            "result": result_str,
-                            "timestamp": time.time(),
-                        })
+                        self.loop_controller.register_write()
                 else:
                     self.loop_controller.record_action(action_hash)
                     result_str = await self._execute_tool(tool_name, tool_args)
-                    tool_calls_log.append({
-                        "tool_name": tool_name,
-                        "args": tool_args,
-                        "result": result_str,
-                        "timestamp": time.time(),
-                    })
+
+                if blocked:
+                    self.loop_controller.register_block()
+                else:
+                    self.loop_controller.register_progress()
+
+                tool_calls_log.append({
+                    "tool_name": tool_name,
+                    "args": tool_args,
+                    "result": result_str,
+                    "timestamp": time.time(),
+                })
 
                 # Always respond with ToolMessage for each tool_call_id
                 messages.append(ToolMessage(
@@ -163,15 +170,60 @@ class GeneratorAgent(BaseAgent):
                     tool_call_id=tc["id"],
                 ))
 
+            # Stalled loop: nothing but blocked calls.  Stop early instead of
+            # burning the remaining budget producing nothing — the graph can then
+            # replan rather than repeat an attempt that is provably not working.
+            if self.loop_controller.is_stuck():
+                stop_reason = "stuck"
+                tool_calls_log.append({
+                    "tool_name": "loop_aborted",
+                    "args": {},
+                    "result": (
+                        f"Loop aborted after {self.loop_controller.consecutive_blocks} "
+                        "consecutive blocked tool calls with no progress. "
+                        "Remaining budget was deliberately not spent."
+                    ),
+                    "timestamp": time.time(),
+                })
+                break
+
         # Compute code_diff from sprint workspace
         code_diff = self._compute_diff(sprint_workspace, codebase_path)
+
+        writes_completed = self.loop_controller.writes_completed
 
         return {
             **state,
             "sprint_workspace": sprint_workspace,
             "code_diff": code_diff,
-            "execution_trace": tool_calls_log,
+            # Accumulate across attempts instead of overwriting: with 4 attempts
+            # only the last one survived, which made retries impossible to
+            # diagnose (缺陷 13).  The Evaluator never sees this field.
+            "execution_trace": list(state.get("execution_trace") or []) + tool_calls_log,
+            "loop_stop_reason": stop_reason,
+            "writes_completed": writes_completed,
+            # 0 writes means this attempt changed nothing at all, so retrying the
+            # same way cannot help.  Mechanism signal, not a quality score.
+            "generator_stuck": writes_completed == 0,
         }
+
+    def _blocked_message(self, tool_name: str, tool_args: dict) -> str:
+        """Build an actionable BLOCKED message.
+
+        A bare "try something else" gives the model nothing to act on — in the
+        2026-10-04 runs it simply repeated the identical call and got the
+        identical string back, until the budget ran out (缺陷 2 / 缺陷 14).
+        """
+        target = tool_args.get("path") or tool_args.get("pattern") or ""
+        return (
+            f"BLOCKED: you already called {tool_name}({target}) "
+            f"{self.loop_controller.repeat_threshold} times in this attempt. "
+            "Calling it again returns this same message. Pick one: "
+            "(a) if you already know the change, call write_file now; "
+            "(b) inspect a DIFFERENT file; "
+            "(c) if the contract cannot be satisfied, reply with a final message "
+            "explaining exactly what is blocking you."
+        )
 
     def _create_sprint_workspace(self, state: AgentState) -> str:
         """Create a seeded sprint workspace by copying existing codebase.

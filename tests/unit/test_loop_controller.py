@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from src.harness.loop.controller import LoopController
 
 
@@ -44,3 +46,83 @@ def test_hash_action_different_args():
     h1 = LoopController.hash_action("read_file", {"path": "/foo"})
     h2 = LoopController.hash_action("read_file", {"path": "/bar"})
     assert h1 != h2
+
+
+# ---------------------------------------------------------------------------
+# Retry-recovery work (docs/gap-closure-plan-2026-10-04.md, 缺陷 3 / 14)
+# ---------------------------------------------------------------------------
+
+
+def test_reset_for_new_loop_clears_repeat_counts():
+    """Repeat counts must not leak across retries.
+
+    Otherwise a read that was legitimate in attempt 1 is permanently blocked by
+    attempt 3, and the Generator loses the ability to inspect the code it is
+    supposed to fix (缺陷 14).
+    """
+    ctrl = LoopController(repeat_threshold=3)
+    action_hash = "abc123"
+    for _ in range(3):
+        ctrl.record_action(action_hash)
+    assert ctrl.should_force_strategy_change(action_hash) is True
+
+    ctrl.reset_for_new_loop(current_tokens=5000)
+
+    assert ctrl.should_force_strategy_change(action_hash) is False
+    assert ctrl.seen_actions == set()
+
+
+def test_reset_for_new_loop_rebases_timeout_clock():
+    """The timeout must measure the current attempt, not the age of the agent (缺陷 3)."""
+    ctrl = LoopController(timeout_seconds=30)
+    # Simulate an agent object built long before this attempt started
+    ctrl._start_time = time.time() - 100
+    assert ctrl.check_timeout() is False
+
+    ctrl.reset_for_new_loop()
+    assert ctrl.check_timeout() is True
+
+
+def test_write_file_is_never_blocked():
+    """Blocking a write guarantees zero progress, which is worse than a redundant write."""
+    ctrl = LoopController(repeat_threshold=3)
+    action_hash = LoopController.hash_action("write_file", {"path": "/w/x.py"})
+
+    for _ in range(10):
+        ctrl.record_action(action_hash)
+
+    assert ctrl.should_force_strategy_change(action_hash, "write_file") is False
+    # reads are still subject to repeat detection
+    read_hash = LoopController.hash_action("read_file", {"path": "/w/x.py"})
+    for _ in range(3):
+        ctrl.record_action(read_hash)
+    assert ctrl.should_force_strategy_change(read_hash, "read_file") is True
+
+
+def test_stuck_detection_resets_on_progress():
+    """Consecutive blocks mark the loop as stalled; any real work clears it."""
+    ctrl = LoopController(stuck_block_threshold=3)
+
+    assert ctrl.is_stuck() is False
+    ctrl.register_block()
+    ctrl.register_block()
+    assert ctrl.is_stuck() is False
+    ctrl.register_block()
+    assert ctrl.is_stuck() is True
+    assert ctrl.consecutive_blocks == 3
+
+    ctrl.register_progress()
+    assert ctrl.is_stuck() is False
+    assert ctrl.consecutive_blocks == 0
+
+
+def test_writes_completed_counts_only_successful_writes():
+    """writes_completed is the evidence used to decide 'this attempt changed nothing'."""
+    ctrl = LoopController()
+    assert ctrl.writes_completed == 0
+    ctrl.register_write()
+    ctrl.register_write()
+    assert ctrl.writes_completed == 2
+
+    ctrl.reset_for_new_loop()
+    assert ctrl.writes_completed == 0

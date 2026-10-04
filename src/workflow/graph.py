@@ -19,7 +19,7 @@ from src.agents.planner import PlannerAgent
 from src.harness.observability.cost import CostTracker  # noqa: I001
 from src.harness.workspace import SprintWorkspace
 from src.llm.client import LLMClient
-from src.workflow.edges import handle_escalation, route_after_evaluate
+from src.workflow.edges import handle_escalation, handle_replan, route_after_evaluate
 from src.workflow.state import AgentState
 
 logger = logging.getLogger(__name__)
@@ -41,12 +41,14 @@ def _route_and_cleanup(state: AgentState) -> str:
             workspace.path = type(workspace.path)(sprint_workspace)
             workspace.merge()
             logger.info("Sprint %d PASSED — workspace merged", sprint)
-        elif route == "escalate":
-            # Max retries exceeded: discard workspace
+        elif route in ("escalate", "replan"):
+            # escalate: max retries exceeded — give up.
+            # replan:  the approach was wrong, so the partial code is worthless;
+            #          start the next attempt from a clean seed.
             workspace = SprintWorkspace(codebase_path, task_id, sprint)
             workspace.path = type(workspace.path)(sprint_workspace)
             workspace.discard()
-            logger.info("Sprint %d ESCALATED — workspace discarded", sprint)
+            logger.info("Sprint %d %s — workspace discarded", sprint, route.upper())
         # route == "generate": keep workspace for next iteration
 
     return route
@@ -70,6 +72,7 @@ def build_graph() -> StateGraph:
     graph.add_node("generate", generator.safe_execute)
     graph.add_node("evaluate", evaluator.safe_execute)
     graph.add_node("escalate", handle_escalation)
+    graph.add_node("replan", handle_replan)
 
     # Add edges
     graph.set_entry_point("plan")
@@ -83,10 +86,13 @@ def build_graph() -> StateGraph:
         {
             "end": END,
             "generate": "generate",
+            "replan": "replan",
             "escalate": "escalate",
         },
     )
 
+    # Replan sends the task back to the Planner with a new approach.
+    graph.add_edge("replan", "plan")
     graph.add_edge("escalate", END)
 
     return graph
@@ -132,6 +138,11 @@ async def run_task(request: str, codebase_path: str, task_id: str = "") -> Agent
         "sprint_workspace": "",
         "current_sprint": 1,
         "final_verdict": None,
+        "loop_stop_reason": "",
+        "writes_completed": 0,
+        "generator_stuck": False,
+        "replan_count": 0,
+        "replan_reason": None,
         "error": None,
         "cost_tracker": cost_tracker,
     }

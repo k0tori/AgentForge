@@ -34,7 +34,18 @@ class FreshContextEvaluator:
 
         This is a safety check for testing — not called in production flow.
         """
-        forbidden_keys = {"execution_trace", "eval_feedback", "retry_count"}
+        forbidden_keys = {
+            "execution_trace",
+            "eval_feedback",
+            "retry_count",
+            # Generator-internal diagnostics added for the retry-recovery work.
+            # They describe HOW the Generator behaved, which is exactly the kind
+            # of context the Evaluator must not be biased by.
+            "loop_stop_reason",
+            "writes_completed",
+            "generator_stuck",
+            "replan_reason",
+        }
         input_dict = eval_input.__dict__
         for key in forbidden_keys:
             if key in input_dict:
