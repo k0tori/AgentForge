@@ -58,6 +58,13 @@ async def _run(codebase: str, intent: str, task_id: str) -> dict:
             "retry_count": state.get("retry_count"),
             "current_sprint": state.get("current_sprint"),
             "error": state.get("error"),
+            # Loop diagnostics (added with the retry-recovery work)
+            "loop_stop_reason": state.get("loop_stop_reason"),
+            "writes_completed": state.get("writes_completed"),
+            "generator_stuck": state.get("generator_stuck"),
+            "replan_count": state.get("replan_count"),
+            "replan_reason": state.get("replan_reason"),
+            "execution_trace_len": len(state.get("execution_trace") or []),
         },
         "sprint_contract": state.get("sprint_contract"),
         "eval_feedback": state.get("eval_feedback"),
@@ -106,11 +113,16 @@ def main() -> int:
 
     outcome = payload["outcome"]
     print("")
-    print(f"final_verdict = {outcome['final_verdict']}")
-    print(f"retry_count   = {outcome['retry_count']}")
-    print(f"error         = {outcome['error']}")
-    print(f"cost          = {payload['cost_breakdown']}")
-    print(f"written       = {out}")
+    print(f"final_verdict   = {outcome['final_verdict']}")
+    print(f"retry_count     = {outcome['retry_count']}")
+    print(f"replan_count    = {outcome['replan_count']}")
+    print(f"loop_stop_reason= {outcome['loop_stop_reason']}")
+    print(f"writes_completed= {outcome['writes_completed']}")
+    print(f"generator_stuck = {outcome['generator_stuck']}")
+    print(f"trace_entries   = {outcome['execution_trace_len']}")
+    print(f"error           = {outcome['error']}")
+    print(f"cost            = {payload['cost_breakdown']}")
+    print(f"written         = {out}")
     return 0
 
 

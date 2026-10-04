@@ -37,7 +37,11 @@
 | 2026-10-04 | 第 8 节「验证装置」三项素材全缺：无棘轮日志、无 contract 快照、安全演示从未执行 | Guide | 建立本文件；补 contract 快照与安全演示记录 | `docs/validation/` |
 | 2026-10-04 | **缺陷 12：Evaluator 看到的 `code_diff` 被截断到 8000 字符**，于是把"我看不到"表述成"文件不存在"，污染 c1/c6/c8 三条判定 | Guide | 见「待加固」——归入批次 3 | `docs/validation/contract-snapshot-demo.md` |
 | 2026-10-04 | **缺陷 13：`execution_trace` 覆盖而非累积**（`generator.py:173`），4 次尝试只剩最后一次，trace 无法复盘 | Guide | 见「待加固」——归入批次 3 | `docs/validation/security-demo.md` |
-| 2026-10-04 | **缺陷 14：Generator 在 retry 时陷入只读死循环**，33 次工具调用里 0 个 `write_file`，3 次重试全部空转 → demo 在当前模型下不可复现 | Guide | 见「待加固」——提升为批次 4 首要任务 | `docs/validation/security-demo.md` |
+| 2026-10-04 | **缺陷 14：Generator 在 retry 时陷入只读死循环**，33 次工具调用里 0 个 `write_file`，3 次重试全部空转 → demo 在当前模型下不可复现 | **Hook + Guide** | `LoopController.reset_for_new_loop()` 让每次尝试独立（重复计数不再跨 retry 累积，这正是死锁根因）；`write_file` 加入 `NEVER_BLOCK_TOOLS`（屏蔽写等于保证零进展）；卡死即早停并记录 `loop_stop_reason`；新增 `replan` 边：卡死不再盲目重试，而是回退 Planner 换方案 | `docs/validation/retry-recovery-fix.md` |
+| 2026-10-04 | **缺陷 2：`BLOCKED` 只返回一句文本，无强制力**（2026-10-04 首次拿到实证） | Hook | `GeneratorAgent._blocked_message()` 改为带具体工具名与三条明确出路（立刻写 / 换文件 / 如实报告被什么卡住） | 同上 |
+| 2026-10-04 | **缺陷 3：`LoopController` 状态跨 Sprint/retry 累积**（超时时钟从 agent 构造时起算，不是本次尝试） | Hook | `reset_for_new_loop()` 同时重置超时时钟与 token 基线 | 同上 |
+| 2026-10-04 | **缺陷 13：`execution_trace` 覆盖而非累积**，4 次尝试只剩最后一次，无法复盘 | Guide | 改为 `state.get("execution_trace") + tool_calls_log` 累积；`fresh_context.py` 的 `forbidden_keys` 同步加入新增的 Generator 内部诊断字段，确保它们绝不进入 Evaluator 视野 | 同上 |
+| 2026-10-04 | **缺陷 15：合同缺"代码能不能跑"这条标准 → 虚假 PASS** —— Planner 产出的 10 条全是结构存在性检查，Evaluator 逐条判 PASS，一份 `ImportError` 的代码被 merge | **Guide + Sensor** | Planner 侧新增 `MANDATORY_CRITERIA` 闸门：合同必须包含"测试通过"与"应用可导入"两条，且不占用 LLM 的 10 条配额；Evaluator 侧的 Sensor 摘要补上 `exit_code`，并在非 0/1 退出码时显式警告"0 failed 不等于成功"（收集错误时 pytest 返回 `0 passed / 0 failed / exit 4`，旧摘要读起来像"没有失败"） | `docs/validation/retry-recovery-fix.md` |
 
 ---
 
@@ -50,16 +54,18 @@
 |---|---|---|
 | 缺陷 9：PG 6 张表不存在 | 未修 | 批次 2 |
 | 缺陷 1：多 Sprint 推进未实现 | 未修 | 批次 4 |
-| 缺陷 2：重复检测触发后无强制力 | 未修 | 批次 4（Replan 边） |
-| 缺陷 3：LoopController 状态跨 Sprint 累积 | 未修 | 批次 4 |
+| 缺陷 2：重复检测触发后无强制力 | **已修** | — |
+| 缺陷 3：LoopController 状态跨 Sprint 累积 | **已修** | — |
 | 缺陷 4：`RepeatDetector` 死代码 | 未修 | 批次 4 |
 | 缺陷 5：`TraceCollector` 未接入主链路 | 未修 | 批次 3 |
 | 缺陷 6：RAG 工具注册但从未被调用 | 未修 | 批次 5 |
 | 缺陷 7：`run_tests`/`run_lint` 的 `readOnlyHint` 不准 | 未修 | 批次 4 |
 | 缺陷 8：Rule of Two 未接入注册链路 | 未修 | 批次 4 |
-| **缺陷 12：Evaluator 的 code_diff 被截断 → 假阴性** | 未修 | 批次 3 |
-| **缺陷 13：`execution_trace` 覆盖而非累积** | 未修 | 批次 3 |
-| **缺陷 14：Generator retry 只读死循环，demo 不可复现** | 未修 | **批次 4（最高优先）** |
+| 缺陷 12：Evaluator 的 code_diff 被截断 → 假阴性 | 未修 | 批次 3 |
+| 缺陷 13：`execution_trace` 覆盖而非累积 | **已修** | — |
+| 缺陷 14：Generator retry 只读死循环，demo 不可复现 | **已修** | — |
+| 缺陷 15：合同缺"能不能跑"的标准 → 虚假 PASS | **已修** | — |
+| Generator 效率：单次尝试读 27 次、只写 7 次，10 个 iteration 用尽时刚拿到 ImportError 就退出了 | 未修（观察） | 待定 |
 | `ragas.py` / `calibration.py` / `replay.py` 三个 stub | 未实现 | 批次 3 / 批次 6 |
 
 ---

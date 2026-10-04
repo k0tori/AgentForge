@@ -293,3 +293,56 @@ Generator 烧掉 416k / 320k token 后交出一个写了一半的文件集，重
 
 理由：批次 6 的消融实验（项目的"封神证据"）需要一个能跑通的任务做基线。
 **在 demo 不可复现的前提下跑消融实验，只会得到"N 次全失败"的结论。**
+
+---
+
+## 12. 批次 4-prime 完成，并找到 demo 不可复现的真正原因
+
+批次 4-prime（Generator retry 恢复机制）已完成，缺陷 2 / 3 / 13 / 14 + 新增缺陷 15 全部修复。
+新增 23 个测试，全量 **121 passed, 3 xfailed**。完整记录见 `docs/validation/retry-recovery-fix.md`。
+
+### 修复有效（有实测对比）
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| 最后一次尝试的写入数 | **0** | **7** |
+| retry_count | 3 | **0** |
+| 成本 | ¥0.4844 | **¥0.1792**（降 63%） |
+| 耗时 | ~5 min | **1m22s**（降 84%） |
+
+### 但真正卡住 demo 的是缺陷 1，不是 Generator 能力
+
+第三次验证运行暴露了决定性证据。那次的 Plan 有 **5 个 Sprint**，而 Generator 只执行 Sprint 1：
+
+- 它**正确完成了 Sprint 1**（c1~c4 全部 PASS：模型 / 字段 / 关联表 / Note relationship）
+- 然后读了 4 次尝试、77 次 `read_file`，因为合同里 c5~c10 仍是 FAIL，
+  而它**没有办法在 Sprint 1 的范围内满足它们**
+- 合同是**全局**的（覆盖全部 5 个 Sprint），执行是**单个 Sprint** 的 —— 两者不一致
+
+对照：另一次运行里 Planner 恰好只拆出 1 个 Sprint，Generator 一次就写出全部 7 个文件并通过。
+**所以能不能跑通取决于 Plan 拆成几段，这是概率问题，不是模型能力问题。**
+
+### 缺陷 15（新，P0，已修）：合同完备性不能交给 LLM
+
+那次"通过"的运行里，Planner 产出的 10 条标准全是**结构存在性检查**
+（"文件存在"、"类被声明"），没有一条要求代码能跑。Evaluator 逐条判 PASS，
+一份 `ImportError` 的代码被 merge 进 codebase。
+
+**Default-FAIL 保证"每条列出的标准初始为 FAIL"，但保证不了"清单是完整的"。**
+修法：Planner 侧新增 `MANDATORY_CRITERIA` 闸门（"测试通过" + "应用可导入"，不占用 LLM 的 10 条配额）；
+Evaluator 侧的 Sensor 摘要补上 `exit_code` 并在非 0/1 时显式警告 ——
+收集错误时 pytest 返回 `0 passed / 0 failed / exit 4`，旧摘要读起来像"没有失败"。
+
+### 修订后的推进顺序
+
+```
+批次 0 ✅ → 批次 1 ✅ → 批次 4-prime ✅（缺陷 2/3/13/14/15）
+      ↓
+批次 4b：缺陷 1（多 Sprint 推进）+ 合同按 Sprint 分片   ← demo 能否复现的真正前置条件
+      ↓
+批次 2 → 批次 3 → 批次 5 → 批次 6
+```
+
+**不建议再调 `MAX_ITERATIONS` 或换模型来"修" demo。** 证据指向的是架构缺口：
+Planner 会（合理地）把任务拆成多个 Sprint，而执行层只能跑第一个。
+把合同按 Sprint 分片 + 实现 `current_sprint` 递增，才是让 demo 稳定复现的正确修法。
