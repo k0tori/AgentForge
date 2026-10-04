@@ -59,7 +59,7 @@ E501 超长行多半是 mock 的长 JSON 字符串，可用字符串拼接或 `n
 
 ---
 
-## 批次 2：PostgreSQL 持久化落地（2-3 天，P0 结构性缺口）
+## 批次 2：PostgreSQL 持久化落地（2-3 天，P0 结构性缺口）✅ 已完成，见第 16 节
 
 **目标**：把第 6 节从"抽象声称"救回"具体落点"。这是后续 replay / trace 端点 / 消融实验的前置依赖。
 
@@ -518,3 +518,83 @@ generator_stuck = True / writes_completed = 0
 
 demo 已跑通，具备做批次 6（消融实验）的前提。但先补零成本的批次 2（PostgreSQL 持久化，
 缺陷 9）更划算 —— 它是审计里唯一的 P0 结构性缺口，且不需要 API 花费。
+
+---
+
+## 16. 批次 2 完成：PostgreSQL 持久化落地（2026-10-04）
+
+完整记录（含四条验收的实际输出）见 `docs/validation/postgres-persistence.md`。
+原始数据：`docs/validation/runs/postgres-persistence-2026-10-04.json`。
+
+### 交付
+
+| # | 任务 | 落点 |
+|---|---|---|
+| 2.1 | 6 张表的 SQLModel 模型 | **新建** `src/storage/models.py` |
+| 2.2 | 仓储层 | **新建** `src/storage/repositories.py` |
+| 2.3 | 接入主链路（旁路、不阻塞） | **新建** `src/storage/persistence.py`；`graph.py` 节点包装；`task_manager.py` 双写 |
+| 2.4 | 两个只读端点 | `src/api/routes/tasks.py`：`GET /{id}/trace`、`GET /{id}/eval` |
+| 2.5 | 防盲区测试 | `tests/unit/test_storage_models.py` 等 4 个新测试文件 + 1 个 PG 集成测试 |
+
+### 四条验收全部通过（实际输出见验证文档）
+
+1. `init_db()` 建表 → metadata 含 6 张表
+2. `psql -c '\dt'` → 6 行；列类型确认为 `jsonb` / `timestamp with time zone` / `uuid`，
+   `contracts.status` 的默认值是 `'FAIL'::character varying`
+3. 跑一次真实任务 → 9 分 45 秒 / ¥1.0407 / 908,960 tokens
+4. `SELECT count(*) FROM traces` → **1**（sprints 4 / contracts 23 / evaluations 7）
+
+### 值得记下的几个决策
+
+- **缺陷 9 的根因被钉成子进程测试**：`create_all` 在空 registry 上是合法调用 ——
+  成功、无日志、建 0 张表。所以防盲区测试必须在**子进程**里只 `import src.storage.database`，
+  再断言 metadata 恰好 6 张表。
+- **JSONB 用 `sa.JSON().with_variant(postgresql.JSONB, "postgresql")`**：裸 `dict` 会静默
+  退化成 `JSON`。加变体之后同一套模型也能在 SQLite 上建表，**仓储层因此可以在内存 SQLite
+  上单测**，不需要活的 PG。测试是**编译 PG 方言 DDL 断言里面写着 `JSONB`**，不是读源码。
+- **Default-FAIL 落到数据库层**：`server_default="'FAIL'"` 让手写的 INSERT 也拿不到
+  乐观默认值。PG 集成测试里有一条**绕过 ORM 直接 INSERT** 来验证。
+- **持久化是旁路**：仓储层照常抛（保持诚实、可单测），门面把每步包进 try/except，
+  数据库故障只记日志。开关动态读，同一步骤只警告一次。
+- **幂等性**：`ensure_task`（API 与 `run_task` 都会创建同一个 task）、
+  `save_sprint` 按 `(task_id, sprint_number)` upsert（replan 会重跑同一编号）、
+  `replace_sprint_contract` 先删后插（重试会重新评估同一 sprint）。
+
+### 这次真实运行暴露了一个**新缺陷：Evaluator 的因果归因会错，而且错得很自信**
+
+运行 FAIL 在 Sprint 3（多对多）。把 sprint 3 的产物从 trace 还原出来实跑后发现：
+
+```
+configure_mappers() OK          # 多对多实现是正确的
+```
+
+四个失败**全部**是 Generator 自己写的测试里的 bug：子串匹配被解释性注释误伤、
+把 `RelationshipProperty` 对象集合和字符串比较、在 SQLAlchemy 原生 `AsyncSession` 上调
+`exec()`。而 Evaluator 把它归因为"多对多的核心失败"，并点名 "prime suspect 是
+`tag.py` 里的 `list["Note"]`"（实测手写字符串注解完全可用），Generator 据此把剩余预算
+全花在排查一个不存在的 mapper 问题上。
+
+**触发链条里有一环是本文档自己埋的**：`toy-repo/CONVENTIONS.md` §8 原本写着
+"这两条有可执行检查：`tests/unit/test_toy_repo_conventions.py`" —— 那其实是
+**AgentForge 仓库**的测试，但 CONVENTIONS.md 是 Generator 读的项目规范，
+于是它在自己的工作区里创建了这个文件并写了 4 个坏断言。已修正规范并注明这个坑。
+
+**结论**：判定没问题（交付物含测试，测试坏了就是交付物坏了），
+**缺的是归因能力** —— 归入批次 3（trace 结构化 / replay）一起考虑。
+
+### 修订后的推进顺序
+
+批次 0 ✅ → 批次 1 ✅ → 批次 4-prime ✅ → 批次 4b ✅ → 批次 4c ✅ →
+方案 A ✅ → **批次 2 ✅（缺陷 9）**
+
+剩余：批次 3（trace 结构化 + replay + **归因能力**）、批次 4（缺陷 4/7/8）、
+批次 5（RAG 二选一）、批次 6（消融实验）。
+
+### 测试
+
+非集成全量 **250 passed / 3 xfailed**（本批开始时 162），
+另加 **3 个对真实 PostgreSQL 的集成测试**。
+
+### 成本
+
+本批次一次真实端到端运行 **¥1.0407**；其余验证（PG 集成测试、端点实测）零成本。

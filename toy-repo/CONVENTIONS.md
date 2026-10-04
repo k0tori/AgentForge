@@ -126,6 +126,25 @@ InvalidRequestError: ... expression "relationship('list[Tag]')" seems to be usin
 a generic class as the argument to relationship()
 ```
 
+注意：**手写字符串注解是另一回事，它是可用的。**
+
+```python
+tags: list["Tag"] = Relationship(link_model=NoteTagLink)   # ✓ 可以
+```
+
+SQLAlchemy 会按类名在 mapper registry 里解析这个字符串。2026-10-04 实测：
+同模块与跨模块的手写字符串注解都能通过 `configure_mappers()`。
+**看起来等价，实际不等价** —— 失败的是未来注解，不是字符串本身。
+所以不要用"手写字符串"来规避本条规定，那没有必要，也没有用。
+
+如果要检查这条约定，**请解析 AST，不要对源码做子串匹配**。注释里出现这句话
+（比如解释本约定的注释）会让子串匹配误报 —— 2026-10-04 的一次运行里，
+Generator 正因为这个写出了永远失败的断言：
+
+```python
+assert "from __future__ import annotations" not in source   # ✗ 会被注释误伤
+```
+
 ### 8.3 为什么这两条这么严格
 
 mapper 配置是**全局**的：任何一处失败，`configure_mappers()` 会对所有 mapper 抛错，
@@ -135,5 +154,11 @@ mapper 配置是**全局**的：任何一处失败，`configure_mappers()` 会�
 `sa_relationship_kwargs`（例如 `{"lazy": "selectin"}`）与上述正确写法**兼容**，
 用不用它不影响能否配置成功。
 
-> 这两条有**可执行检查**：`tests/unit/test_toy_repo_conventions.py`。
-> 换依赖版本时若该测试失败，说明本节约定已过期，需要连同测试一起修订。
+> 这两条有**可执行检查**，但它是 **AgentForge 仓库自身**的检查
+> （`AgentForge/tests/unit/test_toy_repo_conventions.py`），**不属于本仓库**。
+> 本仓库**不需要、也不应该创建同名文件** —— 2026-10-04 的一次真实运行里，
+> Generator 读到这句话后在本仓库里建了这个文件，写了 4 个有 bug 的断言，
+> 于是"测试必须通过"这条强制标准失败，整个 Sprint 被判 FAIL，
+> 而真正的多对多实现其实是正确的。详见 `docs/validation/postgres-persistence.md`。
+>
+> 换依赖版本时若该检查失败，说明本节约定已过期，需要连同检查一起修订。

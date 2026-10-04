@@ -47,6 +47,8 @@
 | 2026-10-04 | **缺陷 16：replan 在已 merge 的 codebase 上重跑** —— 前面几个 Sprint 已 merge 成检查点，replan 却把 `current_sprint` 倒回 1，于是 Sprint 1 重写内容完全相同的文件 → diff 为空 → Evaluator 无证据 → Default-FAIL 卡死 | **Hook + Guide** | ① `SprintWorkspace` 增加**任务起点快照**：首次生成前拍下 codebase，replan 时 `restore_origin()` 回滚（新增文件删除、修改文件还原、`.git` 等忽略路径绝不触碰）；② Evaluator 的输入增加 `=== CURRENT FILES ===` 当前状态区块（文件清单始终完整、正文按文件省略并标注），并在 prompt 里写明"diff 为空不等于未实现" | `docs/validation/defect16-fix.md` |
 | 2026-10-04 | **多对多关系的库写法陷阱导致整套测试一起红** —— Generator 用 Core `Table` 作 `link_model`，sqlmodel 0.0.47 下直接抛 `TypeError`；更关键的是 `CONVENTIONS.md` 第 6 条**强制**要求所有模块用 `from __future__ import annotations`，而它会让 mapper 配置失败 → **项目自己的强制规范与自己的 demo 任务互斥**。Generator 自己写了 `test_debug_mappers.py` 排查也没找到 | **Guide + Sensor** | `CONVENTIONS.md` 第 6 条加模型模块例外，新增第 8 节完整记录 ORM 惯用法（链接表必须是 `SQLModel` 类、声明 `Relationship` 的模块不用未来注解、以及"为什么 mapper 失败会拖垮整套测试"）；新增 `tests/unit/test_toy_repo_conventions.py` 把两条规则钉成**可执行检查**（失败变体放子进程跑，避免污染全局 registry） | `docs/validation/demo-passed.md` |
 | 2026-10-04 | **Sensor 只返回计数，反馈不可执行** —— Evaluator 写道"20 passed, 1 failed … I could not obtain per-test output to pin the exact node id"。它已猜对问题所在，却拿不到用例名；而 `run_tests` 本来就跑了 `pytest -v`，失败用例名就在输出里，只是被丢掉了 | Sensor | `run_tests` 新增 `failed_tests` 字段（从 `FAILED <nodeid>` / `ERROR <nodeid>` 解析、去重、上限 20）；`_format_sensor_info` 把失败用例名列进 Evaluator 输入 | `tests/unit/test_test_ops_parsing.py` |
+| 2026-10-04 | **缺陷 9（P0）：PostgreSQL 持久化层是空壳** —— 无任何 SQLModel 表模型类，`init_db()` 的 `create_all` 在空 registry 上是**合法调用**（成功、无日志、建 0 张表），任务状态只活在内存 `TaskManager` 里 | **Guide + Sensor** | 新建 `src/storage/models.py`（设计文档 12.1 的 6 张表）、`repositories.py`（含 `ensure_task` 幂等、sprint upsert、合同先删后插）、`persistence.py`（旁路门面，DB 故障只记日志）；`database.py` 显式 import 模型 —— **这正是根因**；JSONB 用 `.with_variant` 显式声明，测试**编译 PG 方言 DDL 断言里面是 `JSONB`**；Default-FAIL 同时落到 Python 默认值与 `server_default` 两层；新增 `GET /{id}/trace` 与 `GET /{id}/eval` | `docs/validation/postgres-persistence.md` |
+| 2026-10-04 | **Evaluator 的因果归因错得很自信，把 Generator 带偏了三个重试** —— 它判定 Sprint 3 失败是"多对多的核心失败"，并点名 "prime suspect 是 `tag.py` 里的 `list["Note"]`"。实测：`configure_mappers()` **通过**，多对多实现完全正确；四个失败**全部**是 Generator 自己写的测试里的 bug（子串匹配被解释性注释误伤、把 `RelationshipProperty` 对象集合和字符串比较、在 SQLAlchemy 原生 `AsyncSession` 上调 `exec()`） | Guide（部分）+ 待加固 | ① `toy-repo/CONVENTIONS.md` §8 修正：原文引用的可执行检查其实属于 **AgentForge 仓库**，Generator 却据此在自己的工作区创建了该文件并写了 4 个坏断言 —— 现已写明"本仓库不应创建同名文件"；② §8.2 补充"检查未来注解要解析 AST，不要子串匹配"；③ 新增测试钉住"手写字符串注解**可用**"（推翻上述 prime suspect）。**归因能力本身归入批次 3** | `docs/validation/postgres-persistence.md` |
 
 ---
 
@@ -57,7 +59,7 @@
 
 | 缺陷 | 当前状态 | 计划批次 |
 |---|---|---|
-| 缺陷 9：PG 6 张表不存在 | 未修 | 批次 2 |
+| 缺陷 9：PG 6 张表不存在 | **已修** | — |
 | 缺陷 1：多 Sprint 推进未实现 | **已修** | — |
 | 缺陷 2：重复检测触发后无强制力 | **已修** | — |
 | 缺陷 3：LoopController 状态跨 Sprint 累积 | **已修** | — |
