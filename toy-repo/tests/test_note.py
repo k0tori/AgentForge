@@ -26,7 +26,9 @@ async def test_create_note(client: AsyncClient, sample_note_data: dict) -> None:
 @pytest.mark.asyncio
 async def test_get_note(client: AsyncClient, sample_note_data: dict) -> None:
     owner_id = await _create_user(client)
-    create_resp = await client.post("/api/v1/notes/", json={**sample_note_data, "owner_id": owner_id})
+    create_resp = await client.post(
+        "/api/v1/notes/", json={**sample_note_data, "owner_id": owner_id}
+    )
     note_id = create_resp.json()["id"]
     resp = await client.get(f"/api/v1/notes/{note_id}")
     assert resp.status_code == 200
@@ -50,7 +52,9 @@ async def test_list_notes(client: AsyncClient, sample_note_data: dict) -> None:
 @pytest.mark.asyncio
 async def test_update_note(client: AsyncClient, sample_note_data: dict) -> None:
     owner_id = await _create_user(client)
-    create_resp = await client.post("/api/v1/notes/", json={**sample_note_data, "owner_id": owner_id})
+    create_resp = await client.post(
+        "/api/v1/notes/", json={**sample_note_data, "owner_id": owner_id}
+    )
     note_id = create_resp.json()["id"]
     resp = await client.put(f"/api/v1/notes/{note_id}", json={"title": "Updated"})
     assert resp.status_code == 200
@@ -60,7 +64,9 @@ async def test_update_note(client: AsyncClient, sample_note_data: dict) -> None:
 @pytest.mark.asyncio
 async def test_delete_note(client: AsyncClient, sample_note_data: dict) -> None:
     owner_id = await _create_user(client)
-    create_resp = await client.post("/api/v1/notes/", json={**sample_note_data, "owner_id": owner_id})
+    create_resp = await client.post(
+        "/api/v1/notes/", json={**sample_note_data, "owner_id": owner_id}
+    )
     note_id = create_resp.json()["id"]
     assert (await client.delete(f"/api/v1/notes/{note_id}")).status_code == 204
     assert (await client.get(f"/api/v1/notes/{note_id}")).status_code == 404
@@ -68,5 +74,7 @@ async def test_delete_note(client: AsyncClient, sample_note_data: dict) -> None:
 
 @pytest.mark.asyncio
 async def test_create_note_invalid_owner(client: AsyncClient, sample_note_data: dict) -> None:
-    resp = await client.post("/api/v1/notes/", json={**sample_note_data, "owner_id": str(uuid.uuid4())})
+    resp = await client.post(
+        "/api/v1/notes/", json={**sample_note_data, "owner_id": str(uuid.uuid4())}
+    )
     assert resp.status_code == 422

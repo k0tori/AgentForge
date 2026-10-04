@@ -341,8 +341,6 @@ class TestRealToolExecution:
         broken_dir.mkdir()
         (broken_dir / "test_broken.py").write_text("def test_fail(): assert False\n")
 
-        evaluator = EvaluatorAgent.__new__(EvaluatorAgent)
-
         clean_results = run_tests(str(clean_dir), allowed_workspace=str(clean_dir))
         assert clean_results.get("passed", 0) > 0, "Clean tests should pass"
         assert clean_results.get("failed", 0) == 0, "Clean tests should have no failures"

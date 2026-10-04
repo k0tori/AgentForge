@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from src.harness.safety.hooks import pre_write_hook
 
-
 WORKSPACE = "/tmp/test_sprint_workspace"
 
 

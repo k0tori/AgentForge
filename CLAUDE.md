@@ -19,6 +19,8 @@ pytest tests/test_agents.py      # Run single test file
 pytest -k "test_name"            # Run single test by name
 pytest -m "not integration"      # Skip integration tests
 ruff check .                     # Lint (py311, line-length=120)
+bash scripts/lint.sh             # Lint gate (= ruff check ., exits non-zero on failure)
+bash scripts/lint.sh --fix       # Auto-fix what's fixable, then check
 uvicorn src.main:app --reload    # Run API server
 docker-compose up -d postgres redis  # Start infrastructure
 ```

@@ -7,7 +7,7 @@ import textwrap
 
 import pytest
 
-from src.retrieval.chunking import CodeChunk, chunk_directory, chunk_file
+from src.retrieval.chunking import chunk_directory, chunk_file
 
 
 @pytest.fixture

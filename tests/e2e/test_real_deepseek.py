@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 from src.llm.client import LLMClient
-from src.workflow.graph import build_graph
+from src.workflow.graph import build_graph, run_task
 from src.workflow.state import AgentState
 
 pytestmark = pytest.mark.integration
@@ -127,31 +127,13 @@ class TestFullPGEWithRealDeepSeek:
         This is THE test that proves the whole system works end-to-end.
         Real LLM calls, real file I/O, real pytest/ruff.
         """
-        # Build a fresh graph (not the singleton) to avoid cross-test state
-        graph = build_graph().compile()
-
-        initial_state: AgentState = {
-            "request": (
-                "Add a Tag resource following existing patterns, "
-                "with CRUD endpoints"
-            ),
-            "plan": [],
-            "sprint_contract": [],
-            "execution_trace": [],
-            "code_diff": "",
-            "eval_feedback": None,
-            "retry_count": 0,
-            "task_id": "e2e-real-deepseek",
-            "codebase_path": str(live_toy_repo),
-            "sprint_workspace": "",
-            "current_sprint": 1,
-            "final_verdict": None,
-            "error": None,
-        }
-
-        # Run the full graph with a timeout
+        # Run the full PGE loop via run_task() so CostTracker is initialized
         final_state = await asyncio.wait_for(
-            graph.ainvoke(initial_state),
+            run_task(
+                request="Add a Tag resource following existing patterns, with CRUD endpoints",
+                codebase_path=str(live_toy_repo),
+                task_id="e2e-real-deepseek",
+            ),
             timeout=E2E_TIMEOUT,
         )
 
@@ -183,6 +165,11 @@ class TestFullPGEWithRealDeepSeek:
         # Code diff should exist
         code_diff = final_state.get("code_diff", "")
         assert code_diff, "No code diff produced"
+
+        # Cost tracking should have recorded real token usage
+        cost_breakdown = final_state.get("cost_breakdown", {})
+        assert cost_breakdown, "No cost_breakdown in final state"
+        assert cost_breakdown["total"]["tokens"] > 0, "CostTracker recorded zero tokens"
 
         if is_pass:
             # PASS: all criteria should be PASS

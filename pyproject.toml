@@ -44,3 +44,7 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# 逐字记录的 LLM 响应样本：行长由被录制的模型输出决定，重新折行会篡改 fixture 本身。
+"tests/integration/mocks/llm_responses.py" = ["E501"]

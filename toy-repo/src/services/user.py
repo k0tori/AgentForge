@@ -48,7 +48,9 @@ async def update_user(session: AsyncSession, user_id: uuid.UUID, data: UserUpdat
             conditions.append(User.username == update_data["username"])
         if "email" in update_data:
             conditions.append(User.email == update_data["email"])
-        existing = await session.execute(select(User).where(or_(*conditions)).where(User.id != user_id))
+        existing = await session.execute(
+            select(User).where(or_(*conditions)).where(User.id != user_id)
+        )
         if existing.scalar_one_or_none() is not None:
             raise ConflictError("Username or email already exists")
     for field, value in update_data.items():
