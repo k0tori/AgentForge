@@ -182,3 +182,23 @@ def test_no_future_annotations_is_the_working_combination():
 
     assert result.returncode == 0, result.stderr
     assert "CONFIGURED" in result.stdout
+
+
+def test_string_annotation_also_configures():
+    """手写字符串注解是**可用**的 —— 它与未来注解并不等价。
+
+    2026-10-04 的一次真实运行里，Evaluator 把 mapper 失败归因为
+    ``tag.py`` 里的 ``list["Note"]``（"the deferred string annotation …
+    the exact failure mode CONVENTIONS 8.2 warns about"）。实测这个归因是错的：
+    同模块的手写字符串注解照样配置成功，SQLAlchemy 会按类名在 mapper registry
+    里解析它。把这条钉住，免得下次再往这个方向排查。
+    """
+    source = (
+        _PROLOGUE.format(imports="Field, Relationship, SQLModel")
+        + _LINK_CLASS.format(prefix="sa", annotation='list["Tag"]')
+    )
+
+    result = _run_in_subprocess(source)
+
+    assert result.returncode == 0, result.stderr
+    assert "CONFIGURED" in result.stdout
