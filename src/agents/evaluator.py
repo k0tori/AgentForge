@@ -12,13 +12,48 @@ from src.utils.json_extract import extract_json
 from src.workflow.state import AgentState, Criterion
 
 
+def _format_sensor_info(sensor_results: dict) -> str:
+    """Render computational sensor output for the Evaluator's prompt.
+
+    The exit code matters as much as the counts.  pytest exits 0 (all passed),
+    1 (some failed), 2 (interrupted), 3 (internal error), 4 (usage error) or
+    5 (no tests collected).  A broken import produces ``passed: 0, failed: 0``
+    with exit code 4 — which reads like "nothing failed" unless it is spelled
+    out.  That is exactly how a codebase that could not even be imported got
+    marked as passing on 2026-10-04 (see 缺陷 15).
+    """
+    info = ""
+    if "tests" in sensor_results:
+        test_res = sensor_results["tests"]
+        passed = test_res.get("passed", 0)
+        failed = test_res.get("failed", 0)
+        exit_code = test_res.get("exit_code")
+        info += (
+            f"\n\n## Independent Test Results\n"
+            f"Passed: {passed}, Failed: {failed}, Exit code: {exit_code}"
+        )
+        if exit_code not in (0, 1):
+            info += (
+                "\nWARNING: the test run did not complete (exit code above is neither 0 "
+                "nor 1), which usually means a collection error — the code under test "
+                "cannot even be imported. Do NOT read '0 failed' as success: treat every "
+                "criterion about tests or runnability as FAIL."
+            )
+    if "lint" in sensor_results:
+        lint_res = sensor_results["lint"]
+        info += (
+            f"\n\n## Independent Lint Results\n"
+            f"Issues: {lint_res.get('issue_count', 0)}, Exit code: {lint_res.get('exit_code')}"
+        )
+    return info
+
+
 class EvaluatorAgent(BaseAgent):
     """Evaluator: independently evaluates code against the sprint contract.
 
     CRITICAL: This agent sees ONLY code_diff + sprint_contract.
     It NEVER sees execution_trace or Generator's intermediate attempts.
     """
-
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.fresh_context = FreshContextEvaluator()
@@ -58,15 +93,7 @@ class EvaluatorAgent(BaseAgent):
         sensor_results = await self._run_sensors(sprint_workspace)
 
         # Append sensor results to user message
-        sensor_info = ""
-        if "tests" in sensor_results:
-            test_res = sensor_results["tests"]
-            passed = test_res.get("passed", 0)
-            failed = test_res.get("failed", 0)
-            sensor_info += f"\n\n## Independent Test Results\nPassed: {passed}, Failed: {failed}"
-        if "lint" in sensor_results:
-            lint_res = sensor_results["lint"]
-            sensor_info += f"\n\n## Independent Lint Results\nIssues: {lint_res.get('issue_count', 0)}"
+        sensor_info = _format_sensor_info(sensor_results)
 
         user += sensor_info
         messages = self._build_messages(system, user)

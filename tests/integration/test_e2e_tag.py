@@ -299,8 +299,8 @@ class TestEvaluatorAgent:
              patch("src.agents.evaluator.run_lint") as mock_lint, \
              patch("src.agents.evaluator.read_file", return_value="# Conventions"):
 
-            mock_tests.return_value = {"passed": 3, "failed": 0}
-            mock_lint.return_value = {"issue_count": 0}
+            mock_tests.return_value = {"passed": 3, "failed": 0, "exit_code": 0}
+            mock_lint.return_value = {"issue_count": 0, "exit_code": 0}
 
             result = await evaluator.execute(state_after_generator)
 
@@ -328,8 +328,8 @@ class TestEvaluatorAgent:
              patch("src.agents.evaluator.run_lint") as mock_lint, \
              patch("src.agents.evaluator.read_file", return_value="# Conventions"):
 
-            mock_tests.return_value = {"passed": 3, "failed": 0}
-            mock_lint.return_value = {"issue_count": 0}
+            mock_tests.return_value = {"passed": 3, "failed": 0, "exit_code": 0}
+            mock_lint.return_value = {"issue_count": 0, "exit_code": 0}
 
             result = await evaluator.execute(state_after_generator)
 
@@ -358,8 +358,8 @@ class TestEvaluatorAgent:
              patch("src.agents.evaluator.run_lint") as mock_lint, \
              patch("src.agents.evaluator.read_file", return_value="# Conventions"):
 
-            mock_tests.return_value = {"passed": 3, "failed": 0}
-            mock_lint.return_value = {"issue_count": 0}
+            mock_tests.return_value = {"passed": 3, "failed": 0, "exit_code": 0}
+            mock_lint.return_value = {"issue_count": 0, "exit_code": 0}
 
             # The evaluator internally uses FreshContextEvaluator to isolate
             result = await evaluator.execute(state_after_generator)
@@ -389,8 +389,8 @@ class TestFullPGEFlow:
              patch("src.agents.evaluator.run_lint") as mock_lint, \
              patch("src.agents.evaluator.read_file", return_value="# Conventions"):
 
-            mock_tests.return_value = {"passed": 3, "failed": 0}
-            mock_lint.return_value = {"issue_count": 0}
+            mock_tests.return_value = {"passed": 3, "failed": 0, "exit_code": 0}
+            mock_lint.return_value = {"issue_count": 0, "exit_code": 0}
 
             final_state = await evaluator.execute(state2)
 
@@ -472,8 +472,8 @@ class TestE2ETagTask:
              patch("src.agents.evaluator.run_lint") as mock_lint, \
              patch("src.agents.evaluator.read_file", return_value="# Conventions"):
 
-            mock_tests.return_value = {"passed": 3, "failed": 0}
-            mock_lint.return_value = {"issue_count": 0}
+            mock_tests.return_value = {"passed": 3, "failed": 0, "exit_code": 0}
+            mock_lint.return_value = {"issue_count": 0, "exit_code": 0}
 
             final_state = await evaluator.execute(state2)
 

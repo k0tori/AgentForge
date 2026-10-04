@@ -181,6 +181,16 @@ EVALUATOR_RESPONSE = '''```json
       "id": "c6",
       "status": "PASS",
       "evidence": "Independent lint run: All checks passed"
+    },
+    {
+      "id": "mandatory-tests-pass",
+      "status": "PASS",
+      "evidence": "Independent test run: 3 passed, 0 failed, exit code 0"
+    },
+    {
+      "id": "mandatory-app-runs",
+      "status": "PASS",
+      "evidence": "Test collection succeeded — no ImportError, SyntaxError or collection error"
     }
   ],
   "blocking_issues": [],

@@ -26,6 +26,22 @@ Return a JSON object with this structure:
 
 ## Project Conventions
 {conventions}
+{replan_section}
+"""
+
+REPLAN_SECTION = """
+## Replan Context
+
+A previous attempt on this same request made no progress at all:
+
+{replan_reason}
+
+Your new plan MUST differ from the previous one. Do NOT simply restate the same
+sprint. Instead:
+- Make the first sprint smaller — something achievable with a handful of file writes
+- Order the work so that the earliest sprint produces something independently verifiable
+- If the request was too broad for one sprint, split it explicitly and say which
+  part is sprint 1
 """
 
 PLANNER_USER_PROMPT = """Analyze this request and produce a plan + sprint contract:
