@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
 from src.database import init_db
 from src.exceptions import register_exception_handlers
 from src.routers.note import router as note_router
+from src.routers.tag import router as tag_router
 from src.routers.user import router as user_router
 
 
@@ -27,6 +28,7 @@ app = FastAPI(
 register_exception_handlers(app)
 app.include_router(user_router, prefix="/api/v1")
 app.include_router(note_router, prefix="/api/v1")
+app.include_router(tag_router, prefix="/api/v1")
 
 
 @app.get("/health")
