@@ -318,25 +318,37 @@ AgentForge/
 
 每个资源严格遵循四层结构：`models/` → `schemas/` → `services/` → `routers/`
 
-### Tag 资源：已归档的 demo 产物 + 一个诚实的补充
+### Tag 资源：demo 已跑通（2026-10-04）
 
-`toy-repo/src/{models,schemas,services,routers}/tag.py` 与 `toy-repo/tests/test_tag.py`
-是 PGE 循环**真实跑出来**的产物，已入库，toy-repo 自身测试 25 passed。
+PGE 循环在干净的 pre-Tag 基线上跑完了整个任务，产物已独立验证：
 
-**但这批产物只完成了任务的前一半。** demo 任务是"新增 Tag 资源 **+ Note-Tag 多对多关联**"，
-而归档的产物里**没有任何多对多代码** —— 全仓搜 `Relationship` / `link_model` / `note_tags`
-零匹配，`tests/test_tag.py` 的 10 个用例也全是 Tag 自身的 CRUD。多对多关联那部分，
-当年的运行并没有做出来。
+```
+final_verdict = PASS   (Sprint 4/4, 无重试, 7 分 08 秒, ¥0.94)
+产物：src/models/{tag,note,note_tag_link}.py + schemas / services / routers
+python -m pytest -q  →  45 passed   (基线 15，新增 30 个测试)
+```
 
-2026-10-04 用当前模型（`deepseek-flash`）在干净的 pre-Tag 基线上重跑，结论一致且更清楚：
-Generator 每次都卡在多对多上，`final_verdict = FAIL`。原因不是 Harness，
-而是**项目自己的规范与 demo 任务互斥** —— `CONVENTIONS.md` 第 6 条强制要求
-`from __future__ import annotations`，而该版本 SQLModel 下它会让关系映射（mapper）
-配置失败、整套测试一起红。现已修正规范（第 8 节给出例外与正确写法）。
+产物里包含完整的 **Note-Tag 多对多关联**（`NoteTagLink` 链接表 +
+`Note.tags` / `Tag.notes` 双向关系），遵守了 `CONVENTIONS.md` 第 8 节的 ORM 惯用法。
 
-这恰恰是 Harness 该被检验的地方：**它守住了"坏代码不许合并"
-（Default-FAIL + 独立 Sensor + escalate 后 `discard()`），但没能让 Generator 写出它写不出的代码。**
-完整记录见 [`docs/validation/`](docs/validation/)。
+**这段历程本身是这个项目最有价值的部分。** 此前归档的产物只实现了 Tag CRUD，
+多对多从未被解决；2026-10-04 用当前模型重跑后，一路定位并修掉了 7 个问题才跑通：
+
+| # | 问题 | 没有它会怎样 |
+|---|---|---|
+| 1 | retry 只读死循环 | Generator 第 3 次重试时连要修的文件都读不了 |
+| 2 | 合同缺"代码能不能跑" | 结构对但跑不起来的代码会被判 PASS 并 merge |
+| 3 | 多 Sprint 推进未实现 | Planner 拆 5 个 Sprint，Generator 只做第 1 个 |
+| 4 | diff 被截断 | 11,896 字符只看得到 8,000，被截掉的被说成"不存在" |
+| 5 | replan 在已完成的 codebase 上重跑 | 零 diff → 无证据 → Default-FAIL 卡死 |
+| 6 | **规范与 demo 任务互斥** | `from __future__ import annotations` 让 mapper 配置失败，整套测试一起红 |
+| 7 | Sensor 只返回计数 | Evaluator 只能报"1 个测试失败"，Generator 无从下手 |
+
+第 6 条不在 Harness 层 —— 它是**项目自己的强制规范与自己 demo 任务互斥**。
+完整记录见 [`docs/validation/demo-passed.md`](docs/validation/demo-passed.md)。
+
+> ⚠️ `final_verdict` **两个方向都不可单独采信**：出现过"PASS 但代码跑不起来"，
+> 也出现过"FAIL 但产物可用"。结论必须来自独立跑一次产物测试。
 
 ---
 

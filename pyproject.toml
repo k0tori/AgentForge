@@ -42,6 +42,10 @@ markers = [
 target-version = "py311"
 line-length = 120
 
+# 归档的 demo 产物：是 PGE 循环跑出来的**证据**，原样保留、不做任何修改。
+# 对它跑 lint 就等于篡改证据，因此整体排除。
+extend-exclude = ["docs/validation/demo-artifact"]
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP"]
 

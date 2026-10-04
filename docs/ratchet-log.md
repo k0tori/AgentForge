@@ -45,7 +45,8 @@
 | 2026-10-04 | **缺陷 12：Evaluator 看到的 diff 被截断 → 把"我看不到"说成"文件不存在"** —— Tag 任务真实 diff 长 11,896 字符，Evaluator 只看到前 8,000 | **Guide + Sensor** | diff 改为带 `=== CHANGED FILES (N) ===` 清单；截断改为**按文件省略**并显式标注 `[ELIDED: … 这个文件确实被改了]`，绝不静默丢掉尾部；Evaluator 的 prompt 明确"清单是权威、被省略不等于不存在"；diff 预算提到 24,000 | `docs/validation/multi-sprint-fix.md` |
 | 2026-10-04 | **空合同 = 立即 PASS** —— `all([])` 为 True，空合同会直接路由到 `end` 并 merge 任意产出 | Hook | `route_after_evaluate` 增加显式空合同分支 → `escalate`；`handle_escalation` 对空合同给出专属信息（不再谎称"重试超限"） | `tests/unit/test_edges.py::test_empty_contract_never_counts_as_pass` |
 | 2026-10-04 | **缺陷 16：replan 在已 merge 的 codebase 上重跑** —— 前面几个 Sprint 已 merge 成检查点，replan 却把 `current_sprint` 倒回 1，于是 Sprint 1 重写内容完全相同的文件 → diff 为空 → Evaluator 无证据 → Default-FAIL 卡死 | **Hook + Guide** | ① `SprintWorkspace` 增加**任务起点快照**：首次生成前拍下 codebase，replan 时 `restore_origin()` 回滚（新增文件删除、修改文件还原、`.git` 等忽略路径绝不触碰）；② Evaluator 的输入增加 `=== CURRENT FILES ===` 当前状态区块（文件清单始终完整、正文按文件省略并标注），并在 prompt 里写明"diff 为空不等于未实现" | `docs/validation/defect16-fix.md` |
-| 2026-10-04 | **多对多关系的库写法陷阱导致整套测试一起红** —— Generator 用 Core `Table` 作 `link_model`，sqlmodel 0.0.47 下直接抛 `TypeError`，mapper 配置失败让 33 个测试全红。Generator 自己写了 `test_debug_mappers.py` 排查但没找到正确写法 | Guide（待定） | 见「待加固」。零成本实验已定位：**链接表必须用 `SQLModel(table=True)` 类，不能用 Core `Table`** | `docs/validation/defect16-fix.md` 第 3 节 |
+| 2026-10-04 | **多对多关系的库写法陷阱导致整套测试一起红** —— Generator 用 Core `Table` 作 `link_model`，sqlmodel 0.0.47 下直接抛 `TypeError`；更关键的是 `CONVENTIONS.md` 第 6 条**强制**要求所有模块用 `from __future__ import annotations`，而它会让 mapper 配置失败 → **项目自己的强制规范与自己的 demo 任务互斥**。Generator 自己写了 `test_debug_mappers.py` 排查也没找到 | **Guide + Sensor** | `CONVENTIONS.md` 第 6 条加模型模块例外，新增第 8 节完整记录 ORM 惯用法（链接表必须是 `SQLModel` 类、声明 `Relationship` 的模块不用未来注解、以及"为什么 mapper 失败会拖垮整套测试"）；新增 `tests/unit/test_toy_repo_conventions.py` 把两条规则钉成**可执行检查**（失败变体放子进程跑，避免污染全局 registry） | `docs/validation/demo-passed.md` |
+| 2026-10-04 | **Sensor 只返回计数，反馈不可执行** —— Evaluator 写道"20 passed, 1 failed … I could not obtain per-test output to pin the exact node id"。它已猜对问题所在，却拿不到用例名；而 `run_tests` 本来就跑了 `pytest -v`，失败用例名就在输出里，只是被丢掉了 | Sensor | `run_tests` 新增 `failed_tests` 字段（从 `FAILED <nodeid>` / `ERROR <nodeid>` 解析、去重、上限 20）；`_format_sensor_info` 把失败用例名列进 Evaluator 输入 | `tests/unit/test_test_ops_parsing.py` |
 
 ---
 
@@ -67,7 +68,8 @@
 | 缺陷 8：Rule of Two 未接入注册链路 | 未修 | 批次 4 |
 | 缺陷 12：Evaluator 的 code_diff 被截断 → 假阴性 | **已修** | — |
 | **缺陷 16：replan 在已 merge 的 codebase 上重跑** | **已修** | — |
-| **sqlmodel 多对多写法陷阱（Core `Table` 作 link_model 会炸掉整个 mapper）** | 未修 | 待定，方案 A/B/C 见补齐计划第 14 节 |
+| **sqlmodel 多对多写法陷阱（规范与 demo 任务互斥）** | **已修** | — |
+| **Sensor 只返回计数，反馈不可执行** | **已修** | — |
 | 缺陷 13：`execution_trace` 覆盖而非累积 | **已修** | — |
 | 缺陷 14：Generator retry 只读死循环，demo 不可复现 | **已修** | — |
 | 缺陷 15：合同缺"能不能跑"的标准 → 虚假 PASS | **已修** | — |

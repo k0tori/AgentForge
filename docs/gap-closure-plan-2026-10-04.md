@@ -453,3 +453,68 @@ new relationship wiring"。零成本实验定位到确切原因 —— sqlmodel 
 | C | 接受现状，把本次运行作为"Harness 正确拒绝坏代码"的案例归档 | 诚实，但 demo 始终跑不到 PASS |
 
 **不建议**继续调 `MAX_ITERATIONS` 或换模型 —— 证据指向库写法陷阱，不是预算或能力。
+
+---
+
+## 15. 方案 A 完成，**demo 跑通了**（2026-10-04）
+
+采用方案 A：修正 `toy-repo/CONVENTIONS.md` 里与 demo 任务互斥的强制规范。
+完整记录见 `docs/validation/demo-passed.md`，产物归档在 `docs/validation/demo-artifact/`。
+
+### 根因（第三次实验才测准）
+
+真正的决定性变量是 **`from __future__ import annotations`**：
+
+| 链接表 | 模型模块用未来注解 | 结果 |
+|---|---|---|
+| Core `Table(...)` | 任意 | ❌ 类定义时 TypeError |
+| `SQLModel(table=True)` 类 | ✅ 用 | ❌ mapper 配置失败 |
+| `SQLModel(table=True)` 类 | ❌ 不用 | ✅ **通过** |
+| `Mapped[list[T]]` | ✅ 用 | ❌ mapper 配置失败 |
+
+而 `CONVENTIONS.md` 第 6 条**强制**要求所有模块用它 → **项目自己的强制规范
+与自己的 demo 任务互斥**。mapper 配置是全局的，一处失败整套测试一起红，
+看起来像"环境坏了"。**这是 Generator 反复失败、且始终找不到原因的根因。**
+
+> **测量教训**：必须强制调 `configure_mappers()`。mapper 配置是惰性的，只 `import`
+> 不报错。我前两次实验因此得出了"Core Table vs SQLModel 类"这个**错误**结论 ——
+> 第二次还同时换了两个变量。
+
+### 结果
+
+```
+final_verdict = PASS   (Sprint 4/4, 无重试, 7 分 08 秒, ¥0.9437)
+产物：models/{tag,note,note_tag_link}.py + schemas / services / routers
+独立验证：python -m pytest -q → 45 passed   (基线 15，新增 30 个测试)
+```
+
+产物**逐条遵守**了新写的第 8 节约定（三个模型模块都没有未来注解，
+链接表用 `SQLModel` 类）—— Guide 层的修正直接反映在了产物上。
+
+### 顺带修掉的 Sensor 粒度问题
+
+Evaluator 报"20 passed, 1 failed"后写道："I could not obtain per-test output to pin
+the exact node id"。它已猜对问题（`assert id_column.autoincrement is True` ——
+SQLAlchemy 把 `autoincrement` 存成字符串 `'auto'`），却拿不到用例名。
+而 `run_tests` 本来就跑了 `pytest -v`，失败用例名就在输出里，只是被丢掉了。
+→ `run_tests` 新增 `failed_tests` 字段，`_format_sensor_info` 列出失败用例名。
+
+### 最后一个 Sprint 是"零写入"通过的
+
+```
+generator_stuck = True / writes_completed = 0
+```
+
+最后一次尝试一个文件都没写却判 PASS —— 因为前面几个 Sprint 已把工作 merge，
+最后的验收标准由**已存在**的代码满足。放在早些时候这正是会**假失败**的场景
+（diff 为空 → "文件不存在" → Default-FAIL 卡死）。缺陷 16 的修复在这里得到了最好的证明。
+
+### 缺陷修复总览
+
+已修：**1 / 2 / 3 / 10 / 11 / 12 / 13 / 14 / 15 / 16** + 规范互斥 + Sensor 粒度（共 12 项）。
+未修：4 / 5 / 6 / 7 / 8 + 缺陷 9（PG 空壳，P0）+ `ragas.py` / `calibration.py` / `replay.py` 三个 stub。
+
+### 下一步建议
+
+demo 已跑通，具备做批次 6（消融实验）的前提。但先补零成本的批次 2（PostgreSQL 持久化，
+缺陷 9）更划算 —— 它是审计里唯一的 P0 结构性缺口，且不需要 API 花费。

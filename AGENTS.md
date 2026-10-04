@@ -76,6 +76,21 @@ LangGraph StateGraph **就是** PGE 循环本身:三个角色是三个节点,PAS
   涉及计费 / 预算时注意跨角色污染。
 - **`write_file` 语义合并**:一个工具同时承担"新建 + 覆盖",标注为
   `destructive=true, idempotent=true`。
+- **sqlmodel 多对多:两个条件缺一不可**(2026-10-04 实测,详见 `toy-repo/CONVENTIONS.md` 第 8 节):
+  ① 链接表必须是 `SQLModel(table=True)` 类,不能是 Core `Table`;
+  ② 声明了 `Relationship` 的模型模块**不能**用 `from __future__ import annotations`。
+  违反任一条,mapper 配置就会失败,而 mapper 配置是**全局**的 ——
+  **整套测试一起红**,很容易被误判成"环境坏了"。可执行检查:
+  `tests/unit/test_toy_repo_conventions.py`。
+- **测这类问题时必须强制调 `configure_mappers()`**:只 `import` 不报错,
+  mapper 配置是惰性的。仅凭"导入成功"会得出错误结论(我为此做错了两次实验)。
+- **`LoopController` 状态必须按"每次尝试"重置**(`reset_for_new_loop`)。
+  挂在 agent 实例上会让重复计数跨 retry 累积,最终把 Generator 要读的文件也永久 BLOCKED。
+- **`sprint_contract` 只描述"当前 Sprint"**,不是全局合同。Planner 若把后续 Sprint 的
+  要求写进当前 Sprint,那条标准永远不可能满足。每个 Sprint 的验收标准挂在 `plan[i].criteria`。
+- **replan 会回滚 codebase 到任务起点**(`SprintWorkspace.restore_origin`)。
+  前序 Sprint 已 merge 的成果会被撤销 —— 这是有意的:只有 codebase 真的干净,
+  "从 Sprint 1 重来"才成立。`codebase_rolled_back` 字段可查。
 
 ---
 
@@ -93,14 +108,14 @@ LangGraph StateGraph **就是** PGE 循环本身:三个角色是三个节点,PAS
 
 ## 当前状态
 
-- 测试:约 `155 passed, 3 xfailed`(含需真实 DeepSeek Key 的 E2E);无 Key 时跑
+- 测试:约 `162 passed, 3 xfailed`(含需真实 DeepSeek Key 的 E2E);无 Key 时跑
   `pytest -m "not integration"`。
 - 已知遗留:P3 配置可配置性(xfail,见设计文档第 10 节"未来演进方向")。
-- **demo 任务尚未跑通**。归档在 `toy-repo/` 的产物只实现了 Tag CRUD，
-  **没有** Note-Tag 多对多关联（全仓搜 `Relationship` 零匹配）。2026-10-04 用当前模型重跑，
-  Generator 稳定卡在多对多上并以 FAIL 收场 —— 根因是 `toy-repo/CONVENTIONS.md`
-  的强制规范与 demo 任务互斥（见该文件第 8 节，已修正）。
-  完整记录见 `docs/validation/` 与 `docs/gap-closure-plan-2026-10-04.md`。
+- **demo 已跑通(2026-10-04)**:PGE 循环在干净的 pre-Tag 基线上跑完整个任务,
+  `final_verdict = PASS`(Sprint 4/4,无重试),产物含完整的 Note-Tag 多对多关联,
+  独立验证 `45 passed`。完整记录见 `docs/validation/demo-passed.md`。
+- ⚠️ **`final_verdict` 两个方向都不可单独采信**:出现过"PASS 但代码跑不起来",
+  也出现过"FAIL 但产物可用"。结论必须来自**独立跑一次产物测试**。
 
 ## 常用命令(详见 CLAUDE.md)
 
