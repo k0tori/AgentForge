@@ -50,3 +50,6 @@ Thumbs.db
 
 # Project specific
 .codegraph/
+
+# AI 会话工作区数据（含本地记忆），非项目产物
+.workbuddy-ai/
