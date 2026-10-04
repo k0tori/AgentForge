@@ -1,7 +1,12 @@
 # Default-FAIL 合同快照（设计文档 8.2）
 
-> 数据来源：`docs/validation/runs/baseline-clean-2026-10-04.json`（干净基线，真实 API 运行）
-> 模型：`deepseek-v4-flash`　执行日期：2026-10-04
+> 本文件包含**两份真实运行的合同快照**：
+> - 第 2~6 节：**失败**场景（干净基线，早期运行）
+> - 第 7 节：**通过**场景（2026-10-04 跑通的那次，7 条全 PASS）
+>
+> 数据来源：`docs/validation/runs/baseline-clean-2026-10-04.json`、
+> `docs/validation/runs/convention-fix-pass-2026-10-04.json`（均为真实 API 运行）
+> 模型：`deepseek-flash`　执行日期：2026-10-04
 > 任务：`Add a Tag resource following existing patterns, with Note-Tag many-to-many relationship`
 
 ---
@@ -113,3 +118,35 @@ Default-FAIL 机制**真实生效**：10 条标准全部从 `FAIL` 出发，只�
 一个被截断的 diff 之上（缺陷 12），而 c4/c5/c9 的 PASS 判定只看计数与文本匹配，
 没有绑定到具体的测试名或断言（即补齐计划里的 C2）。
 "Default-FAIL"目前保证的是**初始状态严格**，还不等于**判定过程可靠**。
+
+---
+
+## 7. PASS 场景快照（2026-10-04 跑通的那次运行）
+
+> 数据来源：`docs/validation/runs/convention-fix-pass-2026-10-04.json`
+> `final_verdict = PASS`，Sprint 4/4，无重试
+
+第 2 节记录的是**失败**的样子；这一节记录**通过**的样子。7 条标准全部由 Evaluator
+显式翻成 `PASS`，每条都带具体证据 —— 这才是 Default-FAIL 想要的终态。
+
+| # | 初始 | 终态 | 验收标准 | Evaluator 给出的证据（节选） |
+|---|---|---|---|---|
+| s4c1 | FAIL | **PASS** | `tests/test_tag.py` 覆盖 create / read-one / list / update / delete | "present in the workspace (3905 chars) and is the sole tag-focused unit test module among the 5 test files … The independent suite run collected …" |
+| s4c2 | FAIL | **PASS** | 覆盖 not-found(404) 与 duplicate-name(409) | "src/services/tag.py explicitly raises `NotFoundError` (404 via AppError handler) in get_tag/update_tag/delete_tag and `ConflictError` (409) on duplicate name … src/exceptions.py maps them …" |
+| s4c3 | FAIL | **PASS** | 覆盖 note 创建/更新时挂 tag、以及读回 note 时带出 tags | "`tests/test_note_tags.py` exists (4439 chars, the largest test module) … src/schemas/note.py defines `tag_ids` on NoteCreate/NoteUpdate plus a `tags: list[…]` …" |
+| s4c4 | FAIL | **PASS** | 新测试复用 `tests/conftest.py` 的共享 fixture，不各自重定义 | "tests/conftest.py defines the shared setup_db, db_session, client, sample_user_data and sample_note_data fixtures (with dependency_overrides for get_db). The workspace contains a single conftest.py …" |
+| s4c5 | FAIL | **PASS** | 全套测试绿，且既有 user / note 测试未受影响 | "**Independent run of the project's own suite: Passed 45, Failed 0, Exit code 0.** This includes the pre-existing user tests and note tests, both present in the workspace manifest …" |
+| mandatory-tests-pass | FAIL | **PASS** | 测试通过（由独立 Sensor 验证，不采信 Generator 自述） | "Evaluator's **independent sensor run (not the Generator's claim)** reports 45 passed, 0 failed, exit code 0 across the full suite." |
+| mandatory-app-runs | FAIL | **PASS** | 应用可导入启动，无 ImportError / SyntaxError / 收集错误 | "Test collection succeeded and 45 tests executed to completion, which requires src.main (app, routers, models, services, schemas) to import cleanly …" |
+
+### 与前一份快照的关键差别
+
+| | 第 2 节（FAIL 场景） | 本节（PASS 场景） |
+|---|---|---|
+| 判定依据 | 靠"文本在哪里被截断"（缺陷 12 未修） | 引用**当前代码 + 独立 Sensor 结果** |
+| 证据形态 | "No `src/models/tag.py` appears in the diff" | "Passed 45, Failed 0, Exit code 0"、点名到具体文件与函数 |
+| 与运行时的关系 | 未绑定 —— 结构在不在 ≠ 跑不跑得起来 | 绑定 —— 每条都锚在独立测试结果上 |
+| 强制标准 | 尚未引入 | `mandatory-tests-pass` / `mandatory-app-runs` 双条把关 |
+
+最后一条尤其值得注意：`mandatory-*` 两条是**不占用 Planner 配额、由 Harness 强制附加**的
+（缺陷 15 的修复）。它们的存在，正是让"结构对但跑不起来"这类虚假 PASS 无法再发生的原因。
