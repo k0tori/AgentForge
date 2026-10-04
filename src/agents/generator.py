@@ -238,6 +238,10 @@ class GeneratorAgent(BaseAgent):
         sprint = state.get("current_sprint", 1)
         retry_count = state.get("retry_count", 0)
         workspace = SprintWorkspace(codebase_path, task_id, sprint)
+        # Snapshot the task's starting state before anything merges, so a later
+        # replan can roll the codebase back instead of re-running Sprint 1 against
+        # an already-completed codebase (缺陷 16).  Idempotent.
+        workspace.ensure_origin_snapshot()
         return workspace.create(force_reseed=(retry_count == 0))
 
     @staticmethod

@@ -160,6 +160,7 @@ async def run_task(request: str, codebase_path: str, task_id: str = "") -> Agent
         "generator_stuck": False,
         "replan_count": 0,
         "replan_reason": None,
+        "codebase_rolled_back": False,
         "error": None,
         "cost_tracker": cost_tracker,
     }

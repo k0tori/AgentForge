@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+
+from src.harness.workspace import is_ignored
 
 # ---------------------------------------------------------------------------
 # Diff presentation for the Evaluator
@@ -109,6 +112,82 @@ def _split_diff_chunks(body: str) -> list[tuple[str, str]]:
     if current:
         chunks.append((current_path, "".join(current)))
     return chunks
+
+
+# ---------------------------------------------------------------------------
+# Current state of the artifact
+#
+# A diff only shows what changed *this sprint*.  Earlier sprints merge as
+# checkpoints, so a criterion about a file that was written in sprint 2 is
+# unverifiable in sprint 3 — the file exists, is correct, and produces no diff.
+# Default-FAIL then turns "no evidence" into FAIL, which is a false negative of
+# exactly the same family as 缺陷 12 (缺陷 16).
+#
+# The Evaluator's job is to verify the artifact, not the delta, so it is given
+# the current contents of the workspace as well.
+# ---------------------------------------------------------------------------
+
+STATE_SECTION = "=== CURRENT FILES ==="
+STATE_BODY_MARKER = "=== FILE CONTENTS ==="
+
+# Directories whose contents are shown to the Evaluator.
+DIGEST_DIRS = ("src", "tests")
+
+
+def build_state_digest(workspace: str, max_chars: int) -> str:
+    """Summarise the current contents of a sprint workspace.
+
+    The file list is always complete; only bodies are elided, and every elided
+    file says so explicitly.
+    """
+    root = Path(workspace)
+    if not root.is_dir():
+        return f"{STATE_SECTION}\n(workspace not found: {workspace})"
+
+    files: list[Path] = []
+    for sub in DIGEST_DIRS:
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            if is_ignored(path.relative_to(root)):
+                continue
+            files.append(path)
+
+    if not files:
+        return f"{STATE_SECTION}\n(no Python sources found under {'/'.join(DIGEST_DIRS)})"
+
+    rel_paths = [p.relative_to(root).as_posix() for p in files]
+    listing = "\n".join(rel_paths)
+
+    # Budget for bodies; the listing itself is never cut.
+    header = f"{STATE_SECTION}\n{listing}\n\n{STATE_BODY_MARKER}\n"
+    budget = max_chars - len(header)
+
+    bodies: list[str] = []
+    elided: list[str] = []
+    for path, rel in zip(files, rel_paths, strict=True):
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            elided.append(f"[ELIDED: {rel} — unreadable]")
+            continue
+        block = f"--- {rel} ({len(content)} chars) ---\n{content}\n"
+        if len(block) <= budget:
+            bodies.append(block)
+            budget -= len(block)
+        else:
+            elided.append(
+                f"[ELIDED: {rel} — {len(content)} chars not shown. "
+                f"This file EXISTS in the workspace; do not treat it as missing.]"
+            )
+
+    out = header + "\n".join(bodies + elided)
+    if elided:
+        out += (
+            f"\n\n[{len(elided)} file(s) elided for length. They exist in the workspace.]"
+        )
+    return out
 
 
 @dataclass

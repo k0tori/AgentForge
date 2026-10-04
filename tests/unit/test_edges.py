@@ -135,6 +135,55 @@ def test_handle_replan_resets_retry_budget_and_records_reason():
     assert result["sprint_contract"] == _failed_contract()
 
 
+def test_handle_replan_rolls_the_codebase_back_to_the_task_origin(tmp_path):
+    """Without a rollback the new plan re-runs Sprint 1 on a completed codebase."""
+    from src.harness.workspace import SprintWorkspace
+
+    codebase = tmp_path / "toy"
+    (codebase / "src").mkdir(parents=True)
+    (codebase / "src" / "note.py").write_text("ORIGINAL = True\n", encoding="utf-8")
+
+    task_id = "replan-rollback-test"
+    workspace = SprintWorkspace(str(codebase), task_id, 1)
+    workspace.ensure_origin_snapshot()
+
+    # simulate sprints 1..N merging their work as checkpoints
+    (codebase / "src" / "tag.py").write_text("NEW = True\n", encoding="utf-8")
+    (codebase / "src" / "note.py").write_text("MUTATED = True\n", encoding="utf-8")
+
+    result = handle_replan({
+        "codebase_path": str(codebase),
+        "task_id": task_id,
+        "current_sprint": 3,
+        "total_sprints": 5,
+        "retry_count": 3,
+        "replan_count": 0,
+        "writes_completed": 0,
+        "loop_stop_reason": "iteration_budget",
+    })
+
+    assert result["codebase_rolled_back"] is True
+    assert not (codebase / "src" / "tag.py").exists(), "merged work must be rolled back"
+    assert (codebase / "src" / "note.py").read_text(encoding="utf-8") == "ORIGINAL = True\n"
+    assert result["current_sprint"] == 1, "sprint pointer restarts, now that the code is clean"
+    workspace.discard_origin()
+
+
+def test_handle_replan_without_snapshot_reports_it(tmp_path):
+    """No snapshot → no rollback, and the state must say so rather than pretend."""
+    codebase = tmp_path / "toy"
+    codebase.mkdir()
+
+    result = handle_replan({
+        "codebase_path": str(codebase),
+        "task_id": "no-such-task-id",
+        "current_sprint": 2,
+        "replan_count": 0,
+    })
+
+    assert result["codebase_rolled_back"] is False
+
+
 # ---------------------------------------------------------------------------
 # Multi-sprint progression (缺陷 1)
 # ---------------------------------------------------------------------------

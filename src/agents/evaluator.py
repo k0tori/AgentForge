@@ -4,7 +4,11 @@ import json
 
 from src.agents.base import BaseAgent
 from src.agents.prompts.evaluator import EVALUATOR_SYSTEM_PROMPT, EVALUATOR_USER_PROMPT
-from src.harness.evaluation.fresh_context import FreshContextEvaluator, truncate_diff
+from src.harness.evaluation.fresh_context import (
+    FreshContextEvaluator,
+    build_state_digest,
+    truncate_diff,
+)
 from src.harness.evaluation.rubric import compute_verdict
 from src.tools.file_ops import read_file
 from src.tools.test_ops import run_lint, run_tests
@@ -61,6 +65,11 @@ class EvaluatorAgent(BaseAgent):
     # Anything beyond this is elided per file, with an explicit marker.
     MAX_DIFF_CHARS: int = 24_000
 
+    # Budget for the current-state digest.  Earlier sprints merge as checkpoints,
+    # so a criterion about a file written in an earlier sprint has no diff at all
+    # — the Evaluator needs the artifact itself, not just the delta (缺陷 16).
+    MAX_STATE_CHARS: int = 24_000
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.fresh_context = FreshContextEvaluator()
@@ -70,6 +79,16 @@ class EvaluatorAgent(BaseAgent):
         code_diff = state.get("code_diff", "")
         contract = state.get("sprint_contract", [])
         codebase_path = state.get("codebase_path", "./toy-repo")
+
+        # The Evaluator tests (and now also inspects) the sprint workspace, never
+        # the original codebase.  Resolved before the prompt is built because the
+        # current-state digest is part of that prompt.
+        sprint_workspace = state.get("sprint_workspace", "")
+        if not sprint_workspace:
+            raise ValueError(
+                "sprint_workspace is not set in state — Generator must run before Evaluator. "
+                "Falling back to codebase_path would test the original code, not the Generator's output."
+            )
 
         # CRITICAL: Build isolated input — only code_diff + sprint_contract
         eval_input = self.fresh_context.build_eval_input(code_diff, contract)
@@ -95,17 +114,12 @@ class EvaluatorAgent(BaseAgent):
         user = EVALUATOR_USER_PROMPT.format(
             sprint_info=sprint_info,
             code_diff=truncate_diff(eval_input.code_diff, self.MAX_DIFF_CHARS),
+            current_state=build_state_digest(sprint_workspace, self.MAX_STATE_CHARS),
             sprint_contract=contract_text,
         )
 
         # Run computational sensors independently — test the sprint workspace,
         # not the original codebase, so results reflect Generator's actual changes.
-        sprint_workspace = state.get("sprint_workspace", "")
-        if not sprint_workspace:
-            raise ValueError(
-                "sprint_workspace is not set in state — Generator must run before Evaluator. "
-                "Falling back to codebase_path would test the original code, not the Generator's output."
-            )
         sensor_results = await self._run_sensors(sprint_workspace)
 
         # Append sensor results to user message

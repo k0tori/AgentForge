@@ -66,6 +66,7 @@ class AgentState(TypedDict, total=False):
     generator_stuck: bool  # True when the last attempt produced 0 file writes
     replan_count: int  # How many times the task was sent back to the Planner
     replan_reason: str | None  # Why the Planner was asked to re-plan
+    codebase_rolled_back: bool  # Whether replan succeeded in restoring the task origin
     error: str | None  # Error message if task failed
     cost_tracker: object  # CostTracker instance (typed as object to avoid circular import)
     cost_breakdown: dict  # Serialized per-role cost breakdown for API response

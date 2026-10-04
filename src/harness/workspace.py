@@ -17,15 +17,36 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Names never seeded, merged, or deleted by this module.
+IGNORED_NAMES = frozenset(
+    {".git", "__pycache__", ".pytest_cache", "node_modules", ".ruff_cache", ".mypy_cache"}
+)
+IGNORED_SUFFIXES = (".pyc",)
+
 # Patterns excluded when seeding or merging the workspace
-IGNORE_PATTERNS = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache", "node_modules")
+IGNORE_PATTERNS = shutil.ignore_patterns(*IGNORED_NAMES, "*.pyc")
+
+ORIGIN_PREFIX = "agentforge_origin_"
+
+
+def is_ignored(rel: Path) -> bool:
+    """True if any part of a workspace-relative path is excluded from management."""
+    if any(part in IGNORED_NAMES for part in rel.parts):
+        return True
+    return rel.name.endswith(IGNORED_SUFFIXES)
 
 
 class SprintWorkspace:
-    """Sprint 的隔离工作目录：负责 seed → 暴露路径 → merge/discard。"""
+    """Sprint 的隔离工作目录：负责 seed → 暴露路径 → merge/discard。
+
+    另外维护一份**任务起点快照**（origin），用于 replan 时回滚 codebase。
+    没有它，replan 会把 Sprint 指针倒回 1，而 codebase 里还留着已 merge 的成果 ——
+    重跑必然与既有代码冲突，且产生空 diff（见 缺陷 16）。
+    """
 
     def __init__(self, codebase_path: str, task_id: str, sprint: int) -> None:
         self.codebase_path = Path(codebase_path)
+        self.task_id = task_id
         self.path = Path(tempfile.gettempdir()) / f"agentforge_sprint_{task_id}_{sprint}"
 
     def create(self, *, force_reseed: bool = True) -> str:
@@ -56,3 +77,63 @@ class SprintWorkspace:
         if self.path.exists():
             shutil.rmtree(self.path, ignore_errors=True)
             logger.info("Sprint workspace discarded: %s", self.path)
+
+    # ------------------------------------------------------------ origin snapshot
+
+    def origin_path(self) -> Path:
+        """Where the task's starting state is kept."""
+        return Path(tempfile.gettempdir()) / f"{ORIGIN_PREFIX}{self.task_id}"
+
+    def ensure_origin_snapshot(self) -> str:
+        """Snapshot the codebase the first time this task runs. Idempotent.
+
+        Must happen before any Sprint merges, otherwise the "origin" would
+        already contain merged work and rolling back would be a no-op.
+        """
+        origin = self.origin_path()
+        if origin.exists():
+            return str(origin)
+        shutil.copytree(self.codebase_path, origin, ignore=IGNORE_PATTERNS)
+        logger.info("Task origin snapshot taken: %s -> %s", self.codebase_path, origin)
+        return str(origin)
+
+    def restore_origin(self) -> bool:
+        """Roll the codebase back to the task's starting state.
+
+        Used by replan: re-planning is only coherent if the codebase goes back to
+        where the task began. Files added since the snapshot are removed, modified
+        files are restored, and ignored paths (``.git`` …) are never touched.
+
+        Returns True when a snapshot existed and the rollback ran.
+        """
+        origin = self.origin_path()
+        if not origin.exists():
+            logger.warning("No origin snapshot for task %s — cannot roll back", self.task_id)
+            return False
+
+        keep = {
+            p.relative_to(origin)
+            for p in origin.rglob("*")
+            if p.is_file() and not is_ignored(p.relative_to(origin))
+        }
+
+        # Delete deepest-first so directories are empty by the time we reach them.
+        for path in sorted(self.codebase_path.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+            rel = path.relative_to(self.codebase_path)
+            if is_ignored(rel):
+                continue
+            if path.is_file() or path.is_symlink():
+                if rel not in keep:
+                    path.unlink()
+            elif path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+
+        shutil.copytree(origin, self.codebase_path, dirs_exist_ok=True, ignore=IGNORE_PATTERNS)
+        logger.info("Codebase rolled back to task origin: %s", self.codebase_path)
+        return True
+
+    def discard_origin(self) -> None:
+        """Drop the snapshot once the task is over."""
+        origin = self.origin_path()
+        if origin.exists():
+            shutil.rmtree(origin, ignore_errors=True)

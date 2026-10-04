@@ -23,6 +23,18 @@ Your job is to INDEPENDENTLY evaluate code against the sprint contract.
 - Only conclude that a file is absent when it does NOT appear in the manifest.
 - Never write "X appears in the diff / is absent" based on where the text ends.
 
+## Diff vs. current state — this matters
+The diff shows only what changed **in this sprint**. Earlier sprints merge as
+checkpoints, so a criterion may refer to a file that was written earlier and
+therefore produces **no diff at all** in the sprint you are evaluating.
+
+That is not a failure. Use the `=== CURRENT FILES ===` section — it lists every
+source file in the workspace as it exists **right now**, with contents. Judge
+such criteria from the current state, not from the absence of a diff.
+
+**Never fail a criterion merely because the diff is empty for it.** Fail it only
+when the current state genuinely does not satisfy it.
+
 ## Output Format
 Return a JSON object:
 {{
@@ -50,9 +62,14 @@ EVALUATOR_USER_PROMPT = """Evaluate this code diff against the sprint contract.
 
 {sprint_info}
 
-## Code Diff
+## Code Diff (what changed in this sprint)
 ```
 {code_diff}
+```
+
+## Current State of the Workspace (ground truth, as it exists now)
+```
+{current_state}
 ```
 
 ## Sprint Contract

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from src.config import settings
+from src.harness.workspace import SprintWorkspace
 from src.workflow.state import AgentState
 
 
@@ -91,13 +92,23 @@ def handle_next_sprint(state: AgentState) -> AgentState:
 def handle_replan(state: AgentState) -> AgentState:
     """Bookkeeping for a replan: send the task back to the Planner.
 
-    The sprint workspace is discarded by ``_route_and_cleanup`` (a replan means
-    the approach was wrong, so the partial code is not worth keeping).  Here we
-    reset the retry budget so the new plan gets a real chance, and hand the
-    stalled reason to the Planner so it changes approach instead of repeating it.
+    Re-planning is only coherent if the codebase goes back to where the task
+    began.  Earlier sprints merge as checkpoints, so without a rollback the new
+    plan would re-run Sprint 1 against an already-completed codebase: the
+    Generator would rewrite identical files, produce an empty diff, and the
+    Evaluator would have no evidence for anything (缺陷 16).
+
+    So: roll the codebase back to the task origin snapshot, reset the sprint
+    pointer and the retry budget, and hand the stalled reason to the Planner.
     """
     stop_reason = state.get("loop_stop_reason") or "unknown"
     writes = state.get("writes_completed", 0)
+
+    codebase_path = state.get("codebase_path", "")
+    rolled_back = False
+    if codebase_path:
+        workspace = SprintWorkspace(codebase_path, state.get("task_id", "default"), 1)
+        rolled_back = workspace.restore_origin()
 
     return {
         **state,
@@ -110,6 +121,11 @@ def handle_replan(state: AgentState) -> AgentState:
         ),
         "generator_stuck": False,
         "loop_stop_reason": "",
+        # The Planner rewrites the plan and sets current_sprint back to 1; that is
+        # only valid because the codebase was just rolled back.
+        "current_sprint": 1,
+        "total_sprints": 1,
+        "codebase_rolled_back": rolled_back,
         "eval_feedback": None,
         "sprint_workspace": "",
         "code_diff": "",
