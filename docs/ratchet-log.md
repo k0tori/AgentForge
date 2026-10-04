@@ -35,13 +35,15 @@
 | 2026-10-04 | **缺陷 11：toy-repo 测试换环境就红** —— 标准环境下 19 failed / 6 passed，根因是模型用 naive `datetime.utcnow()`，而 sqlmodel 0.0.47 要求 tz-aware | Sensor | `created_at` 改用 `datetime.now(UTC)`；toy-repo 恢复 25 passed | 本文件 2026-10-04 条目 |
 | 2026-10-04 | demo 产物（5 个 Tag 文件）跑通了却从未进版本库，处于 untracked 状态 | Guide | 提交归档（`0cba327`） | 本文件 2026-10-04 条目 |
 | 2026-10-04 | 第 8 节「验证装置」三项素材全缺：无棘轮日志、无 contract 快照、安全演示从未执行 | Guide | 建立本文件；补 contract 快照与安全演示记录 | `docs/validation/` |
-| 2026-10-04 | **缺陷 12：Evaluator 看到的 `code_diff` 被截断到 8000 字符**，于是把"我看不到"表述成"文件不存在"，污染 c1/c6/c8 三条判定 | Guide | 见「待加固」——归入批次 3 | `docs/validation/contract-snapshot-demo.md` |
 | 2026-10-04 | **缺陷 13：`execution_trace` 覆盖而非累积**（`generator.py:173`），4 次尝试只剩最后一次，trace 无法复盘 | Guide | 见「待加固」——归入批次 3 | `docs/validation/security-demo.md` |
 | 2026-10-04 | **缺陷 14：Generator 在 retry 时陷入只读死循环**，33 次工具调用里 0 个 `write_file`，3 次重试全部空转 → demo 在当前模型下不可复现 | **Hook + Guide** | `LoopController.reset_for_new_loop()` 让每次尝试独立（重复计数不再跨 retry 累积，这正是死锁根因）；`write_file` 加入 `NEVER_BLOCK_TOOLS`（屏蔽写等于保证零进展）；卡死即早停并记录 `loop_stop_reason`；新增 `replan` 边：卡死不再盲目重试，而是回退 Planner 换方案 | `docs/validation/retry-recovery-fix.md` |
 | 2026-10-04 | **缺陷 2：`BLOCKED` 只返回一句文本，无强制力**（2026-10-04 首次拿到实证） | Hook | `GeneratorAgent._blocked_message()` 改为带具体工具名与三条明确出路（立刻写 / 换文件 / 如实报告被什么卡住） | 同上 |
 | 2026-10-04 | **缺陷 3：`LoopController` 状态跨 Sprint/retry 累积**（超时时钟从 agent 构造时起算，不是本次尝试） | Hook | `reset_for_new_loop()` 同时重置超时时钟与 token 基线 | 同上 |
 | 2026-10-04 | **缺陷 13：`execution_trace` 覆盖而非累积**，4 次尝试只剩最后一次，无法复盘 | Guide | 改为 `state.get("execution_trace") + tool_calls_log` 累积；`fresh_context.py` 的 `forbidden_keys` 同步加入新增的 Generator 内部诊断字段，确保它们绝不进入 Evaluator 视野 | 同上 |
 | 2026-10-04 | **缺陷 15：合同缺"代码能不能跑"这条标准 → 虚假 PASS** —— Planner 产出的 10 条全是结构存在性检查，Evaluator 逐条判 PASS，一份 `ImportError` 的代码被 merge | **Guide + Sensor** | Planner 侧新增 `MANDATORY_CRITERIA` 闸门：合同必须包含"测试通过"与"应用可导入"两条，且不占用 LLM 的 10 条配额；Evaluator 侧的 Sensor 摘要补上 `exit_code`，并在非 0/1 退出码时显式警告"0 failed 不等于成功"（收集错误时 pytest 返回 `0 passed / 0 failed / exit 4`，旧摘要读起来像"没有失败"） | `docs/validation/retry-recovery-fix.md` |
+| 2026-10-04 | **缺陷 1：多 Sprint 推进未实现，且合同是全局的** —— Planner 合理地拆出 5 个 Sprint，Generator 只执行 Sprint 1，而合同覆盖全部 5 个 → 后面的标准永远不可能满足 | **Guide + Hook** | 验收标准改为**按 Sprint 分片**（挂在 `Step.criteria` 上，`sprint_contract` 只描述当前 Sprint）；新增 `next_sprint` 节点推进 `current_sprint` 并把下一个 Sprint 的标准装载进来；每个 Sprint PASS 都 merge（作为检查点），下一个 Sprint 从已更新的 codebase 重新 seed；Sprint id 归一化为 1..N 并重映射 dependencies；Planner 未给出分片标准时**收敛为单 Sprint**（空合同在构造上不可满足） | `docs/validation/multi-sprint-fix.md` |
+| 2026-10-04 | **缺陷 12：Evaluator 看到的 diff 被截断 → 把"我看不到"说成"文件不存在"** —— Tag 任务真实 diff 长 11,896 字符，Evaluator 只看到前 8,000 | **Guide + Sensor** | diff 改为带 `=== CHANGED FILES (N) ===` 清单；截断改为**按文件省略**并显式标注 `[ELIDED: … 这个文件确实被改了]`，绝不静默丢掉尾部；Evaluator 的 prompt 明确"清单是权威、被省略不等于不存在"；diff 预算提到 24,000 | `docs/validation/multi-sprint-fix.md` |
+| 2026-10-04 | **空合同 = 立即 PASS** —— `all([])` 为 True，空合同会直接路由到 `end` 并 merge 任意产出 | Hook | `route_after_evaluate` 增加显式空合同分支 → `escalate`；`handle_escalation` 对空合同给出专属信息（不再谎称"重试超限"） | `tests/unit/test_edges.py::test_empty_contract_never_counts_as_pass` |
 
 ---
 
@@ -53,7 +55,7 @@
 | 缺陷 | 当前状态 | 计划批次 |
 |---|---|---|
 | 缺陷 9：PG 6 张表不存在 | 未修 | 批次 2 |
-| 缺陷 1：多 Sprint 推进未实现 | 未修 | 批次 4 |
+| 缺陷 1：多 Sprint 推进未实现 | **已修** | — |
 | 缺陷 2：重复检测触发后无强制力 | **已修** | — |
 | 缺陷 3：LoopController 状态跨 Sprint 累积 | **已修** | — |
 | 缺陷 4：`RepeatDetector` 死代码 | 未修 | 批次 4 |
@@ -61,7 +63,7 @@
 | 缺陷 6：RAG 工具注册但从未被调用 | 未修 | 批次 5 |
 | 缺陷 7：`run_tests`/`run_lint` 的 `readOnlyHint` 不准 | 未修 | 批次 4 |
 | 缺陷 8：Rule of Two 未接入注册链路 | 未修 | 批次 4 |
-| 缺陷 12：Evaluator 的 code_diff 被截断 → 假阴性 | 未修 | 批次 3 |
+| 缺陷 12：Evaluator 的 code_diff 被截断 → 假阴性 | **已修** | — |
 | 缺陷 13：`execution_trace` 覆盖而非累积 | **已修** | — |
 | 缺陷 14：Generator retry 只读死循环，demo 不可复现 | **已修** | — |
 | 缺陷 15：合同缺"能不能跑"的标准 → 虚假 PASS | **已修** | — |

@@ -57,6 +57,7 @@ async def _run(codebase: str, intent: str, task_id: str) -> dict:
             "final_verdict": state.get("final_verdict"),
             "retry_count": state.get("retry_count"),
             "current_sprint": state.get("current_sprint"),
+            "total_sprints": state.get("total_sprints"),
             "error": state.get("error"),
             # Loop diagnostics (added with the retry-recovery work)
             "loop_stop_reason": state.get("loop_stop_reason"),
@@ -114,6 +115,7 @@ def main() -> int:
     outcome = payload["outcome"]
     print("")
     print(f"final_verdict   = {outcome['final_verdict']}")
+    print(f"sprint          = {outcome['current_sprint']} / {outcome['total_sprints']}")
     print(f"retry_count     = {outcome['retry_count']}")
     print(f"replan_count    = {outcome['replan_count']}")
     print(f"loop_stop_reason= {outcome['loop_stop_reason']}")

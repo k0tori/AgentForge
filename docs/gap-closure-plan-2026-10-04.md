@@ -346,3 +346,55 @@ Evaluator 侧的 Sensor 摘要补上 `exit_code` 并在非 0/1 时显式警告 �
 **不建议再调 `MAX_ITERATIONS` 或换模型来"修" demo。** 证据指向的是架构缺口：
 Planner 会（合理地）把任务拆成多个 Sprint，而执行层只能跑第一个。
 把合同按 Sprint 分片 + 实现 `current_sprint` 递增，才是让 demo 稳定复现的正确修法。
+
+---
+
+## 13. 批次 4b 完成：多 Sprint 已打通，但暴露了缺陷 16
+
+批次 4b 修了缺陷 1（多 Sprint 推进 + 合同按 Sprint 分片）、缺陷 12（diff 截断），
+以及一个连带发现的"空合同 = 立即 PASS"漏洞。新增 24 个测试，全量 **139 passed, 3 xfailed**。
+完整记录见 `docs/validation/multi-sprint-fix.md`。
+
+### 多 Sprint 确实工作了
+
+| | 批次 4-prime | 批次 4b |
+|---|---|---|
+| 到达的 Sprint | **永远停在 1** | **推进到 Sprint 4** |
+| codebase 最终状态 | 无产物 | Tag 实现**全部 merge 落盘** |
+| codebase 测试 | — | **34 passed** |
+
+**这是 demo 第一次真正产出可用产物** —— 尽管运行的 `final_verdict` 仍是 FAIL。
+
+### 缺陷 16（新，P0，未修）：replan 与已 merge 成果的交互
+
+trace 还原的时间线：阶段一跑完 Sprint 1→4（每步 PASS 并 merge），Sprint 5 失败触发 replan；
+replan 丢弃工作区后，`PlannerAgent.execute` **无条件把 `current_sprint` 重置为 1**，
+而 codebase 里仍保留着前四个 Sprint 的成果。
+
+于是 Sprint 1 在"已经完成"的 codebase 上重跑：Generator 重写内容完全相同的文件 →
+**diff 为空** → Evaluator 拿不到任何证据 → Default-FAIL 把标准卡在 FAIL →
+反馈说"router 不存在"（它明明存在，只是没产生 diff）→ stuck → escalate。
+
+**"没有证据"被当成了"没有实现"。** 与缺陷 12 同源：Default-FAIL 要求"有证据才能翻 PASS"，
+但当正确实现已存在于 codebase、只是没产生 diff 时，**证据无从产生**。
+
+两处独立成因：① replan 倒回 Sprint 指针；② Evaluator 只能看到 diff，看不到当前状态。
+
+### 修订后的推进顺序
+
+```
+批次 0 ✅ → 批次 1 ✅ → 批次 4-prime ✅ → 批次 4b ✅
+      ↓
+批次 4c：缺陷 16 —— 让 Evaluator 看到"当前状态"而不只是"增量"
+      ↓                    ← 这是当前唯一阻塞点
+批次 2 → 批次 3 → 批次 5 → 批次 6
+```
+
+**建议先做"证据通道"（方向 A）而不是"replan 回滚"（方向 B）**：
+只要 Evaluator 能看到当前状态，B 的问题就不会表现为假失败，而且 A 对**所有** Sprint
+都成立，不只在 replan 之后。两种方向的详细权衡见 `docs/validation/multi-sprint-fix.md` 第 4 节。
+
+### 成本提醒
+
+批次 4b 的端到端验证：**14 分 52 秒 / ¥1.4454 / 1,280,810 tokens**。
+多 Sprint 意味着成倍的真实 API 调用。**每次端到端验证都是这个量级，建议验证前确认预算。**

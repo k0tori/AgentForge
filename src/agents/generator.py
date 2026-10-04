@@ -14,6 +14,7 @@ from src.agents.prompts.generator import (
     GENERATOR_SYSTEM_PROMPT,
     GENERATOR_USER_PROMPT,
 )
+from src.harness.evaluation.fresh_context import build_diff_text
 from src.harness.loop.controller import LoopController
 from src.harness.safety.hooks import pre_write_hook
 from src.harness.workspace import SprintWorkspace
@@ -262,12 +263,13 @@ class GeneratorAgent(BaseAgent):
             return f"Error: {e}"
 
     def _compute_diff(self, sprint_workspace: str, codebase_path: str) -> str:
-        """Compute a unified diff between sprint_workspace and codebase_path.
+        """Compute the diff between sprint_workspace and codebase_path.
 
-        Skips unchanged files. Produces ``--- a/`` / ``+++ b/`` for modified
-        files and ``--- /dev/null`` / ``+++ b/`` for genuinely new files.
+        Emits a manifest of every changed file followed by the unified diff, so the
+        Evaluator can tell "this file did not change" apart from "this file was
+        cut off" (缺陷 12).
         """
-        diff_parts: list[str] = []
+        entries: list[tuple[str, str, str]] = []
         for root, dirs, files in os.walk(sprint_workspace):
             dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", "node_modules", ".pytest_cache")]
             for fname in files:
@@ -299,10 +301,13 @@ class GeneratorAgent(BaseAgent):
                     )
                     diff_str = "".join(diff_lines)
                     if diff_str:
-                        diff_parts.append(diff_str)
+                        entries.append(("M", rel_path, diff_str))
                 else:
-                    diff_parts.append(
-                        f"--- /dev/null\n+++ b/{rel_path}\n{new_content}"
-                    )
+                    entries.append((
+                        "A",
+                        rel_path,
+                        f"--- /dev/null\n+++ b/{rel_path}\n{new_content}",
+                    ))
 
-        return "\n".join(diff_parts) if diff_parts else "(no changes)"
+        entries.sort(key=lambda e: e[1])
+        return build_diff_text(entries)

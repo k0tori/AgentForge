@@ -5,14 +5,6 @@ from typing import Literal, TypedDict
 from pydantic import BaseModel, Field
 
 
-class Step(BaseModel):
-    """A single step in the execution plan."""
-
-    id: int
-    description: str
-    dependencies: list[int] = Field(default_factory=list)
-
-
 class Criterion(BaseModel):
     """A single acceptance criterion in the sprint contract.
 
@@ -23,6 +15,21 @@ class Criterion(BaseModel):
     description: str
     status: Literal["FAIL", "PASS"] = "FAIL"
     evidence: str = ""
+
+
+class Step(BaseModel):
+    """A single Sprint in the execution plan.
+
+    Each Sprint carries its **own** criteria.  A global contract spanning every
+    Sprint cannot work: the Generator only ever executes one Sprint at a time, so
+    criteria belonging to later Sprints are unsatisfiable and the run can never
+    reach "all PASS" (缺陷 1).
+    """
+
+    id: int
+    description: str
+    dependencies: list[int] = Field(default_factory=list)
+    criteria: list[Criterion] = Field(default_factory=list)
 
 
 class ToolCall(BaseModel):
@@ -41,16 +48,17 @@ class AgentState(TypedDict, total=False):
     """
 
     request: str  # User's functional request
-    plan: list[dict]  # Planner output: list of Steps
-    sprint_contract: list[dict]  # Acceptance criteria, all start FAIL
+    plan: list[dict]  # Planner output: list of Steps, each carrying its own criteria
+    sprint_contract: list[dict]  # Criteria of the CURRENT sprint only, all start FAIL
     execution_trace: list[dict]  # Generator's tool calls (only Generator sees this)
     code_diff: str  # Generator's final code output
     eval_feedback: str | None  # Evaluator's specific feedback for retries
-    retry_count: int  # Current retry count
+    retry_count: int  # Retries used on the CURRENT sprint
     task_id: str  # Task UUID for tracking
     codebase_path: str  # Path to the target codebase
     sprint_workspace: str  # 本轮 Sprint 的隔离工作目录路径
-    current_sprint: int  # Current sprint number
+    current_sprint: int  # Current sprint number (advances on each sprint PASS)
+    total_sprints: int  # Number of sprints in the plan (set by the Planner)
     final_verdict: str | None  # Sprint-level verdict (report only, not routing)
     sensor_target: str  # Path sensors actually tested (auditable evidence)
     loop_stop_reason: str  # Why the Generator's tool loop ended (diagnostic, not routing)

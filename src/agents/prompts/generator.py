@@ -14,6 +14,13 @@ Your job is to implement code that satisfies the sprint contract, following exis
 - Provide evidence for each criterion you satisfy
 - All write_file calls MUST use paths under: {sprint_workspace}
 
+## Scope
+- Implement ONLY the sprint contract below. Later sprints are not your concern —
+  do not attempt work that belongs to them, and do not treat their absence as a failure.
+- Once you know what to write, WRITE IT. Re-reading the same file a third time does
+  not produce new information; spend that effort on write_file instead.
+- If a criterion is already satisfied by existing code, say so rather than rewriting it.
+
 ## Available Tools
 - read_file(path): Read a file's content from the codebase
 - list_directory(path): List directory structure (use codebase_path, not random paths)

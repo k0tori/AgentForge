@@ -15,6 +15,14 @@ Your job is to INDEPENDENTLY evaluate code against the sprint contract.
 3. For each criterion, check if the code_diff satisfies it
 4. For each criterion, provide PASS/FAIL with specific evidence
 
+## How to read the diff
+- The diff starts with a `=== CHANGED FILES (N) ===` manifest listing every file
+  that was added (A) or modified (M). Treat that manifest as authoritative.
+- A file in the manifest EXISTS, even if its body was elided for length.
+  `[ELIDED: ...]` means "changed but not shown here" — it never means "missing".
+- Only conclude that a file is absent when it does NOT appear in the manifest.
+- Never write "X appears in the diff / is absent" based on where the text ends.
+
 ## Output Format
 Return a JSON object:
 {{
@@ -39,6 +47,8 @@ Return a JSON object:
 """
 
 EVALUATOR_USER_PROMPT = """Evaluate this code diff against the sprint contract.
+
+{sprint_info}
 
 ## Code Diff
 ```

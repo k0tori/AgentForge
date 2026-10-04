@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 from src.config import settings
-from src.workflow.edges import handle_escalation, handle_replan, route_after_evaluate
+from src.workflow.edges import (
+    handle_escalation,
+    handle_next_sprint,
+    handle_replan,
+    route_after_evaluate,
+)
 
 
 def test_all_pass_routes_to_end():
@@ -128,3 +133,114 @@ def test_handle_replan_resets_retry_budget_and_records_reason():
     assert "stuck" in result["replan_reason"]
     # the contract itself is untouched — only the Planner rewrites it
     assert result["sprint_contract"] == _failed_contract()
+
+
+# ---------------------------------------------------------------------------
+# Multi-sprint progression (缺陷 1)
+# ---------------------------------------------------------------------------
+
+
+def _two_sprint_plan() -> list[dict]:
+    return [
+        {"id": 1, "description": "models", "dependencies": [],
+         "criteria": [{"id": "s1c1", "description": "Tag model exists", "status": "FAIL", "evidence": ""}]},
+        {"id": 2, "description": "router", "dependencies": [1],
+         "criteria": [{"id": "s2c1", "description": "Tag router exists", "status": "FAIL", "evidence": ""}]},
+    ]
+
+
+def _passing(criteria: list[dict]) -> list[dict]:
+    return [{**c, "status": "PASS"} for c in criteria]
+
+
+def test_passing_intermediate_sprint_routes_to_next_sprint():
+    """A passed sprint with more work left must advance, not end the task."""
+    plan = _two_sprint_plan()
+    state = {
+        "plan": plan,
+        "sprint_contract": _passing(plan[0]["criteria"]),
+        "current_sprint": 1,
+        "total_sprints": 2,
+        "retry_count": 0,
+    }
+    assert route_after_evaluate(state) == "next_sprint"
+
+
+def test_passing_final_sprint_routes_to_end():
+    """The last sprint passing is what actually completes the task."""
+    plan = _two_sprint_plan()
+    state = {
+        "plan": plan,
+        "sprint_contract": _passing(plan[1]["criteria"]),
+        "current_sprint": 2,
+        "total_sprints": 2,
+        "retry_count": 0,
+    }
+    assert route_after_evaluate(state) == "end"
+
+
+def test_empty_contract_never_counts_as_pass():
+    """`all([])` is True — an empty contract must not silently merge the workspace."""
+    state = {
+        "sprint_contract": [],
+        "current_sprint": 1,
+        "total_sprints": 1,
+        "retry_count": 0,
+    }
+    assert route_after_evaluate(state) == "escalate"
+
+
+def test_handle_next_sprint_advances_and_loads_next_criteria():
+    """The contract must follow the sprint pointer, or the two fall out of sync."""
+    plan = _two_sprint_plan()
+    state = {
+        "plan": plan,
+        "sprint_contract": _passing(plan[0]["criteria"]),
+        "current_sprint": 1,
+        "total_sprints": 2,
+        "retry_count": 3,
+        "generator_stuck": True,
+        "eval_feedback": "old",
+        "sprint_workspace": "/tmp/x",
+        "code_diff": "old diff",
+    }
+    result = handle_next_sprint(state)
+
+    assert result["current_sprint"] == 2
+    assert [c["id"] for c in result["sprint_contract"]] == ["s2c1"]
+    assert result["retry_count"] == 0, "the new sprint gets a fresh retry budget"
+    assert result["generator_stuck"] is False
+    assert result["eval_feedback"] is None
+    assert result["sprint_workspace"] == ""
+    assert result["code_diff"] == ""
+
+
+def test_handle_next_sprint_without_criteria_escalates_next_round():
+    """A missing contract for the next sprint is a dead end, not a free pass."""
+    state = {
+        "plan": [{"id": 1, "description": "a", "dependencies": [], "criteria": []}],
+        "sprint_contract": [],
+        "current_sprint": 1,
+        "total_sprints": 2,
+    }
+    result = handle_next_sprint(state)
+
+    assert result["current_sprint"] == 2
+    assert result["sprint_contract"] == []
+    assert route_after_evaluate(result) == "escalate"
+
+
+def test_escalation_names_the_sprint_and_handles_empty_contract():
+    """Escalating on an empty contract must not claim 'max retries exceeded'."""
+    empty = handle_escalation({"sprint_contract": [], "current_sprint": 2, "total_sprints": 3})
+    assert empty["final_verdict"] == "FAIL"
+    assert "empty contract" in empty["error"]
+    assert "Sprint 2/3" in empty["error"]
+
+    failed = handle_escalation({
+        "sprint_contract": [{"id": "c1", "description": "x", "status": "FAIL", "evidence": "e"}],
+        "current_sprint": 3,
+        "total_sprints": 3,
+    })
+    assert "Sprint 3/3" in failed["error"]
+    assert "Unresolved" in failed["error"]

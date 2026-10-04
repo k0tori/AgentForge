@@ -21,6 +21,8 @@ from src.workflow.state import AgentState, Criterion, Step
 # (see docs/gap-closure-plan-2026-10-04.md, 缺陷 15).
 #
 # So the two most important questions are not left to the LLM's discretion.
+# They are attached to the FINAL sprint — the completion gate — because an
+# intermediate sprint may legitimately leave the project mid-flight.
 MANDATORY_CRITERIA: list[dict] = [
     {
         "id": "mandatory-tests-pass",
@@ -41,6 +43,47 @@ MANDATORY_CRITERIA: list[dict] = [
         "evidence": "",
     },
 ]
+
+
+def _as_int(value: object) -> int | None:
+    """Best-effort int conversion; returns None instead of raising."""
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_criteria(raw: object, limit: int) -> list[Criterion]:
+    """Parse a criteria list defensively, forcing Default-FAIL on every entry.
+
+    A malformed entry must not kill the whole plan — it is dropped instead.
+    Default-FAIL is applied here rather than trusted from the LLM's output.
+    """
+    if not isinstance(raw, list):
+        return []
+    out: list[Criterion] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        if not item.get("id") or not item.get("description"):
+            continue
+        try:
+            out.append(Criterion(id=str(item["id"]), description=str(item["description"])))
+        except ValueError:
+            continue
+    return out[:limit]
+
+
+def _dedupe(criteria: list[Criterion]) -> list[Criterion]:
+    """Drop criteria with ids that have already been seen, preserving order."""
+    seen: set[str] = set()
+    out: list[Criterion] = []
+    for c in criteria:
+        if c.id in seen:
+            continue
+        seen.add(c.id)
+        out.append(c)
+    return out
 
 
 class PlannerAgent(BaseAgent):
@@ -86,26 +129,78 @@ class PlannerAgent(BaseAgent):
         # Extract JSON from response
         result = extract_json(content)
 
-        # Parse and validate
-        plan = [Step(**s).model_dump() for s in result.get("plan", [])][:self.max_sprints]
-        contract = [Criterion(**c).model_dump() for c in result.get("sprint_contract", [])][:self.max_criteria]
-
-        # Ensure all criteria start as FAIL
-        for c in contract:
-            c["status"] = "FAIL"
-            c["evidence"] = ""
-
-        # Append the non-negotiable criteria.  The cap above applies to the LLM's
-        # own list; these are added on top because dropping them would defeat the
-        # point of having them.
-        existing_ids = {c["id"] for c in contract}
-        for mandatory in MANDATORY_CRITERIA:
-            if mandatory["id"] not in existing_ids:
-                contract.append(dict(mandatory))
+        plan = self._build_plan(result)
 
         return {
             **state,
             "plan": plan,
-            "sprint_contract": contract,
+            "sprint_contract": [dict(c) for c in plan[0]["criteria"]],
             "current_sprint": 1,
+            "total_sprints": len(plan),
         }
+
+    def _build_plan(self, result: dict) -> list[dict]:
+        """Turn the Planner's JSON into a plan whose every Sprint owns its criteria.
+
+        Also normalises Sprint ids to 1..N.  The Generator locates its work with
+        ``step["id"] == current_sprint``, so non-sequential ids (1, 3, 5 …) would
+        silently match nothing and the Sprint would run with a generic goal.
+        """
+        raw_steps = result.get("plan")
+        raw_steps = raw_steps if isinstance(raw_steps, list) else []
+        top_level = _parse_criteria(result.get("sprint_contract"), self.max_criteria)
+
+        steps: list[Step] = []
+        id_map: dict[int, int] = {}
+        for raw in raw_steps[: self.max_sprints]:
+            if not isinstance(raw, dict):
+                continue
+            new_id = len(steps) + 1
+            old_id = _as_int(raw.get("id"))
+            if old_id is not None:
+                id_map[old_id] = new_id
+            steps.append(Step(
+                id=new_id,
+                description=str(raw.get("description") or f"Sprint {new_id}"),
+                dependencies=[d for d in (raw.get("dependencies") or []) if isinstance(d, int)],
+                criteria=_parse_criteria(raw.get("criteria"), self.max_criteria),
+            ))
+
+        # Remap dependencies through the id normalisation so they stay meaningful.
+        for step in steps:
+            step.dependencies = [id_map.get(d, d) for d in step.dependencies]
+
+        # Multi-sprint only works when EVERY sprint owns its criteria.  Otherwise
+        # collapse to a single sprint: one coherent contract beats N sprints where
+        # sprint 2..N have an empty contract — and an empty contract is unsatisfiable
+        # by construction, so the run could never finish.
+        if not steps or not all(step.criteria for step in steps):
+            steps = [self._collapse_to_single_sprint(steps, top_level)]
+
+        # The mandatory criteria are the completion gate, so they belong to the
+        # FINAL sprint.  Putting them on every sprint would fail intermediate
+        # sprints for leaving the project mid-flight, which is legitimate.
+        final = steps[-1]
+        final.criteria = _dedupe(final.criteria + [
+            Criterion(id=m["id"], description=m["description"]) for m in MANDATORY_CRITERIA
+        ])
+
+        return [step.model_dump() for step in steps]
+
+    def _collapse_to_single_sprint(
+        self,
+        steps: list[Step],
+        top_level: list[Criterion],
+    ) -> Step:
+        """Merge every sprint's criteria into one sprint when the split is unusable."""
+        merged: list[Criterion] = []
+        for step in steps:
+            merged.extend(step.criteria)
+        merged.extend(top_level)
+        description = "; ".join(s.description for s in steps) or "Complete the request"
+        return Step(
+            id=1,
+            description=description[:500],
+            dependencies=[],
+            criteria=_dedupe(merged)[: self.max_criteria],
+        )

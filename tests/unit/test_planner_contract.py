@@ -123,6 +123,131 @@ async def test_mandatory_criteria_survive_the_cap(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# Per-sprint contracts (缺陷 1)
+# ---------------------------------------------------------------------------
+
+
+def _multi_sprint_payload() -> dict:
+    return {
+        "plan": [
+            {
+                "id": 1,
+                "description": "models",
+                "dependencies": [],
+                "criteria": [{"id": "s1c1", "description": "Tag model exists"}],
+            },
+            {
+                "id": 2,
+                "description": "schemas",
+                "dependencies": [1],
+                "criteria": [{"id": "s2c1", "description": "Tag schemas exist"}],
+            },
+            {
+                "id": 3,
+                "description": "router",
+                "dependencies": [2],
+                "criteria": [{"id": "s3c1", "description": "Tag router exists"}],
+            },
+        ],
+    }
+
+
+async def test_each_sprint_keeps_its_own_criteria(tmp_path: Path):
+    """A sprint's criteria must not leak into other sprints."""
+    codebase = _make_codebase(tmp_path / "toy")
+    agent = PlannerAgent(_JsonLLM(_multi_sprint_payload()))
+
+    result = await agent.execute(_state(codebase))
+    plan = result["plan"]
+
+    assert [s["id"] for s in plan] == [1, 2, 3]
+    assert [c["id"] for c in plan[0]["criteria"]] == ["s1c1"]
+    assert [c["id"] for c in plan[1]["criteria"]] == ["s2c1"]
+    assert [c["id"] for c in plan[2]["criteria"]][:1] == ["s3c1"]
+
+
+async def test_current_contract_is_only_the_first_sprint(tmp_path: Path):
+    """sprint_contract must describe the CURRENT sprint, not the whole plan."""
+    codebase = _make_codebase(tmp_path / "toy")
+    agent = PlannerAgent(_JsonLLM(_multi_sprint_payload()))
+
+    result = await agent.execute(_state(codebase))
+
+    assert result["total_sprints"] == 3
+    assert result["current_sprint"] == 1
+    assert [c["id"] for c in result["sprint_contract"]] == ["s1c1"]
+
+
+async def test_mandatory_criteria_go_to_the_final_sprint(tmp_path: Path):
+    """Intermediate sprints may leave the project mid-flight; only the last must gate."""
+    codebase = _make_codebase(tmp_path / "toy")
+    agent = PlannerAgent(_JsonLLM(_multi_sprint_payload()))
+
+    result = await agent.execute(_state(codebase))
+    plan = result["plan"]
+
+    first_ids = {c["id"] for c in plan[0]["criteria"]}
+    last_ids = {c["id"] for c in plan[-1]["criteria"]}
+
+    for mandatory in MANDATORY_CRITERIA:
+        assert mandatory["id"] not in first_ids
+        assert mandatory["id"] in last_ids
+
+
+async def test_sprint_ids_are_normalised_and_dependencies_remapped(tmp_path: Path):
+    """Non-sequential ids would silently match nothing in the Generator."""
+    codebase = _make_codebase(tmp_path / "toy")
+    payload = {
+        "plan": [
+            {"id": 10, "description": "a", "dependencies": [],
+             "criteria": [{"id": "a1", "description": "x"}]},
+            {"id": 30, "description": "b", "dependencies": [10],
+             "criteria": [{"id": "b1", "description": "y"}]},
+        ],
+    }
+    agent = PlannerAgent(_JsonLLM(payload))
+
+    result = await agent.execute(_state(codebase))
+    plan = result["plan"]
+
+    assert [s["id"] for s in plan] == [1, 2]
+    assert plan[1]["dependencies"] == [1], "dependency ids must follow the renumbering"
+
+
+async def test_plan_collapses_to_one_sprint_when_a_sprint_lacks_criteria(tmp_path: Path):
+    """An empty contract is unsatisfiable by construction, so the split is refused."""
+    codebase = _make_codebase(tmp_path / "toy")
+    payload = {
+        "plan": [
+            {"id": 1, "description": "models", "dependencies": [],
+             "criteria": [{"id": "s1c1", "description": "Tag model exists"}]},
+            {"id": 2, "description": "schemas", "dependencies": [1]},  # no criteria
+        ],
+    }
+    agent = PlannerAgent(_JsonLLM(payload))
+
+    result = await agent.execute(_state(codebase))
+
+    assert result["total_sprints"] == 1
+    ids = {c["id"] for c in result["sprint_contract"]}
+    assert "s1c1" in ids
+    for mandatory in MANDATORY_CRITERIA:
+        assert mandatory["id"] in ids
+
+
+async def test_empty_planner_output_still_yields_a_definition_of_done(tmp_path: Path):
+    """Even a useless LLM response must not produce an empty contract."""
+    codebase = _make_codebase(tmp_path / "toy")
+    agent = PlannerAgent(_JsonLLM({}))
+
+    result = await agent.execute(_state(codebase))
+
+    assert result["total_sprints"] == 1
+    assert result["sprint_contract"], "contract must never be empty"
+    assert all(c["status"] == "FAIL" for c in result["sprint_contract"])
+
+
+# ---------------------------------------------------------------------------
 # Sensor summary shown to the Evaluator
 # ---------------------------------------------------------------------------
 

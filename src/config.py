@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     # DeepSeek API (empty default allows tests to import without .env)
     DEEPSEEK_API_KEY: str = ""
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
-    DEEPSEEK_MODEL: str = "deepseek-chat"
+    DEEPSEEK_MODEL: str = "deepseek-flash"
 
     # Storage
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/agentforge"

@@ -4,7 +4,7 @@ import json
 
 from src.agents.base import BaseAgent
 from src.agents.prompts.evaluator import EVALUATOR_SYSTEM_PROMPT, EVALUATOR_USER_PROMPT
-from src.harness.evaluation.fresh_context import FreshContextEvaluator
+from src.harness.evaluation.fresh_context import FreshContextEvaluator, truncate_diff
 from src.harness.evaluation.rubric import compute_verdict
 from src.tools.file_ops import read_file
 from src.tools.test_ops import run_lint, run_tests
@@ -54,6 +54,13 @@ class EvaluatorAgent(BaseAgent):
     CRITICAL: This agent sees ONLY code_diff + sprint_contract.
     It NEVER sees execution_trace or Generator's intermediate attempts.
     """
+
+    # Budget for the diff body.  Larger than the generic 8000-char truncation
+    # because a real multi-file sprint diff runs to ~12k, and cutting it off is
+    # what made the Evaluator report existing files as absent (缺陷 12).
+    # Anything beyond this is elided per file, with an explicit marker.
+    MAX_DIFF_CHARS: int = 24_000
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.fresh_context = FreshContextEvaluator()
@@ -76,9 +83,18 @@ class EvaluatorAgent(BaseAgent):
 
         # Build prompt with ONLY the isolated input
         contract_text = json.dumps(eval_input.sprint_contract, indent=2)
+        current_sprint = state.get("current_sprint", 1)
+        total_sprints = state.get("total_sprints", 1)
+        sprint_info = (
+            f"This is sprint {current_sprint} of {total_sprints}. The Generator was only "
+            "asked to complete THIS sprint. Evaluate only the criteria listed below — work "
+            "belonging to later sprints is not expected yet, so do not fail a criterion "
+            "because of something a later sprint will add."
+        )
         system = EVALUATOR_SYSTEM_PROMPT.format(conventions=self._truncate(conventions))
         user = EVALUATOR_USER_PROMPT.format(
-            code_diff=self._truncate(eval_input.code_diff),
+            sprint_info=sprint_info,
+            code_diff=truncate_diff(eval_input.code_diff, self.MAX_DIFF_CHARS),
             sprint_contract=contract_text,
         )
 
