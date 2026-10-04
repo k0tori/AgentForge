@@ -179,6 +179,11 @@ class EvaluatorAgent(BaseAgent):
             "final_verdict": sprint_verdict,
             "retry_count": retry_count,
             "sensor_target": sprint_workspace,
+            # Surfaced so the persistence layer can fill
+            # ``evaluations.dimensions`` / ``evaluations.blocking_issues``.
+            # Report-only, exactly like ``final_verdict``: neither feeds routing.
+            "dimension_scores": dimension_scores,
+            "blocking_issues": blocking,
         }
 
     async def _run_sensors(self, sprint_workspace: str) -> dict:

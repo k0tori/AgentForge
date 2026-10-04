@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -35,3 +36,37 @@ class TaskStatusResponse(BaseModel):
     task_id: uuid.UUID
     status: str
     result: dict[str, Any] | None = None
+
+
+class TaskTraceResponse(BaseModel):
+    """Response for ``GET /tasks/{id}/trace`` (design doc 12.1, ``traces``).
+
+    Entries are returned as-is rather than through a strict model: the trace is
+    the raw record of what the Generator did, and re-shaping it would defeat the
+    point of having it.
+    """
+
+    task_id: uuid.UUID
+    trace: list[dict[str, Any]] = Field(default_factory=list)
+    total_tokens: int | None = None
+    total_duration_ms: int | None = None
+    estimated_cost_cny: float | None = None
+    created_at: datetime | None = None
+
+
+class EvaluationRecord(BaseModel):
+    """One ``evaluations`` row."""
+
+    sprint_number: int | None = None
+    verdict: str
+    dimensions: dict[str, Any] = Field(default_factory=dict)
+    blocking_issues: list[Any] | None = None
+    non_blocking_issues: list[Any] | None = None
+    created_at: datetime | None = None
+
+
+class TaskEvaluationsResponse(BaseModel):
+    """Response for ``GET /tasks/{id}/eval``."""
+
+    task_id: uuid.UUID
+    evaluations: list[EvaluationRecord] = Field(default_factory=list)

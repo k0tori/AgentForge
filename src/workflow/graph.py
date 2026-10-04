@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from langgraph.graph import END, StateGraph
 
@@ -19,6 +20,7 @@ from src.agents.planner import PlannerAgent
 from src.harness.observability.cost import CostTracker  # noqa: I001
 from src.harness.workspace import SprintWorkspace
 from src.llm.client import LLMClient
+from src.storage.persistence import default_recorder as persistence
 from src.workflow.edges import (
     handle_escalation,
     handle_next_sprint,
@@ -66,6 +68,24 @@ def _route_and_cleanup(state: AgentState) -> str:
     return route
 
 
+def _recording(node, hook):
+    """Wrap a graph node so its result is also written to the database.
+
+    The hook is a :class:`~src.storage.persistence.PersistenceRecorder` method,
+    and it never raises — persistence is a side channel, so a database outage
+    must not change what the graph does.  Only nodes that produce something
+    worth persisting are wrapped; ``generate`` is not, because its output is
+    already carried into the evaluation that follows it.
+    """
+
+    async def wrapped(state: AgentState) -> AgentState:
+        result = await node(state)
+        await hook(result)
+        return result
+
+    return wrapped
+
+
 def build_graph() -> StateGraph:
     """Build the LangGraph StateGraph for the PGE loop.
 
@@ -80,9 +100,9 @@ def build_graph() -> StateGraph:
     graph = StateGraph(AgentState)
 
     # Add nodes with safe_execute for error handling
-    graph.add_node("plan", planner.safe_execute)
+    graph.add_node("plan", _recording(planner.safe_execute, persistence.plan_recorded))
     graph.add_node("generate", generator.safe_execute)
-    graph.add_node("evaluate", evaluator.safe_execute)
+    graph.add_node("evaluate", _recording(evaluator.safe_execute, persistence.evaluation_recorded))
     graph.add_node("escalate", handle_escalation)
     graph.add_node("replan", handle_replan)
     graph.add_node("next_sprint", handle_next_sprint)
@@ -140,6 +160,10 @@ async def run_task(request: str, codebase_path: str, task_id: str = "") -> Agent
     logger.info("Starting task %s", task_id)
 
     cost_tracker = CostTracker()
+    started_at = time.monotonic()
+
+    # Idempotent: the API layer may already have created this row.
+    await persistence.task_started(task_id=task_id, intent=request, codebase_path=codebase_path)
 
     initial_state: AgentState = {
         "request": request,
@@ -155,6 +179,8 @@ async def run_task(request: str, codebase_path: str, task_id: str = "") -> Agent
         "current_sprint": 1,
         "total_sprints": 1,
         "final_verdict": None,
+        "dimension_scores": {},
+        "blocking_issues": [],
         "loop_stop_reason": "",
         "writes_completed": 0,
         "generator_stuck": False,
@@ -168,6 +194,9 @@ async def run_task(request: str, codebase_path: str, task_id: str = "") -> Agent
     graph = get_compiled_graph()
     final_state = await graph.ainvoke(initial_state)
     final_state["cost_breakdown"] = cost_tracker.get_breakdown()
+
+    duration_ms = int((time.monotonic() - started_at) * 1000)
+    await persistence.task_finished(final_state, duration_ms=duration_ms)
 
     if final_state.get("error"):
         logger.error("Task %s failed: %s", task_id, final_state["error"])

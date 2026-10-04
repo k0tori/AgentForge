@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/agentforge"
     REDIS_URL: str = "redis://localhost:6379"
 
+    # Persistence is a *side channel*: when this is on, the PGE loop writes
+    # task/sprint/contract/evaluation/trace rows to PostgreSQL, but a database
+    # failure is logged and swallowed rather than failing the task.  The
+    # integration tests turn it off so they need no live PostgreSQL.
+    ENABLE_PERSISTENCE: bool = True
+
     # Application
     LOG_LEVEL: str = "INFO"
     TOY_REPO_PATH: str = "./toy-repo"

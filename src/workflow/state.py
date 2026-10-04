@@ -61,6 +61,8 @@ class AgentState(TypedDict, total=False):
     total_sprints: int  # Number of sprints in the plan (set by the Planner)
     final_verdict: str | None  # Sprint-level verdict (report only, not routing)
     sensor_target: str  # Path sensors actually tested (auditable evidence)
+    dimension_scores: dict  # Evaluator's per-dimension scores (feeds the report, not routing)
+    blocking_issues: list  # Evaluator's blocking issues (persisted to evaluations)
     loop_stop_reason: str  # Why the Generator's tool loop ended (diagnostic, not routing)
     writes_completed: int  # Successful write_file calls in the last attempt
     generator_stuck: bool  # True when the last attempt produced 0 file writes

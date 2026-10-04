@@ -1,6 +1,10 @@
 """Task manager for tracking PGE task execution.
 
-Stores task state in memory with TTL-based cleanup.
+State lives in memory (with TTL-based cleanup) **and** is dual-written to
+PostgreSQL through the persistence recorder.  The in-memory copy stays the
+source of truth for the running process — the database copy is what survives a
+restart, and it is written non-blockingly: see
+:mod:`src.storage.persistence`.
 """
 
 from __future__ import annotations
@@ -13,6 +17,8 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+from src.storage.persistence import default_recorder as persistence
 
 logger = logging.getLogger(__name__)
 
@@ -81,8 +87,8 @@ class TaskManager:
 
         return len(to_remove)
 
-    def create_task(self, intent: str, codebase_path: str = "./toy-repo") -> TaskState:
-        """Create a new task."""
+    async def create_task(self, intent: str, codebase_path: str = "./toy-repo") -> TaskState:
+        """Create a new task and mirror it into the database."""
         task_id = uuid.uuid4()
         task = TaskState(
             task_id=task_id,
@@ -91,32 +97,58 @@ class TaskManager:
         )
         self._tasks[task_id] = task
         self._event_queues[task_id] = asyncio.Queue()
+        await persistence.task_started(
+            task_id=task_id,
+            intent=intent,
+            codebase_path=codebase_path,
+        )
         return task
 
     def get_task(self, task_id: uuid.UUID) -> TaskState | None:
         """Get task by ID."""
         return self._tasks.get(task_id)
 
-    def update_status(self, task_id: uuid.UUID, status: TaskStatus) -> None:
-        """Update task status."""
-        if task_id in self._tasks:
-            self._tasks[task_id].status = status
-            if status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
-                self._tasks[task_id].completed_at = datetime.now(UTC)
+    async def update_status(self, task_id: uuid.UUID, status: TaskStatus) -> None:
+        """Update task status in memory and in the database."""
+        if task_id not in self._tasks:
+            return
+        task = self._tasks[task_id]
+        task.status = status
+        if status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+            task.completed_at = datetime.now(UTC)
+        await persistence.task_status_changed(
+            task_id=task_id,
+            status=status.value,
+            completed_at=task.completed_at,
+        )
 
-    def set_result(self, task_id: uuid.UUID, result: dict[str, Any]) -> None:
+    async def set_result(self, task_id: uuid.UUID, result: dict[str, Any]) -> None:
         """Set task result."""
-        if task_id in self._tasks:
-            self._tasks[task_id].result = result
-            self._tasks[task_id].status = TaskStatus.COMPLETED
-            self._tasks[task_id].completed_at = datetime.now(UTC)
+        if task_id not in self._tasks:
+            return
+        task = self._tasks[task_id]
+        task.result = result
+        task.status = TaskStatus.COMPLETED
+        task.completed_at = datetime.now(UTC)
+        await persistence.task_status_changed(
+            task_id=task_id,
+            status=TaskStatus.COMPLETED.value,
+            completed_at=task.completed_at,
+        )
 
-    def set_error(self, task_id: uuid.UUID, error: str) -> None:
+    async def set_error(self, task_id: uuid.UUID, error: str) -> None:
         """Set task error."""
-        if task_id in self._tasks:
-            self._tasks[task_id].error = error
-            self._tasks[task_id].status = TaskStatus.FAILED
-            self._tasks[task_id].completed_at = datetime.now(UTC)
+        if task_id not in self._tasks:
+            return
+        task = self._tasks[task_id]
+        task.error = error
+        task.status = TaskStatus.FAILED
+        task.completed_at = datetime.now(UTC)
+        await persistence.task_status_changed(
+            task_id=task_id,
+            status=TaskStatus.FAILED.value,
+            completed_at=task.completed_at,
+        )
 
     async def emit_event(self, task_id: uuid.UUID, event: TaskEvent) -> None:
         """Emit an SSE event for a task."""

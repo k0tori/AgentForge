@@ -5,11 +5,22 @@ import logging
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
-from src.api.schemas.task import TaskCreateRequest, TaskCreateResponse, TaskStatusResponse
+from src.api.schemas.task import (
+    EvaluationRecord,
+    TaskCreateRequest,
+    TaskCreateResponse,
+    TaskEvaluationsResponse,
+    TaskStatusResponse,
+    TaskTraceResponse,
+)
 from src.api.task_manager import TaskEvent, TaskStatus, task_manager
+from src.storage import repositories as repo
+from src.storage.database import get_db
+from src.storage.persistence import default_recorder as persistence
 from src.workflow.graph import run_task
 
 logger = logging.getLogger(__name__)
@@ -44,7 +55,7 @@ async def create_task(request: TaskCreateRequest) -> TaskCreateResponse:
     codebase_path = request.codebase.get("path", "./toy-repo")
     codebase_path = _validate_codebase_path(codebase_path)
 
-    task = task_manager.create_task(
+    task = await task_manager.create_task(
         intent=request.intent,
         codebase_path=codebase_path,
     )
@@ -65,7 +76,7 @@ async def _execute_task(task_id: uuid.UUID, intent: str, codebase_path: str) -> 
     """Execute PGE task in background."""
     try:
         # Update status to running
-        task_manager.update_status(task_id, TaskStatus.RUNNING)
+        await task_manager.update_status(task_id, TaskStatus.RUNNING)
         await task_manager.emit_event(
             task_id,
             TaskEvent(event="status_change", data={"status": "running"}),
@@ -91,7 +102,7 @@ async def _execute_task(task_id: uuid.UUID, intent: str, codebase_path: str) -> 
         )
 
         # Set result
-        task_manager.set_result(task_id, {
+        await task_manager.set_result(task_id, {
             "final_verdict": result.get("final_verdict"),
             "sprint_contract": result.get("sprint_contract", []),
             "code_diff": result.get("code_diff", ""),
@@ -101,7 +112,7 @@ async def _execute_task(task_id: uuid.UUID, intent: str, codebase_path: str) -> 
 
     except Exception as e:
         # Set error
-        task_manager.set_error(task_id, str(e))
+        await task_manager.set_error(task_id, str(e))
         await task_manager.emit_event(
             task_id,
             TaskEvent(event="error", data={"error": str(e)}),
@@ -147,3 +158,72 @@ async def get_task_events(task_id: uuid.UUID) -> list[TaskEvent]:
         raise HTTPException(status_code=404, detail="Task not found")
 
     return task.events
+
+
+def _persistence_guard() -> None:
+    """Fail loudly rather than answering "not found" when persistence is off.
+
+    Without this the endpoints would return 404 for every task when
+    ``ENABLE_PERSISTENCE`` is false, which reads as "this task has no trace"
+    instead of "this deployment does not record traces".
+    """
+    if not persistence.enabled:
+        raise HTTPException(status_code=503, detail="Persistence is disabled (ENABLE_PERSISTENCE=false)")
+
+
+@router.get("/{task_id}/trace", response_model=TaskTraceResponse)
+async def get_task_trace(
+    task_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+) -> TaskTraceResponse:
+    """Return the persisted execution trace of a task (design doc 12.1).
+
+    Replay itself is batch 3; this endpoint only serves the recorded data.
+    """
+    _persistence_guard()
+    try:
+        trace = await repo.get_latest_trace(session, task_id)
+    except Exception as exc:
+        # The database is a side channel — a read failure here is a 503, not a 500.
+        raise HTTPException(status_code=503, detail="Persistence layer unavailable") from exc
+
+    if trace is None:
+        raise HTTPException(status_code=404, detail="No trace recorded for this task")
+
+    return TaskTraceResponse(
+        task_id=task_id,
+        trace=trace.trace_data or [],
+        total_tokens=trace.total_tokens,
+        total_duration_ms=trace.total_duration_ms,
+        estimated_cost_cny=trace.estimated_cost_cny,
+        created_at=trace.created_at,
+    )
+
+
+@router.get("/{task_id}/eval", response_model=TaskEvaluationsResponse)
+async def get_task_evaluations(
+    task_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+) -> TaskEvaluationsResponse:
+    """Return the persisted Evaluator reports of a task, oldest first."""
+    _persistence_guard()
+    try:
+        evaluations = await repo.list_evaluations(session, task_id)
+        sprints = {s.id: s.sprint_number for s in await repo.list_sprints(session, task_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Persistence layer unavailable") from exc
+
+    return TaskEvaluationsResponse(
+        task_id=task_id,
+        evaluations=[
+            EvaluationRecord(
+                sprint_number=sprints.get(e.sprint_id),
+                verdict=e.verdict,
+                dimensions=e.dimensions or {},
+                blocking_issues=e.blocking_issues,
+                non_blocking_issues=e.non_blocking_issues,
+                created_at=e.created_at,
+            )
+            for e in evaluations
+        ],
+    )
