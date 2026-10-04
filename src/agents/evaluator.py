@@ -36,6 +36,11 @@ def _format_sensor_info(sensor_results: dict) -> str:
             f"\n\n## Independent Test Results\n"
             f"Passed: {passed}, Failed: {failed}, Exit code: {exit_code}"
         )
+        failed_tests = test_res.get("failed_tests") or []
+        if failed_tests:
+            # Name them.  "1 test failed" is not actionable: the Generator cannot
+            # fix what it cannot locate, and the Evaluator is left guessing.
+            info += "\nFailing tests:\n" + "\n".join(f"  - {t}" for t in failed_tests)
         if exit_code not in (0, 1):
             info += (
                 "\nWARNING: the test run did not complete (exit code above is neither 0 "

@@ -274,3 +274,24 @@ def test_sensor_info_includes_lint_exit_code():
     info = _format_sensor_info({"lint": {"issue_count": 0, "exit_code": 2}})
 
     assert "Issues: 0, Exit code: 2" in info
+
+
+def test_sensor_info_names_the_failing_tests():
+    """'1 test failed' is not actionable — the Generator cannot fix what it cannot locate."""
+    info = _format_sensor_info({
+        "tests": {
+            "passed": 20,
+            "failed": 1,
+            "exit_code": 1,
+            "failed_tests": ["tests/test_tag_data_layer.py::test_tag_columns"],
+        }
+    })
+
+    assert "Failing tests:" in info
+    assert "tests/test_tag_data_layer.py::test_tag_columns" in info
+
+
+def test_sensor_info_omits_the_failing_list_when_empty():
+    info = _format_sensor_info({"tests": {"passed": 25, "failed": 0, "exit_code": 0}})
+
+    assert "Failing tests:" not in info

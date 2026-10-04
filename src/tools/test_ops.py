@@ -65,10 +65,37 @@ def run_tests(path: str, test_file: str | None = None, allowed_workspace: str | 
             "passed": passed,
             "failed": failed,
             "exit_code": result.returncode,
+            # Which tests failed, by node id.  Without these the Evaluator can only
+            # say "1 test failed" and the Generator gets unactionable feedback —
+            # exactly what happened on 2026-10-04, where the Evaluator correctly
+            # guessed the culprit but could not name it.
+            "failed_tests": _parse_failed_tests(output),
             "output": output[-MAX_TEST_OUTPUT_CHARS:],
         }
     except subprocess.TimeoutExpired:
-        return {"passed": 0, "failed": 0, "exit_code": -1, "output": "Test execution timed out (120s)"}
+        return {
+            "passed": 0,
+            "failed": 0,
+            "exit_code": -1,
+            "failed_tests": [],
+            "output": "Test execution timed out (120s)",
+        }
+
+
+def _parse_failed_tests(output: str, limit: int = 20) -> list[str]:
+    """Extract failing test node ids from pytest's ``-v`` output.
+
+    pytest prints them as ``FAILED path::test_name - reason`` in the short test
+    summary, and ``ERROR path::test_name`` for collection/setup errors.
+    """
+    found: list[str] = []
+    for match in re.finditer(r"^(?:FAILED|ERROR)\s+(\S+)", output, re.MULTILINE):
+        node_id = match.group(1)
+        if node_id not in found:
+            found.append(node_id)
+        if len(found) >= limit:
+            break
+    return found
 
 
 def run_lint(path: str, allowed_workspace: str | None = None) -> dict:
