@@ -9,12 +9,25 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from langchain_core.messages import AIMessage
 
+from src.config import settings
 from src.llm.client import LLMClient
 from src.workflow.state import AgentState
 
 # Fixture paths
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 MOCKS_DIR = Path(__file__).parent / "mocks"
+
+
+@pytest.fixture(autouse=True)
+def disable_persistence(monkeypatch):
+    """Integration tests must not need a live PostgreSQL.
+
+    The PGE loop dual-writes to the database as a side channel (design doc
+    12.1 / batch 2.3).  A database outage would be logged and swallowed, not
+    fatal — but it would still make every test attempt a connection, so the
+    flag is turned off here to keep the suite hermetic and fast.
+    """
+    monkeypatch.setattr(settings, "ENABLE_PERSISTENCE", False)
 
 
 @pytest.fixture

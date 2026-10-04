@@ -91,46 +91,51 @@ class TestGetTask:
 
 
 class TestTaskManager:
-    """Test TaskManager directly."""
+    """Test TaskManager directly.
 
-    def test_create_task(self):
+    The mutating methods are ``async`` because they dual-write to the database
+    (design doc 12.1 / batch 2.3).  Persistence is disabled for the whole
+    integration suite by the autouse fixture in ``conftest.py``.
+    """
+
+    async def test_create_task(self):
         """Should create a task with correct fields."""
         manager = task_manager
-        task = manager.create_task("test intent", "./toy-repo")
+        task = await manager.create_task("test intent", "./toy-repo")
         assert task.intent == "test intent"
         assert task.codebase_path == "./toy-repo"
         assert task.status == TaskStatus.PENDING
 
-    def test_get_task(self):
+    async def test_get_task(self):
         """Should retrieve task by ID."""
         manager = task_manager
-        task = manager.create_task("test")
+        task = await manager.create_task("test")
         retrieved = manager.get_task(task.task_id)
         assert retrieved is not None
         assert retrieved.task_id == task.task_id
 
-    def test_update_status(self):
+    async def test_update_status(self):
         """Should update task status."""
         manager = task_manager
-        task = manager.create_task("test")
-        manager.update_status(task.task_id, TaskStatus.RUNNING)
+        task = await manager.create_task("test")
+        await manager.update_status(task.task_id, TaskStatus.RUNNING)
         assert manager.get_task(task.task_id).status == TaskStatus.RUNNING
 
-    def test_set_result(self):
+    async def test_set_result(self):
         """Should set result and mark as completed."""
         manager = task_manager
-        task = manager.create_task("test")
+        task = await manager.create_task("test")
         result = {"verdict": "PASS"}
-        manager.set_result(task.task_id, result)
+        await manager.set_result(task.task_id, result)
         updated = manager.get_task(task.task_id)
         assert updated.status == TaskStatus.COMPLETED
         assert updated.result == result
 
-    def test_set_error(self):
+    async def test_set_error(self):
         """Should set error and mark as failed."""
         manager = task_manager
-        task = manager.create_task("test")
-        manager.set_error(task.task_id, "Something went wrong")
+        task = await manager.create_task("test")
+        await manager.set_error(task.task_id, "Something went wrong")
         updated = manager.get_task(task.task_id)
         assert updated.status == TaskStatus.FAILED
         assert updated.error == "Something went wrong"
