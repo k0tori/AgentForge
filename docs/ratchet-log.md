@@ -44,6 +44,8 @@
 | 2026-10-04 | **缺陷 1：多 Sprint 推进未实现，且合同是全局的** —— Planner 合理地拆出 5 个 Sprint，Generator 只执行 Sprint 1，而合同覆盖全部 5 个 → 后面的标准永远不可能满足 | **Guide + Hook** | 验收标准改为**按 Sprint 分片**（挂在 `Step.criteria` 上，`sprint_contract` 只描述当前 Sprint）；新增 `next_sprint` 节点推进 `current_sprint` 并把下一个 Sprint 的标准装载进来；每个 Sprint PASS 都 merge（作为检查点），下一个 Sprint 从已更新的 codebase 重新 seed；Sprint id 归一化为 1..N 并重映射 dependencies；Planner 未给出分片标准时**收敛为单 Sprint**（空合同在构造上不可满足） | `docs/validation/multi-sprint-fix.md` |
 | 2026-10-04 | **缺陷 12：Evaluator 看到的 diff 被截断 → 把"我看不到"说成"文件不存在"** —— Tag 任务真实 diff 长 11,896 字符，Evaluator 只看到前 8,000 | **Guide + Sensor** | diff 改为带 `=== CHANGED FILES (N) ===` 清单；截断改为**按文件省略**并显式标注 `[ELIDED: … 这个文件确实被改了]`，绝不静默丢掉尾部；Evaluator 的 prompt 明确"清单是权威、被省略不等于不存在"；diff 预算提到 24,000 | `docs/validation/multi-sprint-fix.md` |
 | 2026-10-04 | **空合同 = 立即 PASS** —— `all([])` 为 True，空合同会直接路由到 `end` 并 merge 任意产出 | Hook | `route_after_evaluate` 增加显式空合同分支 → `escalate`；`handle_escalation` 对空合同给出专属信息（不再谎称"重试超限"） | `tests/unit/test_edges.py::test_empty_contract_never_counts_as_pass` |
+| 2026-10-04 | **缺陷 16：replan 在已 merge 的 codebase 上重跑** —— 前面几个 Sprint 已 merge 成检查点，replan 却把 `current_sprint` 倒回 1，于是 Sprint 1 重写内容完全相同的文件 → diff 为空 → Evaluator 无证据 → Default-FAIL 卡死 | **Hook + Guide** | ① `SprintWorkspace` 增加**任务起点快照**：首次生成前拍下 codebase，replan 时 `restore_origin()` 回滚（新增文件删除、修改文件还原、`.git` 等忽略路径绝不触碰）；② Evaluator 的输入增加 `=== CURRENT FILES ===` 当前状态区块（文件清单始终完整、正文按文件省略并标注），并在 prompt 里写明"diff 为空不等于未实现" | `docs/validation/defect16-fix.md` |
+| 2026-10-04 | **多对多关系的库写法陷阱导致整套测试一起红** —— Generator 用 Core `Table` 作 `link_model`，sqlmodel 0.0.47 下直接抛 `TypeError`，mapper 配置失败让 33 个测试全红。Generator 自己写了 `test_debug_mappers.py` 排查但没找到正确写法 | Guide（待定） | 见「待加固」。零成本实验已定位：**链接表必须用 `SQLModel(table=True)` 类，不能用 Core `Table`** | `docs/validation/defect16-fix.md` 第 3 节 |
 
 ---
 
@@ -64,6 +66,8 @@
 | 缺陷 7：`run_tests`/`run_lint` 的 `readOnlyHint` 不准 | 未修 | 批次 4 |
 | 缺陷 8：Rule of Two 未接入注册链路 | 未修 | 批次 4 |
 | 缺陷 12：Evaluator 的 code_diff 被截断 → 假阴性 | **已修** | — |
+| **缺陷 16：replan 在已 merge 的 codebase 上重跑** | **已修** | — |
+| **sqlmodel 多对多写法陷阱（Core `Table` 作 link_model 会炸掉整个 mapper）** | 未修 | 待定，方案 A/B/C 见补齐计划第 14 节 |
 | 缺陷 13：`execution_trace` 覆盖而非累积 | **已修** | — |
 | 缺陷 14：Generator retry 只读死循环，demo 不可复现 | **已修** | — |
 | 缺陷 15：合同缺"能不能跑"的标准 → 虚假 PASS | **已修** | — |

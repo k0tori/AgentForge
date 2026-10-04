@@ -398,3 +398,58 @@ replan 丢弃工作区后，`PlannerAgent.execute` **无条件把 `current_sprin
 
 批次 4b 的端到端验证：**14 分 52 秒 / ¥1.4454 / 1,280,810 tokens**。
 多 Sprint 意味着成倍的真实 API 调用。**每次端到端验证都是这个量级，建议验证前确认预算。**
+
+---
+
+## 14. 批次 4c 完成：缺陷 16 已修，Harness 表现已经对了
+
+缺陷 16 的两个成因分别修掉：① replan 回滚到任务起点（`SprintWorkspace` 起点快照）；
+② Evaluator 增加 `=== CURRENT FILES ===` 当前状态区块，"diff 为空不等于未实现"。
+新增 12 个测试，全量 **151 passed / 3 xfailed**。完整记录见 `docs/validation/defect16-fix.md`。
+
+### 真实验证：两个机制都生效
+
+```
+codebase_rolled_back = True     ← 回滚在真实运行中触发
+replan_count         = 1
+generator_stuck      = False    ← 不再死锁，在真干活
+writes_completed     = 1
+```
+
+**Evaluator 的证据质量发生了质变。** 同一类判定：
+
+- 修复前："No `src/models/tag.py` appears in the diff."
+- 修复后："Routes … **exist in `src/routers/note.py` and call `note_service.attach_tag`,
+  so the wiring is present.** However my independent run of the full suite is
+  **1 passed / 33 failed**. … Criterion not satisfied."
+
+它现在会区分"结构在不在"和"运行时行不行"，并把结论落在独立 Sensor 上。
+
+**Harness 正确拒绝了坏代码**：Sprint 4 的产出让套件变红，Evaluator 判 FAIL，**没有 merge**。
+运行结束时 codebase 是健康的（23 passed）。进度也从 Sprint 3 推进到 **Sprint 4/5**。
+
+### 剩下的失败不是 harness 缺陷
+
+Evaluator 自己诊断得很准："a broken mapper/table-creation setup triggered by the
+new relationship wiring"。零成本实验定位到确切原因 —— sqlmodel 0.0.47 下：
+
+| 多对多写法 | 结果 |
+|---|---|
+| Core `Table(...)` + `Relationship(link_model=X)` | ❌ TypeError |
+| **`class Link(SQLModel, table=True)` + `Relationship(link_model=Link)`** | ✅ 可用 |
+
+**关键在链接表是 Core `Table` 还是 `SQLModel` 类。** Generator 反复选择前者，
+导致整个 mapper 配置失败、全套测试一起红。它自己写了 `test_debug_mappers.py` 试图排查，
+但没找到正确写法。
+
+**结论：Harness 的表现是对的；卡住的是 Generator 对这个库冷门写法的知识。**
+
+### 建议（待定）
+
+| 方案 | 做法 | 评价 |
+|---|---|---|
+| **A（推荐）** | 在 `toy-repo/CONVENTIONS.md` 写明本项目采用的 ORM 惯用法 | Guide 层本来的用途；真实项目也会记录这类约定；不改变任务的工程难度 |
+| B | 钉一个 `Table` 写法可用的 sqlmodel 版本 | 消除陷阱，但换版本可能引入别的问题 |
+| C | 接受现状，把本次运行作为"Harness 正确拒绝坏代码"的案例归档 | 诚实，但 demo 始终跑不到 PASS |
+
+**不建议**继续调 `MAX_ITERATIONS` 或换模型 —— 证据指向库写法陷阱，不是预算或能力。
