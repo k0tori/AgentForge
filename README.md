@@ -202,7 +202,7 @@ cp .env.example .env
 ```env
 DEEPSEEK_API_KEY=sk-your-key-here
 DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-chat
+DEEPSEEK_MODEL=deepseek-flash
 
 DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/agentforge
 REDIS_URL=redis://localhost:6379
@@ -323,16 +323,20 @@ AgentForge/
 `toy-repo/src/{models,schemas,services,routers}/tag.py` 与 `toy-repo/tests/test_tag.py`
 是 PGE 循环**真实跑出来**的产物，已入库，toy-repo 自身测试 25 passed。
 
-但要如实说明一件事：**这批产物是 2026-06 在旧模型下跑出来的，当前模型下无法复现。**
-2026-10-04 用 `deepseek-v4-flash` 在干净的 pre-Tag 基线上重跑两次，都以
-`final_verdict = FAIL` + escalate 收场 —— Generator 在重试阶段陷入只读死循环，
-33 次工具调用里 0 个 `write_file`，烧掉 416k token 后交出写了一半的文件集。
+**但这批产物只完成了任务的前一半。** demo 任务是"新增 Tag 资源 **+ Note-Tag 多对多关联**"，
+而归档的产物里**没有任何多对多代码** —— 全仓搜 `Relationship` / `link_model` / `note_tags`
+零匹配，`tests/test_tag.py` 的 10 个用例也全是 Tag 自身的 CRUD。多对多关联那部分，
+当年的运行并没有做出来。
+
+2026-10-04 用当前模型（`deepseek-flash`）在干净的 pre-Tag 基线上重跑，结论一致且更清楚：
+Generator 每次都卡在多对多上，`final_verdict = FAIL`。原因不是 Harness，
+而是**项目自己的规范与 demo 任务互斥** —— `CONVENTIONS.md` 第 6 条强制要求
+`from __future__ import annotations`，而该版本 SQLModel 下它会让关系映射（mapper）
+配置失败、整套测试一起红。现已修正规范（第 8 节给出例外与正确写法）。
 
 这恰恰是 Harness 该被检验的地方：**它守住了"坏代码不许合并"
-（Default-FAIL + 独立 Sensor + escalate 后 `discard()`，一个字节都没 merge），
-但没能让 Generator 恢复。护栏有效，恢复机制是空的。**
-完整记录见 [`docs/validation/security-demo.md`](docs/validation/security-demo.md)
-与补齐计划里的缺陷 14。
+（Default-FAIL + 独立 Sensor + escalate 后 `discard()`），但没能让 Generator 写出它写不出的代码。**
+完整记录见 [`docs/validation/`](docs/validation/)。
 
 ---
 

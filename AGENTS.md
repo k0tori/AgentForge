@@ -93,9 +93,14 @@ LangGraph StateGraph **就是** PGE 循环本身:三个角色是三个节点,PAS
 
 ## 当前状态
 
-- 测试:约 `103 passed, 3 xfailed`(含需真实 DeepSeek Key 的 E2E);无 Key 时跑
+- 测试:约 `155 passed, 3 xfailed`(含需真实 DeepSeek Key 的 E2E);无 Key 时跑
   `pytest -m "not integration"`。
 - 已知遗留:P3 配置可配置性(xfail,见设计文档第 10 节"未来演进方向")。
+- **demo 任务尚未跑通**。归档在 `toy-repo/` 的产物只实现了 Tag CRUD，
+  **没有** Note-Tag 多对多关联（全仓搜 `Relationship` 零匹配）。2026-10-04 用当前模型重跑，
+  Generator 稳定卡在多对多上并以 FAIL 收场 —— 根因是 `toy-repo/CONVENTIONS.md`
+  的强制规范与 demo 任务互斥（见该文件第 8 节，已修正）。
+  完整记录见 `docs/validation/` 与 `docs/gap-closure-plan-2026-10-04.md`。
 
 ## 常用命令(详见 CLAUDE.md)
 

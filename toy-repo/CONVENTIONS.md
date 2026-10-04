@@ -65,8 +65,75 @@ routers/  → FastAPI 路由层（只做 HTTP 映射，调用 service）
 - 使用 `from __future__ import annotations` 启用延迟求值
 - Optional 字段使用 `X | None`，不使用 `Optional[X]`
 
+> **例外：声明了 `Relationship` 的模型模块不使用 `from __future__ import annotations`。**
+> 原因见第 8 节 —— 在当前依赖版本下，未来注解会让关系映射（mapper）配置失败，
+> 而 mapper 配置是全局的，会导致**整个测试套件一起变红**。
+
 ## 7. 文件组织
 
 - 每个资源一个文件（不合并多个资源到同一文件）
 - `__init__.py` 保持为空或仅做 re-export
 - 配置使用 Pydantic Settings，从环境变量加载
+
+## 8. ORM 惯用法（多对多关联）
+
+本项目用 **SQLModel**。声明多对多关联时必须同时满足下面两条，缺一不可。
+
+### 8.1 链接表必须是 `SQLModel` 类，不能是 Core `Table`
+
+```python
+# ✓ 正确
+class NoteTagLink(SQLModel, table=True):
+    __tablename__ = "note_tags"
+    note_id: uuid.UUID = Field(foreign_key="notes.id", primary_key=True)
+    tag_id: int = Field(foreign_key="tags.id", primary_key=True)
+```
+
+```python
+# ✗ 错误 —— 类定义时即抛 TypeError
+NoteTagLink = Table(
+    "note_tags", SQLModel.metadata,
+    Column("note_id", ForeignKey("notes.id"), primary_key=True),
+    Column("tag_id", ForeignKey("tags.id"), primary_key=True),
+)
+```
+
+### 8.2 声明了 `Relationship` 的模型模块**不要**用 `from __future__ import annotations`
+
+```python
+# ✓ 正确 —— 该模块开头没有 future import
+import uuid
+
+from sqlmodel import Field, Relationship, SQLModel
+
+from .tag import Tag
+from .note_tag_link import NoteTagLink
+
+
+class Note(SQLModel, table=True):
+    __tablename__ = "notes"
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    title: str = Field(max_length=200)
+    tags: list[Tag] = Relationship(link_model=NoteTagLink)
+```
+
+一旦该模块带上 `from __future__ import annotations`，注解会变成字符串，
+SQLModel 无法解析 `list[Tag]`，mapper 配置报：
+
+```
+InvalidRequestError: ... expression "relationship('list[Tag]')" seems to be using
+a generic class as the argument to relationship()
+```
+
+### 8.3 为什么这两条这么严格
+
+mapper 配置是**全局**的：任何一处失败，`configure_mappers()` 会对所有 mapper 抛错，
+于是**整个测试套件一起红** —— 表现为大量与本次改动无关的用例失败（user / note / tag 全挂），
+非常容易被误判成"环境坏了"而不是"模型写法错了"。
+
+`sa_relationship_kwargs`（例如 `{"lazy": "selectin"}`）与上述正确写法**兼容**，
+用不用它不影响能否配置成功。
+
+> 这两条有**可执行检查**：`tests/unit/test_toy_repo_conventions.py`。
+> 换依赖版本时若该测试失败，说明本节约定已过期，需要连同测试一起修订。
