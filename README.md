@@ -37,8 +37,8 @@ AgentForge 实现了 **Planner-Generator-Evaluator (PGE)** 多 Agent 架构。�
         │   │  规划器   │      │   生成器      │      │   评估器     ││
         │   │         │      │              │      │             ││
         │   │ • 任务   │      │ • 工具调用    │      │ • 隔离上下文 ││
-        │   │   拆解   │      │ • RAG 检索   │      │ • 传感器    ││
-        │   │ • Sprint │      │ • 代码生成   │      │ • 评分标准   ││
+        │   │   拆解   │      │ • 代码生成   │      │ • 传感器    ││
+        │   │ • Sprint │      │              │      │ • 评分标准   ││
         │   │   合同   │      │              │      │             ││
         │   └─────────┘      └──────┬───────┘      └──────┬──────┘│
         │                           │                     │       │
@@ -55,6 +55,12 @@ AgentForge 实现了 **Planner-Generator-Evaluator (PGE)** 多 Agent 架构。�
         │  DeepSeek API │ PostgreSQL + pgvector │ Redis            │
         └──────────────────────────────────────────────────────────┘
 ```
+
+> **图上两处需说明**（2026-10-04 审计后订正）：
+> - Generator 一侧**不再标"RAG 检索"**。`src/retrieval/` 管线代码完整，但 v1 主链路的
+>   Generator 工具清单里没有 `retrieval_search`，实际从不触发 —— 详见下方「已就绪但未启用」。
+> - 基础设施里的 **PostgreSQL 当前是空壳**：没有任何 SQLModel 表模型，
+>   `init_db()` 实际建 0 张表，任务状态只活在内存里。这不是"用了一点"，是"完全没用上"。
 
 ---
 
@@ -312,6 +318,22 @@ AgentForge/
 
 每个资源严格遵循四层结构：`models/` → `schemas/` → `services/` → `routers/`
 
+### Tag 资源：已归档的 demo 产物 + 一个诚实的补充
+
+`toy-repo/src/{models,schemas,services,routers}/tag.py` 与 `toy-repo/tests/test_tag.py`
+是 PGE 循环**真实跑出来**的产物，已入库，toy-repo 自身测试 25 passed。
+
+但要如实说明一件事：**这批产物是 2026-06 在旧模型下跑出来的，当前模型下无法复现。**
+2026-10-04 用 `deepseek-v4-flash` 在干净的 pre-Tag 基线上重跑两次，都以
+`final_verdict = FAIL` + escalate 收场 —— Generator 在重试阶段陷入只读死循环，
+33 次工具调用里 0 个 `write_file`，烧掉 416k token 后交出写了一半的文件集。
+
+这恰恰是 Harness 该被检验的地方：**它守住了"坏代码不许合并"
+（Default-FAIL + 独立 Sensor + escalate 后 `discard()`，一个字节都没 merge），
+但没能让 Generator 恢复。护栏有效，恢复机制是空的。**
+完整记录见 [`docs/validation/security-demo.md`](docs/validation/security-demo.md)
+与补齐计划里的缺陷 14。
+
 ---
 
 ## 技术栈
@@ -335,12 +357,43 @@ AgentForge/
 
 ## 可观测性
 
-AgentForge 追踪以下指标：
+> **诚实声明（2026-10-04）**：本节此前把"执行轨迹记录 + 按步骤查询的调试回放能力"
+> 写成了已具备的能力，但回放其实是 stub（`replay()` 直接抛 `NotImplementedError`），
+> trace 也从未结构化落盘。下面是订正后的分档说明。
 
-- **每个 Sprint 的 Token 用量** — 内置成本意识（基于 DeepSeek 定价的 CNY 估算）
-- **工具调用追踪** — “执行轨迹记录 + 按步骤查询”的调试回放能力
+**已落地：**
+
+- **每个 Sprint 的 Token 用量** — 内置成本意识（基于 DeepSeek 定价的 CNY 估算），按 Planner / Generator / Evaluator 分角色拆分
 - **验收标准通过率** — 衡量约束系统有效性
-- **重试模式** — 相同动作哈希 ≥3 次触发策略切换，尽早发现退化循环
+- **工具调用记录** — Generator 的工具调用以 raw dict 形式记在 state 里，供调试查看
+
+**未落地（推进计划见 [`docs/gap-closure-plan-2026-10-04.md`](docs/gap-closure-plan-2026-10-04.md)）：**
+
+- **结构化 trace 落盘** — 设计文档第 6 节承诺的 6 张 PostgreSQL 表均不存在，`init_db()` 实际建 0 张表（缺陷 9）
+- **按 `trace_id` 重放执行** — `ReplayEngine.replay()` 是 stub（缺陷 5）
+- **`GET /tasks/{id}/trace`、`/eval`、`/replay` 三个端点** — 均未实现
+- **重试模式触发后的强制力** — 相同动作哈希 ≥3 次能检测到，但只返回 `BLOCKED` 文本，没有机制强制换策略（缺陷 2）
+
+---
+
+## 已就绪但未启用
+
+以下能力**代码已完整实现**，但在 v1 主链路中**没有被调用**。之所以单独列出，是因为
+portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —— 这些不是半成品，
+是刻意留在 v1 范围之外的东西。
+
+| 能力 | 落点 | 状态 |
+|---|---|---|
+| RAG 检索管线 | `src/retrieval/`（AST 切分 + 嵌入 + pgvector + 检索） | 代码完整，但 `retrieval_search` 不在 Generator 的工具清单里，从不触发 |
+| 检索忠实度 Sensor（RAGAS） | `harness/evaluation/ragas.py` | 4 个方法全部 `raise NotImplementedError` |
+| LLM-as-judge 校准 | `harness/evaluation/calibration.py` | 框架完整，零引用，从未接入任何流程 |
+| 执行重放 | `harness/observability/replay.py` | `replay()` 抛 `NotImplementedError` |
+| Rule of Two 校验 | `harness/safety/rule_of_two.py` | `validate_tool_set()` 零引用，未接入注册链路（缺陷 8） |
+| PostgreSQL 持久化 / Redis 缓存 | `src/storage/` | 连接层就绪，但无表模型、无 key 设计落地（缺陷 9） |
+
+设计文档第 10 节已明确把 Auto-compaction、Context Anxiety、Sub-agent Isolation、
+多语言多框架支持、Session Orchestrator 移出范围 —— **实现了也验证不了，属于过早泛化的反面案例**，
+因此它们连"已就绪"都算不上，这里不再列出。
 
 ---
 

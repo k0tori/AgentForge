@@ -1,0 +1,74 @@
+# 棘轮日志（Ratchet Log）
+
+> 设计依据：`AgentForge_项目设计文档_v1.1.md` 第 8.1 节。
+> 格式：`日期 | 发现的问题 | 加固方式（Guide / Sensor / Hook） | 加固后的具体内容`
+>
+> **棘轮原则**：每发现一次错误模式，就把它工程化进系统 —— 让同一个坑第二次踩不到。
+> 这份日志是**过程记录**，不是成果汇报：写的是"我们踩了什么、于是改了什么机制"，
+> 而不是"我们做了什么功能"。
+>
+> **关于回填**：本文件建立于 2026-10-04。2026-10-04 之前的事件属于**事后回填**，
+> 日期取事件实际发生的日期，并在备注里标注来源文档。
+> 这不是设计文档要求的"持续记录"——真正的持续记录从 2026-10-04 起。
+> 之所以如实标注，是因为一份声称"全程实时记录"、实则事后补写的日志，
+> 恰恰违背了这个项目自己的原则。
+
+---
+
+## 日志
+
+| 日期 | 发现的问题 | 加固方式 | 加固后的具体内容 | 来源 |
+|---|---|---|---|---|
+| 2026-06-24 | 初版实现自评：Evaluation 层仅 70%、API 层 40%、测试 50%，核心模块虽 95%+ 但整体可用性不足 | Guide | 产出首份结构化自评报告，把"完成度"从感觉变成逐模块打分 | `docs/project-review-2026-06-24.md` |
+| 2026-06-26 | **Evaluator 的计算型 Sensor 测的不是 Generator 写的代码** —— `run_tests` 永远跑原始 codebase。自评完全漏掉（接口都对、单测都过，但跨模块数据流从未被验证） | **Hook + Sensor** | 新建 `SprintWorkspace` 类统一 seed/merge/discard 生命周期；`AgentState` 增加 `sprint_workspace` 字段；`EvaluatorAgent._run_sensors` 改测 `sprint_workspace`，**缺失时直接 raise**（禁止回退到 `codebase_path`） | `docs/external-review-2026-06-26.md` |
+| 2026-06-26 | Generator 写的代码从未路径回到 codebase：PASS 也不 merge，escalate 也不 discard，工作目录无人负责 | Hook | `SprintWorkspace` 生命周期 + `graph.py::_route_and_cleanup` 把"路由决策"与"工作区清理"绑定在同一处 | 同上 |
+| 2026-06-26 | Generator 工具注册断层：`code_ops` 不在依赖链上，registry 为空，LLM 拿不到工具 schema | Hook | `graph.py` 顶部显式 `import src.tools.*`，保证注册先于任何 `to_langchain_tools()` | 同上 |
+| 2026-06-26 | Token 预算计费错误：跨 agent 累计，导致预算被错误耗尽 | Sensor | `LoopController.reset_token_baseline` 在每个 loop 前重置基线，预算衡量**本次 loop** 的消耗 | 同上 |
+| 2026-06-26 | `_compute_diff` 输出全量而非增量，Evaluator 看到的是整份文件 | Sensor | 重写为真正的 unified diff | 同上 |
+| 2026-06-26 | **Retry 冲掉上一轮代码**：每次重试都从零重写，上一轮做对的部分也被抹掉 | Guide | `SprintWorkspace.create(force_reseed=retry_count == 0)`：仅首次 reseed；retry 保留上轮代码做定点修复 | 同上 |
+| 2026-06-26 | Generator 在 retry 时不知道哪些已经通过，容易把对的部分也改坏 | Guide | `eval_feedback` **必须包含 PASS 条目**，明确告诉 Generator"这些已通过、别破坏" | 同上 |
+| 2026-06-26 | 相对路径越界：Generator 用相对路径写文件，`pre_write_hook` 判定越界而拒绝 | Hook | `GeneratorAgent._resolve_tool_paths` 先把相对路径映射到 sprint workspace | 同上 |
+| 2026-06-26 | 死代码 `_post_evaluate` + 测试路径错误 | Guide | 删除死代码，修正测试路径 | 同上 |
+| 2026-06-28 | 全链路逐条追踪（API → Plan → Generate → Evaluate → 路由 → 返回）后，记录 8 项结构性缺陷：多 Sprint 未实现、重复检测无强制力、LoopController 状态跨 Sprint 累积、`RepeatDetector` 死代码、`TraceCollector` 未接入、RAG 工具从未被调用、`readOnlyHint` 不准、Rule of Two 未接入注册链路 | Guide | 建立**缺陷清单文档**本身作为机制：把"散落在脑中的已知问题"变成"可逐条复核的清单" | `docs/structural-defects.md` |
+| 2026-10-04 | **缺陷 9（P0）：PostgreSQL 持久化层是空壳** —— 全项目无任何 SQLModel 表模型类，`init_db()` 的 `create_all` 实际建 **0 张表**；设计文档 12.1 的 6 张表全不存在。任务状态只活在内存 `TaskManager` 里 | Guide | 见「待加固」——归入补齐计划批次 2 | `docs/implementation-audit-2026-10-04.md` |
+| 2026-10-04 | **缺陷 10：项目自身 lint 门禁是红的** —— `ruff check .` 39 errors，而 `run_lint` 正是 Evaluator 的 Sensor 之一 | **Guide + Sensor** | 修清 39 个错误；新增 `scripts/lint.sh` 作为可执行门禁（非零退出即失败），不再依赖"有人记得跑" | 本文件 2026-10-04 条目 |
+| 2026-10-04 | **缺陷 11：toy-repo 测试换环境就红** —— 标准环境下 19 failed / 6 passed，根因是模型用 naive `datetime.utcnow()`，而 sqlmodel 0.0.47 要求 tz-aware | Sensor | `created_at` 改用 `datetime.now(UTC)`；toy-repo 恢复 25 passed | 本文件 2026-10-04 条目 |
+| 2026-10-04 | demo 产物（5 个 Tag 文件）跑通了却从未进版本库，处于 untracked 状态 | Guide | 提交归档（`0cba327`） | 本文件 2026-10-04 条目 |
+| 2026-10-04 | 第 8 节「验证装置」三项素材全缺：无棘轮日志、无 contract 快照、安全演示从未执行 | Guide | 建立本文件；补 contract 快照与安全演示记录 | `docs/validation/` |
+| 2026-10-04 | **缺陷 12：Evaluator 看到的 `code_diff` 被截断到 8000 字符**，于是把"我看不到"表述成"文件不存在"，污染 c1/c6/c8 三条判定 | Guide | 见「待加固」——归入批次 3 | `docs/validation/contract-snapshot-demo.md` |
+| 2026-10-04 | **缺陷 13：`execution_trace` 覆盖而非累积**（`generator.py:173`），4 次尝试只剩最后一次，trace 无法复盘 | Guide | 见「待加固」——归入批次 3 | `docs/validation/security-demo.md` |
+| 2026-10-04 | **缺陷 14：Generator 在 retry 时陷入只读死循环**，33 次工具调用里 0 个 `write_file`，3 次重试全部空转 → demo 在当前模型下不可复现 | Guide | 见「待加固」——提升为批次 4 首要任务 | `docs/validation/security-demo.md` |
+
+---
+
+## 待加固（已知但尚未工程化）
+
+这些条目**故意留在表外**，因为它们还没有对应的机制 —— 写进上表会制造"已经修好了"的错觉。
+它们的推进计划见 `docs/gap-closure-plan-2026-10-04.md`。
+
+| 缺陷 | 当前状态 | 计划批次 |
+|---|---|---|
+| 缺陷 9：PG 6 张表不存在 | 未修 | 批次 2 |
+| 缺陷 1：多 Sprint 推进未实现 | 未修 | 批次 4 |
+| 缺陷 2：重复检测触发后无强制力 | 未修 | 批次 4（Replan 边） |
+| 缺陷 3：LoopController 状态跨 Sprint 累积 | 未修 | 批次 4 |
+| 缺陷 4：`RepeatDetector` 死代码 | 未修 | 批次 4 |
+| 缺陷 5：`TraceCollector` 未接入主链路 | 未修 | 批次 3 |
+| 缺陷 6：RAG 工具注册但从未被调用 | 未修 | 批次 5 |
+| 缺陷 7：`run_tests`/`run_lint` 的 `readOnlyHint` 不准 | 未修 | 批次 4 |
+| 缺陷 8：Rule of Two 未接入注册链路 | 未修 | 批次 4 |
+| **缺陷 12：Evaluator 的 code_diff 被截断 → 假阴性** | 未修 | 批次 3 |
+| **缺陷 13：`execution_trace` 覆盖而非累积** | 未修 | 批次 3 |
+| **缺陷 14：Generator retry 只读死循环，demo 不可复现** | 未修 | **批次 4（最高优先）** |
+| `ragas.py` / `calibration.py` / `replay.py` 三个 stub | 未实现 | 批次 3 / 批次 6 |
+
+---
+
+## 写法约定
+
+1. **只记"错误模式 → 机制"，不记"功能开发"。** "新增了 Tag 资源"不是棘轮条目，
+   "因为 Generator 反复忘记清理关联记录，于是在 contract 里加了级联清理验收项"才是。
+2. **加固方式必须落在 Guide / Sensor / Hook 三者之一。** 如果一条记录写不出属于哪一类，
+   说明它很可能只是"提醒自己下次注意"——那不是棘轮，是口号。
+3. **修不动的缺陷写进「待加固」，不要写进日志表。** 日志表只放已经落地的机制。
+4. 每条都要能指到一个**具体文件或具体产物**，而不是"我们改进了流程"。

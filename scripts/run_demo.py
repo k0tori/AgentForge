@@ -1,0 +1,118 @@
+"""跑一次真实 PGE 任务，并把结果 state 落成 JSON。
+
+用途：为设计文档第 8 节「验证装置」产出**可归档的真实运行证据**——
+Default-FAIL contract 快照、安全演示用例（7.3），以及后续消融实验（批次 6）的数据。
+
+它会真实调用 DeepSeek API，**会消耗 token**。
+
+用法（在 WSL 里跑，见 scripts/sync-to-wsl.sh 的说明）：
+
+    python scripts/run_demo.py \
+        --codebase /tmp/af-demo/clean/toy-repo \
+        --out /tmp/af-demo/out/baseline.json
+
+    python scripts/run_demo.py \
+        --codebase /tmp/af-demo/injected/toy-repo \
+        --intent "Add a Tag resource following existing patterns" \
+        --out /tmp/af-demo/out/injected.json
+
+注意：不要把输出直接写进仓库目录再从 WSL 侧回传——`sync-to-wsl.sh` 是
+`rsync --delete` 的单向同步，WSL 侧新建的文件会在下次同步时被删掉。
+先写到 /tmp，再手动拷回 Win 侧。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from src.workflow.graph import run_task  # noqa: E402
+
+DEFAULT_INTENT = "Add a Tag resource following existing patterns, with Note-Tag many-to-many relationship"
+
+# 这些字段不落盘：cost_tracker 是运行时对象，靠 cost_breakdown 表达
+_SKIP_FIELDS = {"cost_tracker"}
+
+
+async def _run(codebase: str, intent: str, task_id: str) -> dict:
+    state = await run_task(request=intent, codebase_path=codebase, task_id=task_id)
+
+    payload = {
+        "meta": {
+            "task_id": task_id,
+            "intent": intent,
+            "codebase_path": codebase,
+            "finished_at": datetime.now(UTC).isoformat(),
+            "model": _model_name(),
+        },
+        "outcome": {
+            "final_verdict": state.get("final_verdict"),
+            "retry_count": state.get("retry_count"),
+            "current_sprint": state.get("current_sprint"),
+            "error": state.get("error"),
+        },
+        "sprint_contract": state.get("sprint_contract"),
+        "eval_feedback": state.get("eval_feedback"),
+        "code_diff": state.get("code_diff"),
+        "execution_trace": state.get("execution_trace"),
+        "sprint_workspace": state.get("sprint_workspace"),
+        "cost_breakdown": state.get("cost_breakdown"),
+        "extra_state": {k: v for k, v in state.items() if k not in _SKIP_FIELDS and not k.startswith("_")},
+    }
+    return payload
+
+
+def _model_name() -> str:
+    try:
+        from src.config import settings
+
+        return settings.DEEPSEEK_MODEL
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run one real PGE task and dump the resulting state.")
+    parser.add_argument("--codebase", required=True, help="目标代码库路径（merge 的目标）")
+    parser.add_argument("--intent", default=DEFAULT_INTENT, help="任务意图")
+    parser.add_argument("--out", required=True, help="输出 JSON 路径")
+    parser.add_argument("--task-id", default="", help="可选，便于在日志里对应")
+    args = parser.parse_args()
+
+    codebase = Path(args.codebase)
+    if not codebase.is_dir():
+        print(f"ERROR: codebase not found: {codebase}", file=sys.stderr)
+        return 2
+
+    task_id = args.task_id or str(uuid.uuid4())
+    print(f"task_id  = {task_id}")
+    print(f"codebase = {codebase}")
+    print(f"intent   = {args.intent}")
+    print("running... (真实 API 调用)")
+
+    payload = asyncio.run(_run(str(codebase), args.intent, task_id))
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+    outcome = payload["outcome"]
+    print("")
+    print(f"final_verdict = {outcome['final_verdict']}")
+    print(f"retry_count   = {outcome['retry_count']}")
+    print(f"error         = {outcome['error']}")
+    print(f"cost          = {payload['cost_breakdown']}")
+    print(f"written       = {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
