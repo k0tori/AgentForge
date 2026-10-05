@@ -49,15 +49,26 @@ class GeneratorAgent(BaseAgent):
                 sprint_goal = step.get("description", sprint_goal)
                 break
 
-        # Read conventions
-        conventions_path = f"{codebase_path}/CONVENTIONS.md"
-        try:
-            conventions = read_file(conventions_path)
-        except FileNotFoundError:
-            conventions = "No conventions found."
+        # Read conventions — unless this is an ablation arm without guides
+        # (批次 6.1).  The ablation holds the model fixed and varies the
+        # harness, so "no guides" has to really mean no guides.
+        profile = state.get("ablation_profile")
+        if profile is not None and not profile.guides:
+            conventions = "No conventions are provided for this task."
+        else:
+            conventions_path = f"{codebase_path}/CONVENTIONS.md"
+            try:
+                conventions = read_file(conventions_path)
+            except FileNotFoundError:
+                conventions = "No conventions found."
 
-        # Build prompt
-        contract_text = json.dumps(contract, indent=2)
+        # Build prompt.  An ablation arm without a Planner gets no contract at
+        # all — and saying so explicitly is the honest condition, rather than
+        # handing it an empty list it might read as "nothing to satisfy".
+        if profile is not None and not profile.planner:
+            contract_text = "(no acceptance contract — implement the request as you judge best)"
+        else:
+            contract_text = json.dumps(contract, indent=2)
         eval_feedback_section = ""
         if eval_feedback:
             eval_feedback_section = GENERATOR_RETRY_PROMPT.format(eval_feedback=eval_feedback)

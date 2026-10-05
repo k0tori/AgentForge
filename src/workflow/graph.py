@@ -17,6 +17,7 @@ import src.tools.test_ops  # noqa: F401
 from src.agents.evaluator import EvaluatorAgent
 from src.agents.generator import GeneratorAgent
 from src.agents.planner import PlannerAgent
+from src.harness.ablation.profiles import FULL, AblationProfile, resolve_profile
 from src.harness.evaluation.rubric import weighted_score
 from src.harness.observability.cost import CostTracker  # noqa: I001
 from src.harness.observability.trace import ToolCallRecord, TraceCollector, TraceSummary
@@ -37,6 +38,16 @@ logger = logging.getLogger(__name__)
 def _route_and_cleanup(state: AgentState) -> str:
     """Route after evaluation AND handle sprint workspace lifecycle."""
     route = route_after_evaluate(state)
+
+    # Ablation arms without a loop get exactly one attempt, and whatever they
+    # produced is merged so it can be measured (批次 6.1).  Without this a
+    # contract-less arm would hit the empty-contract escalate branch and have
+    # its output discarded — the measurement would then say "produced nothing"
+    # when it actually produced something unusable, which is a different claim.
+    profile = state.get("ablation_profile")
+    if profile is not None and not profile.loop:
+        route = "end"
+
     sprint_workspace = state.get("sprint_workspace", "")
 
     if sprint_workspace:
@@ -175,12 +186,20 @@ def _traced(node_name: str, node, hook=None):
     return wrapped
 
 
-def build_graph() -> StateGraph:
+def build_graph(profile: AblationProfile | None = None) -> StateGraph:
     """Build the LangGraph StateGraph for the PGE loop.
 
     The graph IS the PGE loop (section 3.1):
     plan → generate → evaluate → conditional edge (end/generate/escalate)
+
+    ``profile`` selects an ablation arm (批次 6.1).  The full harness is built
+    exactly as before; a reduced arm simply does not get the nodes it cannot
+    reach (no Planner ⇒ no ``plan``, no ``replan``; no loop ⇒ no
+    ``next_sprint``).  Leaving unreachable nodes in would mean the graph claims
+    something no reader can verify, and it is what broke compilation the first
+    time — ``replan`` had an edge to a ``plan`` node that did not exist.
     """
+    profile = profile or FULL
     llm = LLMClient()
     planner = PlannerAgent(llm)
     generator = GeneratorAgent(llm)
@@ -188,54 +207,69 @@ def build_graph() -> StateGraph:
 
     graph = StateGraph(AgentState)
 
-    # Add nodes with safe_execute for error handling
-    graph.add_node("plan", _traced("plan", planner.safe_execute, persistence.plan_recorded))
+    # Add nodes with safe_execute for error handling.
+    # A planner-less ablation arm does not get the node at all: leaving it in
+    # would mean shipping an unreachable node, and "unreachable" is a claim
+    # nobody can check by reading the graph.
+    if profile.planner:
+        graph.add_node("plan", _traced("plan", planner.safe_execute, persistence.plan_recorded))
     graph.add_node("generate", _traced("generate", generator.safe_execute))
     graph.add_node(
         "evaluate", _traced("evaluate", evaluator.safe_execute, persistence.evaluation_recorded)
     )
     graph.add_node("escalate", handle_escalation)
-    graph.add_node("replan", handle_replan)
-    graph.add_node("next_sprint", handle_next_sprint)
+
+    #: Which routes this arm can actually take.  Only reachable nodes are added
+    #: and only reachable routes are wired.
+    routes: dict[str, str] = {
+        "end": END,
+        "generate": "generate",
+        "escalate": "escalate",
+    }
+
+    if profile.planner:
+        # Replanning means "go back to the Planner with a new approach", so it
+        # only exists when there is a Planner to go back to.
+        graph.add_node("replan", handle_replan)
+        graph.add_edge("replan", "plan")
+        routes["replan"] = "replan"
+
+    if profile.loop:
+        # Advancing to the next sprint is part of the loop; a one-shot arm ends
+        # after its single evaluation.
+        graph.add_node("next_sprint", handle_next_sprint)
+        graph.add_edge("next_sprint", "generate")
+        routes["next_sprint"] = "next_sprint"
 
     # Add edges
-    graph.set_entry_point("plan")
-    graph.add_edge("plan", "generate")
+    if profile.planner:
+        graph.set_entry_point("plan")
+        graph.add_edge("plan", "generate")
+    else:
+        # 消融 arm「裸 LLM」：没有 Planner，也就没有合同。
+        graph.set_entry_point("generate")
     graph.add_edge("generate", "evaluate")
 
     # Conditional routing after evaluation (with workspace cleanup)
-    graph.add_conditional_edges(
-        "evaluate",
-        _route_and_cleanup,
-        {
-            "end": END,
-            "generate": "generate",
-            "replan": "replan",
-            "escalate": "escalate",
-            "next_sprint": "next_sprint",
-        },
-    )
+    graph.add_conditional_edges("evaluate", _route_and_cleanup, routes)
 
-    # Replan sends the task back to the Planner with a new approach.
-    graph.add_edge("replan", "plan")
-    # An intermediate sprint that passed advances the loop to the next sprint.
-    graph.add_edge("next_sprint", "generate")
     graph.add_edge("escalate", END)
 
     return graph
 
 
-# Compiled graph singleton
-_compiled_graph = None
+# Compiled graphs, one per ablation arm.  A single global would silently reuse
+# whichever arm was compiled first, which is the kind of bug that quietly
+# invalidates an experiment.
+_compiled_graphs: dict[str, object] = {}
 
 
-def get_compiled_graph():
-    """Get or compile the StateGraph."""
-    global _compiled_graph
-    if _compiled_graph is None:
-        graph = build_graph()
-        _compiled_graph = graph.compile()
-    return _compiled_graph
+def get_compiled_graph(profile: AblationProfile | None = None):
+    """Get or compile the StateGraph for ``profile``."""
+    profile = profile or FULL
+    if profile.name not in _compiled_graphs:
+        _compiled_graphs[profile.name] = build_graph(profile).compile()
+    return _compiled_graphs[profile.name]
 
 
 def _build_trace_summary(
@@ -273,17 +307,25 @@ def _build_trace_summary(
     )
 
 
-async def run_task(request: str, codebase_path: str, task_id: str = "") -> AgentState:
+async def run_task(
+    request: str,
+    codebase_path: str,
+    task_id: str = "",
+    *,
+    ablation: str | None = None,
+) -> AgentState:
     """Run a complete PGE task.
 
-    This is the main entry point for task execution.
+    This is the main entry point for task execution.  ``ablation`` selects an
+    ablation arm by name (批次 6.1); the default is the full harness.
     """
     import uuid
 
     if not task_id:
         task_id = str(uuid.uuid4())
 
-    logger.info("Starting task %s", task_id)
+    profile = resolve_profile(ablation)
+    logger.info("Starting task %s (ablation=%s: %s)", task_id, profile.name, profile.describes())
 
     cost_tracker = CostTracker()
     started_at = time.monotonic()
@@ -319,9 +361,10 @@ async def run_task(request: str, codebase_path: str, task_id: str = "") -> Agent
         "cost_tracker": cost_tracker,
         "trace_collector": trace_collector,
         "structured_trace": {},
+        "ablation_profile": profile,
     }
 
-    graph = get_compiled_graph()
+    graph = get_compiled_graph(profile)
     final_state = await graph.ainvoke(initial_state)
     final_state["cost_breakdown"] = cost_tracker.get_breakdown()
 
