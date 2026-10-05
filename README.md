@@ -405,7 +405,11 @@ portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —
 | LLM-as-judge 校准 | `harness/evaluation/calibration.py` | 框架完整，零引用，从未接入任何流程 |
 | 执行重放 | `harness/observability/replay.py` | `replay()` 抛 `NotImplementedError` |
 | Rule of Two 校验 | `harness/safety/rule_of_two.py` | `validate_tool_set()` 零引用，未接入注册链路（缺陷 8） |
-| PostgreSQL 持久化 / Redis 缓存 | `src/storage/` | 连接层就绪，但无表模型、无 key 设计落地（缺陷 9） |
+
+> PostgreSQL 持久化**已不在本表**：批次 2 已落地设计文档 12.1 的 6 张表模型、
+> 仓储层、旁路写入与 `GET /{id}/trace` / `GET /{id}/eval` 两个端点，
+> 见 [`docs/validation/postgres-persistence.md`](docs/validation/postgres-persistence.md)。
+> Redis 缓存（`src/storage/cache.py`）仍在范围内但尚无 key 设计落地。
 
 设计文档第 10 节已明确把 Auto-compaction、Context Anxiety、Sub-agent Isolation、
 多语言多框架支持、Session Orchestrator 移出范围 —— **实现了也验证不了，属于过早泛化的反面案例**，
