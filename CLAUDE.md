@@ -75,7 +75,11 @@ Every `Criterion` in `sprint_contract` defaults to `status="FAIL"`. The Evaluato
 
 ### Loop Control (src/harness/loop/)
 
-`LoopController` enforces iteration budget, token budget, timeout, and repeat detection (same action hash >= 3 times forces strategy change). `RepeatDetector` uses SHA256 of tool_name + args.
+`LoopController` enforces iteration budget, token budget, timeout, and repeat detection (same action hash >= 3 times forces strategy change). The action hash is SHA256 of tool_name + args, truncated to 16 chars.
+
+### Tool safety (src/harness/safety/)
+
+`annotations.py` holds the single source of truth for tool annotations; `ToolRegistry.register()` looks them up by name and refuses to register an unannotated tool or one that violates Rule of Two (`openWorldHint` and not `readOnlyHint`).
 
 ## Configuration
 

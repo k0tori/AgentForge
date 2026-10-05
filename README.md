@@ -403,12 +403,15 @@ portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —
 | RAG 检索管线 | `src/retrieval/`（AST 切分 + 嵌入 + pgvector + 检索） | 代码完整，但 `retrieval_search` 不在 Generator 的工具清单里，从不触发 |
 | 检索忠实度 Sensor（RAGAS） | `harness/evaluation/ragas.py` | 4 个方法全部 `raise NotImplementedError` |
 | LLM-as-judge 校准 | `harness/evaluation/calibration.py` | 框架完整，零引用，从未接入任何流程 |
-| 执行重放 | `harness/observability/replay.py` | `replay()` 抛 `NotImplementedError` |
-| Rule of Two 校验 | `harness/safety/rule_of_two.py` | `validate_tool_set()` 零引用，未接入注册链路（缺陷 8） |
 
-> PostgreSQL 持久化**已不在本表**：批次 2 已落地设计文档 12.1 的 6 张表模型、
-> 仓储层、旁路写入与 `GET /{id}/trace` / `GET /{id}/eval` 两个端点，
-> 见 [`docs/validation/postgres-persistence.md`](docs/validation/postgres-persistence.md)。
+> **这张表有可执行守护**：`tests/unit/test_docs_consistency.py` 检查
+> ① 引用的路径真实存在；② 列出的模块**不可**从 `src/main.py` 到达 ——
+> 一旦被接进主链路，它就不该留在这里；③ 声称 `NotImplementedError` 的确实抛。
+> 没有这道守护时，这张表已经漂过一次（持久化落地后仍写着"无表模型"）。
+>
+> 已经移出本表的（现已接入主链路）：
+> **PostgreSQL 持久化**（批次 2）、**执行重放**（批次 3.3/3.4，`POST /{id}/replay`）、
+> **Rule of Two 校验**（批次 4.5，`ToolRegistry.register()` 现在会拒绝违规工具）。
 > Redis 缓存（`src/storage/cache.py`）仍在范围内但尚无 key 设计落地。
 
 设计文档第 10 节已明确把 Auto-compaction、Context Anxiety、Sub-agent Isolation、
