@@ -41,17 +41,48 @@ class TaskStatusResponse(BaseModel):
 class TaskTraceResponse(BaseModel):
     """Response for ``GET /tasks/{id}/trace`` (design doc 12.1, ``traces``).
 
-    Entries are returned as-is rather than through a strict model: the trace is
-    the raw record of what the Generator did, and re-shaping it would defeat the
-    point of having it.
+    ``trace`` is the timeline (one entry per PGE step) and ``summary`` the
+    run-level statistics.  Steps are returned as-is rather than through a strict
+    model: the trace is the raw record of what happened, and re-shaping it would
+    defeat the point of having it.
     """
 
     task_id: uuid.UUID
     trace: list[dict[str, Any]] = Field(default_factory=list)
+    summary: dict[str, Any] = Field(default_factory=dict)
+    trace_id: str | None = None
     total_tokens: int | None = None
     total_duration_ms: int | None = None
     estimated_cost_cny: float | None = None
     created_at: datetime | None = None
+
+
+class ReplayRequest(BaseModel):
+    """Optional body for ``POST /tasks/{id}/replay``.
+
+    ``workspace_root`` is where to look for the files the recorded calls
+    referred to.  Omit it and the replay still runs — the structural comparison
+    needs no filesystem — but every tool call is reported as ``unavailable``
+    rather than silently passing.
+    """
+
+    workspace_root: str | None = Field(
+        None, description="Directory to rebase recorded sprint-workspace paths onto"
+    )
+    max_calls: int = Field(100, ge=1, le=1000, description="Cap on tool calls to re-execute")
+
+
+class TaskReplayResponse(BaseModel):
+    """Response for ``POST /tasks/{id}/replay`` (design doc 6.2)."""
+
+    task_id: uuid.UUID
+    verdict: str
+    comparison_basis: str
+    consistency: dict[str, int] = Field(default_factory=dict)
+    steps_total: int = 0
+    steps_replayed: int = 0
+    truncated: bool = False
+    steps: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class EvaluationRecord(BaseModel):

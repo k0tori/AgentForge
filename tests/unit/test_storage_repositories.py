@@ -266,11 +266,13 @@ async def test_save_and_get_latest_trace(session: AsyncSession):
     task_id = uuid.uuid4()
     await repo.create_task(session, task_id=task_id, user_intent="x")
 
-    await repo.save_trace(session, task_id=task_id, trace_data=[{"tool_name": "read_file"}], total_tokens=100)
+    await repo.save_trace(
+        session, task_id=task_id, trace_data={"timeline": [{"step": 1}], "summary": {}}, total_tokens=100
+    )
     await repo.save_trace(
         session,
         task_id=task_id,
-        trace_data=[{"tool_name": "write_file"}],
+        trace_data={"timeline": [{"step": 1}, {"step": 2}], "summary": {"total_steps": 2}},
         total_tokens=250,
         total_duration_ms=88000,
         estimated_cost_cny=0.94,
@@ -281,7 +283,8 @@ async def test_save_and_get_latest_trace(session: AsyncSession):
     assert latest is not None
     assert latest.total_tokens == 250
     assert latest.total_duration_ms == 88000
-    assert latest.trace_data == [{"tool_name": "write_file"}]
+    assert latest.trace_data["summary"] == {"total_steps": 2}
+    assert len(latest.trace_data["timeline"]) == 2
 
 
 async def test_get_latest_trace_returns_none_when_absent(session: AsyncSession):

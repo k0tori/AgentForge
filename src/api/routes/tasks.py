@@ -11,13 +11,16 @@ from sse_starlette.sse import EventSourceResponse
 
 from src.api.schemas.task import (
     EvaluationRecord,
+    ReplayRequest,
     TaskCreateRequest,
     TaskCreateResponse,
     TaskEvaluationsResponse,
+    TaskReplayResponse,
     TaskStatusResponse,
     TaskTraceResponse,
 )
 from src.api.task_manager import TaskEvent, TaskStatus, task_manager
+from src.harness.observability.replay import DEFAULT_MAX_CALLS, ReplayEngine
 from src.storage import repositories as repo
 from src.storage.database import get_db
 from src.storage.persistence import default_recorder as persistence
@@ -171,15 +174,27 @@ def _persistence_guard() -> None:
         raise HTTPException(status_code=503, detail="Persistence is disabled (ENABLE_PERSISTENCE=false)")
 
 
-@router.get("/{task_id}/trace", response_model=TaskTraceResponse)
-async def get_task_trace(
-    task_id: uuid.UUID,
-    session: AsyncSession = Depends(get_db),
-) -> TaskTraceResponse:
-    """Return the persisted execution trace of a task (design doc 12.1).
+def _split_trace(trace_data: object) -> tuple[list, dict, str | None]:
+    """Split stored ``trace_data`` into ``(timeline, summary, trace_id)``.
 
-    Replay itself is batch 3; this endpoint only serves the recorded data.
+    Rows written before 2026-10-05 hold the Generator's raw per-call log as a
+    bare list.  Those have no timeline and no summary; they are surfaced as the
+    timeline so the endpoint stays readable, but they are not replayable and the
+    replay endpoint says so rather than pretending.
     """
+    if isinstance(trace_data, dict):
+        return (
+            list(trace_data.get("timeline") or []),
+            dict(trace_data.get("summary") or {}),
+            trace_data.get("trace_id"),
+        )
+    if isinstance(trace_data, list):
+        return list(trace_data), {}, None
+    return [], {}, None
+
+
+async def _load_trace(session: AsyncSession, task_id: uuid.UUID):
+    """Fetch the latest trace, translating failures into HTTP status codes."""
     _persistence_guard()
     try:
         trace = await repo.get_latest_trace(session, task_id)
@@ -189,14 +204,60 @@ async def get_task_trace(
 
     if trace is None:
         raise HTTPException(status_code=404, detail="No trace recorded for this task")
+    return trace
+
+
+@router.get("/{task_id}/trace", response_model=TaskTraceResponse)
+async def get_task_trace(
+    task_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+) -> TaskTraceResponse:
+    """Return the persisted structured trace of a task (design doc 12.1, 6.1)."""
+    trace = await _load_trace(session, task_id)
+    timeline, summary, trace_id = _split_trace(trace.trace_data)
 
     return TaskTraceResponse(
         task_id=task_id,
-        trace=trace.trace_data or [],
+        trace=timeline,
+        summary=summary,
+        trace_id=trace_id,
         total_tokens=trace.total_tokens,
         total_duration_ms=trace.total_duration_ms,
         estimated_cost_cny=trace.estimated_cost_cny,
         created_at=trace.created_at,
+    )
+
+
+@router.post("/{task_id}/replay", response_model=TaskReplayResponse)
+async def replay_task(
+    task_id: uuid.UUID,
+    request: ReplayRequest | None = None,
+    session: AsyncSession = Depends(get_db),
+) -> TaskReplayResponse:
+    """Replay a recorded execution and report what matched (design doc 6.2).
+
+    Read-only by construction: only tools annotated ``readOnlyHint`` are
+    re-executed, and everything else is reported as skipped.  Omit
+    ``workspace_root`` and the structural comparison still runs — the tool calls
+    come back as ``unavailable`` rather than quietly passing.
+    """
+    trace = await _load_trace(session, task_id)
+
+    engine = ReplayEngine(
+        trace.trace_data if isinstance(trace.trace_data, dict) else {},
+        workspace_root=request.workspace_root if request else None,
+    )
+    report = await engine.replay(max_calls=request.max_calls if request else DEFAULT_MAX_CALLS)
+
+    return TaskReplayResponse(
+        task_id=task_id,
+        verdict=report["verdict"],
+        comparison_basis=report["comparison_basis"],
+        consistency=report["consistency"],
+        steps_total=report["steps_total"],
+        steps_replayed=report["steps_replayed"],
+        truncated=report["truncated"],
+        steps=report["steps"],
     )
 
 

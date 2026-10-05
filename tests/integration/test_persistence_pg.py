@@ -96,7 +96,24 @@ async def test_full_task_lifecycle_round_trips_through_postgres(pg_factory):
             {
                 "task_id": str(task_id),
                 "final_verdict": "FAIL",
-                "execution_trace": [{"tool_name": "write_file", "args": {"path": "src/models/tag.py"}}],
+                "structured_trace": {
+                    "trace_id": "trace-1",
+                    "task_id": str(task_id),
+                    "timeline": [
+                        {
+                            "step": 1,
+                            "agent": "generator",
+                            "action": "generate",
+                            "sprint": 1,
+                            "verdict": "",
+                            "score": 0.0,
+                            "tool_calls": [
+                                {"tool": "write_file", "args": {"path": "src/models/tag.py"}, "result": "ok"}
+                            ],
+                        }
+                    ],
+                    "summary": {"total_steps": 1, "final_verdict": "FAIL"},
+                },
                 "cost_breakdown": {"total": {"tokens": 849622, "estimated_cost_cny": 0.9437}},
             },
             duration_ms=428_000,
@@ -137,7 +154,10 @@ async def test_full_task_lifecycle_round_trips_through_postgres(pg_factory):
             assert trace.total_tokens == 849622
             assert trace.total_duration_ms == 428_000
             assert trace.estimated_cost_cny == pytest.approx(0.9437)
-            assert trace.trace_data == [{"tool_name": "write_file", "args": {"path": "src/models/tag.py"}}]
+            # JSONB round-trips the nested document intact.
+            assert trace.trace_data["trace_id"] == "trace-1"
+            assert trace.trace_data["summary"] == {"total_steps": 1, "final_verdict": "FAIL"}
+            assert trace.trace_data["timeline"][0]["tool_calls"][0]["tool"] == "write_file"
 
             scores = await repo.list_agent_eval_scores(session, task_id)
             assert scores == []

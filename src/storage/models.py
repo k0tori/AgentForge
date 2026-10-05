@@ -131,17 +131,23 @@ class Evaluation(SQLModel, table=True):
 
 
 class Trace(SQLModel, table=True):
-    """``traces`` — the full execution trace of a task, plus its cost.
+    """``traces`` — the structured execution trace of a task, plus its cost.
 
-    Storing the trace is what makes replay possible at all; the replay endpoint
-    itself is batch 3.
+    ``trace_data`` holds a ``TraceCollector.to_dict()`` document: a ``timeline``
+    of steps (each naming its agent, action, sprint and tool calls) and a
+    ``summary``.  Storing the trace in that shape is what makes replay possible
+    at all — the Generator's raw per-tool-call log has no notion of which agent
+    acted or in which sprint, which is exactly what replay compares.
+
+    The column stays ``jsonb``, so the earlier list-shaped rows remain readable;
+    :func:`src.harness.observability.replay.ReplayEngine` handles both.
     """
 
     __tablename__ = "traces"
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     task_id: uuid.UUID = Field(foreign_key="tasks.id", index=True)
-    trace_data: list = Field(default_factory=list, sa_type=JSONType)
+    trace_data: dict = Field(default_factory=dict, sa_type=JSONType)
     total_tokens: int | None = None
     total_duration_ms: int | None = None
     estimated_cost_cny: float | None = None

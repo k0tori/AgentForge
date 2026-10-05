@@ -72,3 +72,5 @@ class AgentState(TypedDict, total=False):
     error: str | None  # Error message if task failed
     cost_tracker: object  # CostTracker instance (typed as object to avoid circular import)
     cost_breakdown: dict  # Serialized per-role cost breakdown for API response
+    trace_collector: object  # TraceCollector for the current run (section 6.1)
+    structured_trace: dict  # Finalized TraceCollector.to_dict() — what gets persisted

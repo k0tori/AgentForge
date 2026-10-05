@@ -11,6 +11,7 @@ tempdir (no seed) and Evaluator tested the original codebase_path
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -27,6 +28,13 @@ IGNORED_SUFFIXES = (".pyc",)
 IGNORE_PATTERNS = shutil.ignore_patterns(*IGNORED_NAMES, "*.pyc")
 
 ORIGIN_PREFIX = "agentforge_origin_"
+SPRINT_PREFIX = "agentforge_sprint_"
+
+#: Recognises the leaf directory of a sprint workspace inside an absolute path.
+#: The recorded tool-call arguments in a trace point at these temp directories,
+#: and replay needs to rebase them onto a live workspace.  Keeping the pattern
+#: here means the naming convention lives in exactly one place.
+SPRINT_WORKSPACE_DIR = re.compile(rf"{SPRINT_PREFIX}(?P<task_id>[0-9a-fA-F-]+)_(?P<sprint>\d+)")
 
 
 def is_ignored(rel: Path) -> bool:
@@ -34,6 +42,25 @@ def is_ignored(rel: Path) -> bool:
     if any(part in IGNORED_NAMES for part in rel.parts):
         return True
     return rel.name.endswith(IGNORED_SUFFIXES)
+
+
+def rebase_workspace_path(path: str, new_root: str) -> str | None:
+    """Rewrite a recorded sprint-workspace path to live under ``new_root``.
+
+    Replay re-runs recorded tool calls, but the sprint workspace they ran in is
+    a temp directory that is gone by the time anyone replays the trace.  The
+    harness owns the naming (``agentforge_sprint_<task>_<n>``), so it is also the
+    right place to undo it.
+
+    Returns ``None`` when the path was never inside a sprint workspace — the
+    caller should then treat it as unavailable rather than guess.
+    """
+    normalized = path.replace("\\", "/")
+    match = SPRINT_WORKSPACE_DIR.search(normalized)
+    if match is None:
+        return None
+    suffix = normalized[match.end() :].lstrip("/")
+    return str(Path(new_root) / suffix) if suffix else str(new_root)
 
 
 class SprintWorkspace:
@@ -47,7 +74,7 @@ class SprintWorkspace:
     def __init__(self, codebase_path: str, task_id: str, sprint: int) -> None:
         self.codebase_path = Path(codebase_path)
         self.task_id = task_id
-        self.path = Path(tempfile.gettempdir()) / f"agentforge_sprint_{task_id}_{sprint}"
+        self.path = Path(tempfile.gettempdir()) / f"{SPRINT_PREFIX}{task_id}_{sprint}"
 
     def create(self, *, force_reseed: bool = True) -> str:
         """Seed: 把现有代码完整拷进 sprint workspace，Generator 在这个基础上改。

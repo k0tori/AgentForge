@@ -73,16 +73,23 @@ EVAL_DIMENSIONS = [
 ]
 
 
+def weighted_score(dimensions: dict[str, float]) -> float:
+    """Weighted sum of the dimension scores (0-100 scale).
+
+    Extracted from :func:`compute_verdict` so the number behind a verdict is
+    available on its own — the structured trace records it as the evaluator
+    step's ``score`` (design doc 6.1).
+    """
+    return sum(dimensions.get(dim.name, 0.0) * dim.weight for dim in EVAL_DIMENSIONS)
+
+
 def compute_verdict(dimensions: dict[str, float]) -> str:
     """Compute Sprint-level verdict from dimension scores.
 
     Returns: PASS / PASS_WITH_WARNINGS / FAIL
     This is for the final report ONLY — does NOT drive StateGraph routing.
     """
-    weighted_sum = 0.0
-    for dim in EVAL_DIMENSIONS:
-        score = dimensions.get(dim.name, 0.0)
-        weighted_sum += score * dim.weight
+    weighted_sum = weighted_score(dimensions)
 
     if weighted_sum >= 80:
         return "PASS"

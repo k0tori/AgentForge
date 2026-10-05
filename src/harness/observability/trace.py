@@ -26,6 +26,11 @@ class TraceStep:
     duration_ms: int = 0
     tokens_used: int = 0
     sprint: int | None = None
+    # Design doc 6.1 gives the evaluator step a verdict and a score.  They were
+    # missing from this dataclass until 2026-10-05, which meant the structured
+    # trace could not represent the one step whose output is a judgement.
+    verdict: str = ""
+    score: float = 0.0
 
 
 @dataclass
@@ -65,6 +70,8 @@ class TraceCollector:
         duration_ms: int = 0,
         tokens_used: int = 0,
         sprint: int | None = None,
+        verdict: str = "",
+        score: float = 0.0,
     ) -> None:
         """Add a step to the trace."""
         step = TraceStep(
@@ -76,6 +83,8 @@ class TraceCollector:
             duration_ms=duration_ms,
             tokens_used=tokens_used,
             sprint=sprint,
+            verdict=verdict,
+            score=score,
         )
         self.timeline.append(step)
 
@@ -107,6 +116,11 @@ class TraceCollector:
                     ],
                     "duration_ms": s.duration_ms,
                     "tokens_used": s.tokens_used,
+                    # Always emitted, unlike `sprint`: an empty verdict is a
+                    # meaningful "this step does not judge anything", and a 0.0
+                    # score must not be dropped as falsy.
+                    "verdict": s.verdict,
+                    "score": s.score,
                     **({"sprint": s.sprint} if s.sprint is not None else {}),
                 }
                 for s in self.timeline
@@ -120,3 +134,33 @@ class TraceCollector:
                 "final_verdict": self.summary.final_verdict,
             },
         }
+
+
+def trace_skeleton(trace_data: dict) -> list[tuple]:
+    """Structural fingerprint of a trace: one tuple per step.
+
+    ``(agent, action, sprint, (tool names…))``
+
+    This is the comparison basis for replay, and it is deliberately narrow.  An
+    LLM is not deterministic, so "the replay behaved the same" cannot mean the
+    outputs are equal — ``thought`` and ``result`` are recorded but never
+    compared.  What *is* stable, and what actually characterises behaviour, is
+    which agent acted, what it did, in which sprint, and which tools it reached
+    for.  Two traces are structurally consistent iff these sequences are equal.
+    """
+    skeleton: list[tuple] = []
+    if not isinstance(trace_data, dict):
+        # A legacy row holds the raw Generator log as a bare list — no agent, no
+        # action, nothing structural to compare.
+        return skeleton
+
+    for step in trace_data.get("timeline") or []:
+        if not isinstance(step, dict):
+            continue
+        tool_names = tuple(
+            call.get("tool", "")
+            for call in (step.get("tool_calls") or [])
+            if isinstance(call, dict)
+        )
+        skeleton.append((step.get("agent", ""), step.get("action", ""), step.get("sprint"), tool_names))
+    return skeleton

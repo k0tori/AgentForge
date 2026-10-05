@@ -17,7 +17,9 @@ import src.tools.test_ops  # noqa: F401
 from src.agents.evaluator import EvaluatorAgent
 from src.agents.generator import GeneratorAgent
 from src.agents.planner import PlannerAgent
+from src.harness.evaluation.rubric import weighted_score
 from src.harness.observability.cost import CostTracker  # noqa: I001
+from src.harness.observability.trace import ToolCallRecord, TraceCollector, TraceSummary
 from src.harness.workspace import SprintWorkspace
 from src.llm.client import LLMClient
 from src.storage.persistence import default_recorder as persistence
@@ -68,19 +70,106 @@ def _route_and_cleanup(state: AgentState) -> str:
     return route
 
 
-def _recording(node, hook):
-    """Wrap a graph node so its result is also written to the database.
+#: Which PGE role owns each graph node.  Also the key the CostTracker files
+#: usage under, which is how a node's token delta is measured.
+_ROLE_BY_NODE = {"plan": "planner", "generate": "generator", "evaluate": "evaluator"}
 
-    The hook is a :class:`~src.storage.persistence.PersistenceRecorder` method,
-    and it never raises — persistence is a side channel, so a database outage
-    must not change what the graph does.  Only nodes that produce something
-    worth persisting are wrapped; ``generate`` is not, because its output is
-    already carried into the evaluation that follows it.
+
+def _role_tokens(state: AgentState, role: str) -> int:
+    """Total tokens recorded for ``role`` so far."""
+    tracker = state.get("cost_tracker")
+    if tracker is None:
+        return 0
+    return int((tracker.get_breakdown().get(role) or {}).get("tokens", 0))
+
+
+def _append_trace_step(
+    before: AgentState,
+    node_name: str,
+    after: AgentState,
+    *,
+    duration_ms: int = 0,
+    tokens_used: int = 0,
+) -> None:
+    """Append one structured step to the run's TraceCollector (section 6.1).
+
+    ``generate`` is the only node that calls tools, so its tool calls are taken
+    from the *delta* of ``execution_trace`` — that list is cumulative across the
+    whole run, and a step must describe this attempt only.
+
+    ``tokens_used`` is passed in rather than measured here: ``before`` and
+    ``after`` share the same ``CostTracker`` instance (state carries it by
+    reference), so reading it from both would always yield a delta of zero.
+    """
+    collector = after.get("trace_collector")
+    if collector is None:
+        return
+
+    tool_calls = []
+    if node_name == "generate":
+        already_seen = len(before.get("execution_trace") or [])
+        for call in (after.get("execution_trace") or [])[already_seen:]:
+            if isinstance(call, dict):
+                tool_calls.append(
+                    ToolCallRecord(
+                        tool=str(call.get("tool_name", "")),
+                        args=call.get("args") or {},
+                        result=str(call.get("result", "")),
+                    )
+                )
+
+    verdict = ""
+    score = 0.0
+    if node_name == "evaluate":
+        verdict = str(after.get("final_verdict") or "")
+        score = weighted_score(after.get("dimension_scores") or {})
+
+    collector.add_step(
+        agent=_ROLE_BY_NODE[node_name],
+        action=node_name,
+        tool_calls=tool_calls,
+        duration_ms=duration_ms,
+        tokens_used=tokens_used,
+        sprint=after.get("current_sprint", 1),
+        verdict=verdict,
+        score=score,
+    )
+
+
+def _traced(node_name: str, node, hook=None):
+    """Wrap a graph node: run it, record a trace step, then persist.
+
+    Two side channels, both of which must stay side channels:
+
+    * the **trace** — the structured record that makes replay possible (批次 3.1);
+    * **persistence** — the database write, via a ``PersistenceRecorder`` method
+      that never raises, so a database outage cannot change what the graph does.
+
+    Neither is allowed to affect the node's result, and neither can raise: a
+    broken trace recorder must not be able to take down a PGE run.
     """
 
     async def wrapped(state: AgentState) -> AgentState:
+        role = _ROLE_BY_NODE[node_name]
+        started = time.monotonic()
+        tokens_before = _role_tokens(state, role)
+
         result = await node(state)
-        await hook(result)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+
+        try:
+            _append_trace_step(
+                state,
+                node_name,
+                result,
+                duration_ms=elapsed_ms,
+                tokens_used=max(0, _role_tokens(result, role) - tokens_before),
+            )
+        except Exception:
+            logger.warning("Trace step for %r could not be recorded", node_name, exc_info=True)
+
+        if hook is not None:
+            await hook(result)
         return result
 
     return wrapped
@@ -100,9 +189,11 @@ def build_graph() -> StateGraph:
     graph = StateGraph(AgentState)
 
     # Add nodes with safe_execute for error handling
-    graph.add_node("plan", _recording(planner.safe_execute, persistence.plan_recorded))
-    graph.add_node("generate", generator.safe_execute)
-    graph.add_node("evaluate", _recording(evaluator.safe_execute, persistence.evaluation_recorded))
+    graph.add_node("plan", _traced("plan", planner.safe_execute, persistence.plan_recorded))
+    graph.add_node("generate", _traced("generate", generator.safe_execute))
+    graph.add_node(
+        "evaluate", _traced("evaluate", evaluator.safe_execute, persistence.evaluation_recorded)
+    )
     graph.add_node("escalate", handle_escalation)
     graph.add_node("replan", handle_replan)
     graph.add_node("next_sprint", handle_next_sprint)
@@ -147,6 +238,41 @@ def get_compiled_graph():
     return _compiled_graph
 
 
+def _build_trace_summary(
+    collector: TraceCollector,
+    final_state: AgentState,
+    *,
+    duration_ms: int,
+    total_tokens: int,
+) -> TraceSummary:
+    """Summary statistics for a finished run (design doc 6.1).
+
+    ``sprint_retries`` is derived from the trace rather than from a counter:
+    every extra ``evaluate`` step on a sprint number is one more attempt at it.
+    """
+    evaluations_per_sprint: dict[int, int] = {}
+    for step in collector.timeline:
+        if step.action == "evaluate" and step.sprint is not None:
+            evaluations_per_sprint[step.sprint] = evaluations_per_sprint.get(step.sprint, 0) + 1
+
+    verdict = final_state.get("final_verdict") or ""
+    succeeded = verdict in ("PASS", "PASS_WITH_WARNINGS") and not final_state.get("error")
+    sprints_completed = (
+        int(final_state.get("total_sprints", 1))
+        if succeeded
+        else max(0, int(final_state.get("current_sprint", 1)) - 1)
+    )
+
+    return TraceSummary(
+        total_steps=len(collector.timeline),
+        total_duration_ms=duration_ms,
+        total_tokens=total_tokens,
+        sprints_completed=sprints_completed,
+        sprint_retries=sum(max(0, count - 1) for count in evaluations_per_sprint.values()),
+        final_verdict=verdict,
+    )
+
+
 async def run_task(request: str, codebase_path: str, task_id: str = "") -> AgentState:
     """Run a complete PGE task.
 
@@ -161,6 +287,8 @@ async def run_task(request: str, codebase_path: str, task_id: str = "") -> Agent
 
     cost_tracker = CostTracker()
     started_at = time.monotonic()
+    trace_collector = TraceCollector()
+    trace_collector.start_trace(task_id)
 
     # Idempotent: the API layer may already have created this row.
     await persistence.task_started(task_id=task_id, intent=request, codebase_path=codebase_path)
@@ -189,6 +317,8 @@ async def run_task(request: str, codebase_path: str, task_id: str = "") -> Agent
         "codebase_rolled_back": False,
         "error": None,
         "cost_tracker": cost_tracker,
+        "trace_collector": trace_collector,
+        "structured_trace": {},
     }
 
     graph = get_compiled_graph()
@@ -196,6 +326,18 @@ async def run_task(request: str, codebase_path: str, task_id: str = "") -> Agent
     final_state["cost_breakdown"] = cost_tracker.get_breakdown()
 
     duration_ms = int((time.monotonic() - started_at) * 1000)
+
+    # Finalize the structured trace.  This is what gets persisted, and what the
+    # replay endpoint reads back — the raw `execution_trace` stays the
+    # Generator's own log and is not what `traces.trace_data` holds.
+    total_tokens = int((final_state["cost_breakdown"].get("total") or {}).get("tokens", 0))
+    trace_collector.finalize(
+        _build_trace_summary(
+            trace_collector, final_state, duration_ms=duration_ms, total_tokens=total_tokens
+        )
+    )
+    final_state["structured_trace"] = trace_collector.to_dict()
+
     await persistence.task_finished(final_state, duration_ms=duration_ms)
 
     if final_state.get("error"):

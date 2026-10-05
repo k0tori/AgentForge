@@ -338,12 +338,12 @@ async def save_trace(
     session: AsyncSession,
     *,
     task_id: uuid.UUID,
-    trace_data: list,
+    trace_data: dict,
     total_tokens: int | None = None,
     total_duration_ms: int | None = None,
     estimated_cost_cny: float | None = None,
 ) -> Trace:
-    """Append the execution trace of a task."""
+    """Append the structured execution trace of a task."""
     trace = Trace(
         task_id=task_id,
         trace_data=trace_data,

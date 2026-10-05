@@ -259,10 +259,13 @@ class PersistenceRecorder:
         return await self._record("evaluation_recorded", work)
 
     async def task_finished(self, state: dict, *, duration_ms: int | None = None) -> bool:
-        """Write the final task status and the execution trace.
+        """Write the final task status and the structured execution trace.
 
-        The trace is what makes replay possible at all — the endpoint itself is
-        batch 3.
+        The trace is what makes replay possible at all.  Note it is the
+        **structured** trace (``TraceCollector.to_dict()``: a timeline of steps
+        plus a summary), not the Generator's raw ``execution_trace`` log — the
+        raw log has no notion of which agent acted, in which sprint, and replay
+        needs exactly that.
         """
         tid = parse_task_id(state.get("task_id"))
         if tid is None:
@@ -271,7 +274,7 @@ class PersistenceRecorder:
         verdict = state.get("final_verdict")
         status = "completed" if verdict in ("PASS", "PASS_WITH_WARNINGS") else "failed"
 
-        trace_data = _json_safe(list(state.get("execution_trace") or []))
+        trace_data = _json_safe(state.get("structured_trace") or {})
         total = (state.get("cost_breakdown") or {}).get("total") or {}
 
         async def work(session: AsyncSession) -> None:

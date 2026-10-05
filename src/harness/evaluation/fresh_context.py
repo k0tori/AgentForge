@@ -232,6 +232,11 @@ class FreshContextEvaluator:
             "writes_completed",
             "generator_stuck",
             "replan_reason",
+            # Structured trace (批次 3.1).  It is the same information as
+            # execution_trace in a different shape, so it is forbidden for the
+            # same reason.
+            "trace_collector",
+            "structured_trace",
         }
         input_dict = eval_input.__dict__
         for key in forbidden_keys:

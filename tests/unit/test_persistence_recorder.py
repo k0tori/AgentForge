@@ -302,7 +302,22 @@ async def test_task_finished_writes_status_and_trace(recorder, factory):
     state = _state(
         task_id,
         final_verdict="PASS",
-        execution_trace=[{"tool_name": "write_file", "args": {"path": "src/models/tag.py"}}],
+        structured_trace={
+            "trace_id": "t-1",
+            "task_id": str(task_id),
+            "timeline": [
+                {
+                    "step": 1,
+                    "agent": "generator",
+                    "action": "generate",
+                    "sprint": 1,
+                    "verdict": "",
+                    "score": 0.0,
+                    "tool_calls": [{"tool": "write_file", "args": {"path": "src/models/tag.py"}, "result": "ok"}],
+                }
+            ],
+            "summary": {"total_steps": 1, "final_verdict": "PASS"},
+        },
         cost_breakdown={"total": {"tokens": 849622, "estimated_cost_cny": 0.9437}},
     )
     assert await recorder.task_finished(state, duration_ms=428_000) is True
@@ -317,7 +332,27 @@ async def test_task_finished_writes_status_and_trace(recorder, factory):
         assert trace.total_tokens == 849622
         assert trace.total_duration_ms == 428_000
         assert trace.estimated_cost_cny == 0.9437
-        assert trace.trace_data[0]["tool_name"] == "write_file"
+        # The *structured* trace is what gets persisted — a timeline plus a
+        # summary, not the Generator's raw per-call log.
+        assert trace.trace_data["trace_id"] == "t-1"
+        assert trace.trace_data["summary"]["final_verdict"] == "PASS"
+        assert trace.trace_data["timeline"][0]["tool_calls"][0]["tool"] == "write_file"
+
+
+async def test_task_finished_stores_an_empty_document_when_there_is_no_trace(recorder, factory):
+    """A run with no structured trace still writes a well-formed document.
+
+    ``traces.trace_data`` is NOT NULL, and a missing trace must look like an
+    empty trace rather than like a corrupt row.
+    """
+    task_id = uuid.uuid4()
+    await recorder.task_started(task_id=task_id, intent="x")
+    await recorder.task_finished(_state(task_id, final_verdict="FAIL"))
+
+    async with factory() as session:
+        trace = await repo.get_latest_trace(session, task_id)
+        assert trace is not None
+        assert trace.trace_data == {}
 
 
 @pytest.mark.parametrize(
@@ -344,10 +379,14 @@ async def test_task_finished_serialises_an_awkward_trace_instead_of_losing_it(re
             return "opaque-arg"
 
     await recorder.task_finished(
-        _state(task_id, final_verdict="FAIL", execution_trace=[{"tool_name": "x", "args": Opaque()}])
+        _state(
+            task_id,
+            final_verdict="FAIL",
+            structured_trace={"timeline": [{"step": 1, "agent": "generator", "args": Opaque()}]},
+        )
     )
 
     async with factory() as session:
         trace = await repo.get_latest_trace(session, task_id)
         assert trace is not None
-        assert trace.trace_data[0]["args"] == "opaque-arg"
+        assert trace.trace_data["timeline"][0]["args"] == "opaque-arg"
