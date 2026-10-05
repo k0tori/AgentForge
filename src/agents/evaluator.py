@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from src.agents.base import BaseAgent
 from src.agents.prompts.evaluator import EVALUATOR_SYSTEM_PROMPT, EVALUATOR_USER_PROMPT
+from src.harness.evaluation.evidence import (
+    CONTRADICTION,
+    EvidenceIssue,
+    enforce_evidence_chain,
+)
 from src.harness.evaluation.fresh_context import (
     FreshContextEvaluator,
     build_state_digest,
@@ -14,6 +20,8 @@ from src.tools.file_ops import read_file
 from src.tools.test_ops import run_lint, run_tests
 from src.utils.json_extract import extract_json
 from src.workflow.state import AgentState, Criterion
+
+logger = logging.getLogger(__name__)
 
 
 def _format_sensor_info(sensor_results: dict) -> str:
@@ -125,12 +133,21 @@ class EvaluatorAgent(BaseAgent):
 
         # Run computational sensors independently — test the sprint workspace,
         # not the original codebase, so results reflect Generator's actual changes.
-        sensor_results = await self._run_sensors(sprint_workspace)
-
-        # Append sensor results to user message
-        sensor_info = _format_sensor_info(sensor_results)
-
-        user += sensor_info
+        #
+        # The ablation's "no sensors" arm skips this entirely (批次 6.1).  The
+        # Evaluator then judges from the diff alone, which is the point: those
+        # two arms differ only in whether the harness *measured* anything.
+        profile = state.get("ablation_profile")
+        sensor_results: dict = {}
+        if profile is not None and not profile.sensors:
+            user += (
+                "\n\n=== COMPUTATIONAL SENSORS ===\n"
+                "DISABLED in this configuration — no independent test or lint run "
+                "was performed. Judge only from the diff and the current files."
+            )
+        else:
+            sensor_results = await self._run_sensors(sprint_workspace)
+            user += _format_sensor_info(sensor_results)
         messages = self._build_messages(system, user)
 
         # Call LLM for reasoning sensors (regular chat + JSON parsing)
@@ -148,6 +165,17 @@ class EvaluatorAgent(BaseAgent):
                     c.evidence = eval_criterion.get("evidence", "")
                     break
             updated_contract.append(c.model_dump())
+
+        # Evidence chain (批次 6.3): a criterion that declares a mechanical check
+        # is verified against the sensor output, and a PASS the measurement
+        # contradicts is demoted back to FAIL.  This is the guard against the
+        # 缺陷 15 shape — criteria satisfied on paper while the code does not run.
+        evidence_issues: list[EvidenceIssue] = []
+        if sensor_results:
+            updated_contract, evidence_issues = enforce_evidence_chain(updated_contract, sensor_results)
+            for issue in evidence_issues:
+                if issue.kind == CONTRADICTION:
+                    logger.warning("Evidence chain contradiction: %s — %s", issue.criterion_id, issue.detail)
 
         # Build eval feedback for Generator (only if FAIL)
         blocking = result.get("blocking_issues", [])
@@ -184,6 +212,10 @@ class EvaluatorAgent(BaseAgent):
             # Report-only, exactly like ``final_verdict``: neither feeds routing.
             "dimension_scores": dimension_scores,
             "blocking_issues": blocking,
+            # Broken links in the evidence chain, for the report.  Contradictions
+            # have already been applied to the contract above; `unsupported`
+            # findings are recorded here rather than silently dropped.
+            "evidence_issues": [issue.as_dict() for issue in evidence_issues],
         }
 
     async def _run_sensors(self, sprint_workspace: str) -> dict:

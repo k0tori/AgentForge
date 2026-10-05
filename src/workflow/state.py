@@ -9,12 +9,29 @@ class Criterion(BaseModel):
     """A single acceptance criterion in the sprint contract.
 
     Default status is FAIL — Generator must provide evidence to flip to PASS.
+
+    ``verification`` says *how* the criterion is checked, and that is what turns
+    the flip from an assertion into an evidence chain (批次 6.3).  The forms:
+
+    ``{"type": "suite"}``
+        The project's whole test suite runs green.
+    ``{"type": "tests", "node_ids": ["tests/test_x.py::test_y"]}``
+        Those specific tests pass.
+    ``{"type": "collects"}``
+        The suite can be collected at all — no ImportError / SyntaxError.
+    ``{"type": "inspection"}`` or ``None``
+        Only judgeable by reading the diff.  The weakest form; a PASS here rests
+        entirely on the Evaluator's written ``evidence``.
+
+    Only the mechanical forms can be checked against the sensors, and only they
+    can contradict a status — see ``harness/evaluation/evidence.py``.
     """
 
     id: str
     description: str
     status: Literal["FAIL", "PASS"] = "FAIL"
     evidence: str = ""
+    verification: dict | None = None
 
 
 class Step(BaseModel):
@@ -63,6 +80,7 @@ class AgentState(TypedDict, total=False):
     sensor_target: str  # Path sensors actually tested (auditable evidence)
     dimension_scores: dict  # Evaluator's per-dimension scores (feeds the report, not routing)
     blocking_issues: list  # Evaluator's blocking issues (persisted to evaluations)
+    evidence_issues: list  # Broken links in the criterion↔measurement chain (批次 6.3)
     loop_stop_reason: str  # Why the Generator's tool loop ended (diagnostic, not routing)
     writes_completed: int  # Successful write_file calls in the last attempt
     generator_stuck: bool  # True when the last attempt produced 0 file writes
@@ -74,3 +92,4 @@ class AgentState(TypedDict, total=False):
     cost_breakdown: dict  # Serialized per-role cost breakdown for API response
     trace_collector: object  # TraceCollector for the current run (section 6.1)
     structured_trace: dict  # Finalized TraceCollector.to_dict() — what gets persisted
+    ablation_profile: object  # AblationProfile for this run (None/unset = full harness)

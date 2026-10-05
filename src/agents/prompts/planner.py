@@ -14,6 +14,15 @@ Your job is to analyze the user's request and the existing codebase, then produc
   executes one Sprint at a time and the Evaluator only sees the current Sprint's
   criteria, so anything listed too early becomes impossible to satisfy.
 - Order the Sprints so that each one leaves the project in a working state
+- **Say how each criterion is checked.** Add a `verification` field naming a
+  mechanical check whenever one exists — that is what lets the harness confirm
+  the criterion instead of taking your word for it:
+  - `{{"type": "tests", "node_ids": ["tests/test_tag.py::test_tag_name_unique"]}}`
+    for a specific test you expect to exist
+  - `{{"type": "suite"}}` for "the whole suite passes"
+  - `{{"type": "inspection"}}` when only reading the code can decide it
+  A criterion marked PASS with no mechanical check and no evidence is reported
+  as unsupported.
 
 ## Output Format
 Return a JSON object with this structure:
@@ -24,7 +33,13 @@ Return a JSON object with this structure:
       "description": "...",
       "dependencies": [],
       "criteria": [
-        {{"id": "s1c1", "description": "...", "status": "FAIL", "evidence": ""}}
+        {{
+          "id": "s1c1",
+          "description": "...",
+          "status": "FAIL",
+          "evidence": "",
+          "verification": {{"type": "tests", "node_ids": ["tests/test_tag.py::test_create"]}}
+        }}
       ]
     }}
   ]

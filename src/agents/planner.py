@@ -32,6 +32,9 @@ MANDATORY_CRITERIA: list[dict] = [
         ),
         "status": "FAIL",
         "evidence": "",
+        # 机械可查：整个测试套件必须绿。Evaluator 若在套件红的情况下判 PASS，
+        # 证据链会把它打回 FAIL（批次 6.3）。
+        "verification": {"type": "suite"},
     },
     {
         "id": "mandatory-app-runs",
@@ -41,6 +44,8 @@ MANDATORY_CRITERIA: list[dict] = [
         ),
         "status": "FAIL",
         "evidence": "",
+        # 收集失败（exit 4）就是 ImportError / SyntaxError 的可观测形式。
+        "verification": {"type": "collects"},
     },
 ]
 
