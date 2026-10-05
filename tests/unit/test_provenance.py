@@ -210,3 +210,89 @@ def test_attribution_serialises_for_the_report():
     assert payload["verdict"] == SELF_INFLICTED
     assert payload["manifest"]["added"] == ["tests/test_tag.py"]
     assert payload["hint"]
+
+
+# ---------------------------------------------------------------------------
+# Wiring: does the attribution actually reach the Generator?
+#
+# The unit tests above prove the *module* is right.  They say nothing about
+# whether the Evaluator uses it — and a correct function nobody calls is exactly
+# the shape of several defects this project has already found (Rule of Two,
+# TraceCollector, validate_tool_set).  So this one drives the real Evaluator
+# with a scripted LLM and a real failing test on disk.
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedEvaluatorLLM:
+    """Fake LLM that returns a fixed Evaluator payload."""
+
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+        self.total_tokens_used = 0
+
+    def build_messages(self, system: str, user: str) -> list:
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        return [SystemMessage(content=system), HumanMessage(content=user)]
+
+    async def chat(self, messages, tools=None, tool_choice=None):  # noqa: ANN001, ARG002
+        import json
+
+        from langchain_core.messages import AIMessage
+
+        return AIMessage(content=json.dumps(self._payload))
+
+
+async def test_the_evaluator_puts_the_attribution_into_the_generator_feedback(tmp_path):
+    import json
+
+    from src.agents.evaluator import EvaluatorAgent
+    from src.harness.observability.cost import CostTracker
+
+    workspace = tmp_path / "ws"
+    (workspace / "tests").mkdir(parents=True)
+    (workspace / "tests" / "test_new.py").write_text(
+        "def test_x():\n    assert False, 'written this sprint'\n", encoding="utf-8"
+    )
+    (workspace / "CONVENTIONS.md").write_text("# Conventions\n", encoding="utf-8")
+
+    diff = "=== CHANGED FILES (1) ===\nA tests/test_new.py\n=== DIFF ===\n--- /dev/null\n"
+
+    llm = _ScriptedEvaluatorLLM(
+        {
+            "criteria_results": [
+                {"id": "mandatory-tests-pass", "status": "FAIL", "evidence": "suite is red"}
+            ],
+            "blocking_issues": ["suite is red"],
+            "feedback": "make the suite pass",
+            "dimension_scores": {"functional_correctness": 0},
+        }
+    )
+
+    state = {
+        "task_id": "t",
+        "sprint_workspace": str(workspace),
+        "codebase_path": str(workspace),
+        "sprint_contract": [
+            {
+                "id": "mandatory-tests-pass",
+                "description": "the suite passes",
+                "status": "FAIL",
+                "evidence": "",
+                "verification": {"type": "suite"},
+            }
+        ],
+        "code_diff": diff,
+        "current_sprint": 1,
+        "total_sprints": 1,
+        "cost_tracker": CostTracker(),
+    }
+
+    result = await EvaluatorAgent(llm).execute(state)
+
+    assert result["failure_attribution"]["verdict"] == "self_inflicted"
+    assert "FAILING TEST ATTRIBUTION" in result["eval_feedback"]
+    assert "Do NOT weaken, skip or delete the test" in result["eval_feedback"]
+    # The attribution goes first: it changes what the rest of the feedback means.
+    assert result["eval_feedback"].startswith("=== FAILING TEST ATTRIBUTION ===")
+    assert json.loads(json.dumps(result["failure_attribution"]))  # JSON-serialisable for the report
