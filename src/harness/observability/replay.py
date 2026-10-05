@@ -43,9 +43,17 @@ DEFAULT_MAX_CALLS = 100
 _PATH_ARG_NAMES = ("path", "file_path", "workspace", "allowed_workspace")
 
 #: Verdicts a replay can reach.
+#:
+#: ``STALE`` rather than ``DIVERGED`` on purpose.  Replay re-executes *tools*,
+#: not agents, so a result that differs does not mean "the run behaved
+#: differently" — it means the recorded observation no longer holds against the
+#: workspace it was given.  On 2026-10-05 a real trace replayed against the
+#: merged codebase produced 51 mismatches for exactly that reason: every file
+#: the Generator had read mid-sprint had changed by the end of the run.  Calling
+#: that "diverged" would claim more than was measured.
 CONSISTENT = "CONSISTENT"
 CONSISTENT_PARTIAL = "CONSISTENT_PARTIAL"
-DIVERGED = "DIVERGED"
+STALE = "STALE"
 STRUCTURAL_ONLY = "STRUCTURAL_ONLY"
 
 
@@ -249,7 +257,7 @@ class ReplayEngine:
     @staticmethod
     def _verdict(counts: dict) -> str:
         if counts["mismatched"]:
-            return DIVERGED
+            return STALE
         if counts["replayed"] == 0:
             # Nothing could be re-run — that is a statement about the trace's
             # surroundings, not about consistency, and it must not read as a pass.

@@ -22,7 +22,7 @@ import src.tools.file_ops  # noqa: F401  (registers the tools under test)
 from src.harness.observability.replay import (
     CONSISTENT,
     CONSISTENT_PARTIAL,
-    DIVERGED,
+    STALE,
     STRUCTURAL_ONLY,
     ReplayEngine,
     compare_traces,
@@ -116,7 +116,7 @@ async def test_read_only_call_is_replayed_and_matched(tmp_path: Path):
     assert report["verdict"] == CONSISTENT
 
 
-async def test_a_changed_artefact_is_reported_as_divergence(tmp_path: Path):
+async def test_a_changed_artefact_is_reported_as_stale(tmp_path: Path):
     target = tmp_path / "note.py"
     target.write_text("changed since the recording", encoding="utf-8")
 
@@ -125,7 +125,7 @@ async def test_a_changed_artefact_is_reported_as_divergence(tmp_path: Path):
     ).replay()
 
     assert report["consistency"]["mismatched"] == 1
-    assert report["verdict"] == DIVERGED
+    assert report["verdict"] == STALE
 
 
 async def test_write_tools_are_never_executed(tmp_path: Path):
