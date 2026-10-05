@@ -162,3 +162,30 @@ mapper 配置是**全局**的：任何一处失败，`configure_mappers()` 会�
 > 而真正的多对多实现其实是正确的。详见 `docs/validation/postgres-persistence.md`。
 >
 > 换依赖版本时若该检查失败，说明本节约定已过期，需要连同检查一起修订。
+
+### 8.4 断言列类型时，别假设 `String`
+
+SQLModel 把 `str` 字段映射成 **`AutoString`**，而 `AutoString` 是一个
+`TypeDecorator`，**包装**了 `sqlalchemy.String` —— 它**不是** `String` 的子类。
+
+```python
+column = Tag.__table__.c.name
+
+assert isinstance(column.type, String)        # ✗ 永远为 False
+assert isinstance(column.type.impl, String)   # ✓ 真正的底层类型
+assert column.type.length == 50               # ✓ 更稳：直接断言属性
+```
+
+实测（sqlmodel 0.0.47）：
+
+```
+isinstance(AutoString(), String)       = False
+isinstance(AutoString().impl, String)  = True
+```
+
+这条是 2026-10-05 的一次真实运行踩出来的：Generator 写的
+`tests/test_tag.py::test_tag_name_is_unique_string` 用第一种写法，
+于是**实现完全正确、测试却永远红**，"测试必须通过"这条标准让整个 Sprint 判 FAIL。
+
+**推荐直接断言属性**（`length` / `unique` / `nullable`）—— 它不依赖 SQLModel
+内部用哪种类型类，换版本也不会假红。

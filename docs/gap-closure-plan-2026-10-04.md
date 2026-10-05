@@ -103,7 +103,7 @@ agent_eval_scores  id / task_id / sprint_id / faithfulness / answer_relevancy / 
 
 ---
 
-## 批次 3：Trace 结构化 + Replay（1-2 天）
+## 批次 3：Trace 结构化 + Replay（1-2 天）✅ 已完成，见第 17 节
 
 **依赖**：批次 2（`traces` 表 + `/trace` 端点）。
 
@@ -120,7 +120,7 @@ agent_eval_scores  id / task_id / sprint_id / faithfulness / answer_relevancy / 
 
 ---
 
-## 批次 4：棘轮机制工程化（1-2 天）
+## 批次 4：棘轮机制工程化（1-2 天）✅ 已完成（4.1/4.2/4.3 见第 12/13 节，4.4/4.5/4.6 见第 17 节）
 
 **目标**：把"发现错误模式 → 工程化为系统机制"这件事本身变成展示物。顺带清掉缺陷 1/2/3/4/8。
 
@@ -141,7 +141,7 @@ replan 的触发条件应是"Generator 连续 BLOCKED"这类**机制信号**，�
 
 ---
 
-## 批次 5：RAG 二选一（半天 ~ 1 天）
+## 批次 5：RAG 二选一（半天 ~ 1 天）✅ 已完成（采用 5B，见第 17 节）
 
 | 选项 | 动作 | 适用 |
 |---|---|---|
@@ -598,3 +598,79 @@ configure_mappers() OK          # 多对多实现是正确的
 ### 成本
 
 本批次一次真实端到端运行 **¥1.0407**；其余验证（PG 集成测试、端点实测）零成本。
+
+---
+
+## 17. 批次 3 / 4 / 5 完成（2026-10-05）
+
+完整记录见 `docs/validation/trace-and-replay.md`。
+原始数据：`docs/validation/runs/trace-replay-2026-10-05.json`。
+
+### 交付
+
+| 批次 | 任务 | 落点 |
+|---|---|---|
+| 3.1 | `TraceCollector` 接入主链路 | `graph.py` 的 `_traced()`；`state.py` 新增 `trace_collector` / `structured_trace` |
+| 3.2 | `TraceStep` 补 `verdict` / `score` | `harness/observability/trace.py`；score 取加权和（`rubric.weighted_score()`） |
+| 3.3 | `ReplayEngine.replay()` | `harness/observability/replay.py` |
+| 3.4 | `POST /{id}/replay` | `api/routes/tasks.py` |
+| 4.4 | 删除 `RepeatDetector` 死代码 | 缺陷 4 |
+| 4.5 | Rule of Two 接入注册链路 + 单一真相来源 | 缺陷 8 |
+| 4.6 | 修正 `run_lint` 的 `readOnlyHint` | 缺陷 7 |
+| 5B | RAG 表态（不接通） | README「已就绪但未启用」表 |
+| — | 状态型文档的可执行守护 | `tests/unit/test_docs_consistency.py` |
+
+**批次 4 至此全部完成**（4.1/4.2/4.3 见第 12/13 节，4.4/4.5/4.6 见本节）。
+
+### replay 的判定口径（写进代码，别忘）
+
+**结构性一致**：每步的 `(agent, action, sprint, 工具名序列)` 相同；
+`thought` 与 `result` 只记录、不比较。判定分四级：
+
+| 判定 | 含义 |
+|---|---|
+| `CONSISTENT` | 重跑的工具调用全部与录制一致 |
+| `CONSISTENT_PARTIAL` | 部分一致，但有些调用无法检查（`unavailable` / `errors`） |
+| `STALE` | 重跑过，但录制结果对不上给定的 workspace |
+| `STRUCTURAL_ONLY` | 一个调用都没能重跑 —— **这不叫通过** |
+
+> 最初叫 `DIVERGED`，真实数据一跑就发现说得过头：replay 重跑的是**工具**不是 agent，
+> 对不上只说明"录制的观测对不上现在的产物"。已改名。
+
+### 真实运行（一次）
+
+**Sprint 5/5**（迄今最远）、15 分 23 秒、**¥1.7039**、1,511,352 tokens。
+原始日志 309 条 → **24 个结构化步骤**，`jsonb_typeof(trace_data) = object`。
+
+产物 **31 passed / 1 failed**，与 Evaluator 的独立运行完全一致；
+多对多确实落地（`note_tag_link.py` + `Note.relationship(link_model=…)`）。
+
+### 这一批又挖出两个缺陷
+
+**缺陷 17（已修，批次 3 验证时发现）**：schema 生成器读不到真实类型 ——
+工具模块都带 `from __future__ import annotations`，`inspect.signature` 返回**字符串注解**，
+于是 `type_map.get(param.annotation, "string")` 把**每个参数都声明成 string**。
+模型传 `"3"` 给 `max_depth`，`list_directory` 抛
+`TypeError: '>' not supported between instances of 'int' and 'str'`。
+**两次真实运行都为此浪费了 Generator 迭代。** 修法两层：根因用 `get_type_hints()` 解析注解；
+纵深防御在 `execute()` 里按签名做参数强制转换。实测 **`errors: 8 → 0`**。
+
+**缺陷 18（未修，归因能力）**：Generator 自写测试的断言错误成为终点线上的绑定约束 ——
+连续两次真实运行的最终 FAIL 都源于此。这一次是
+`isinstance(column.type, String)`，而 SQLModel 用的是 `AutoString`
+（一个**包装** `String` 的 `TypeDecorator`，不是它的子类），**实现完全正确**。
+已把这条写进 `toy-repo/CONVENTIONS.md` §8.4。
+这与批次 2 发现的「Evaluator 因果归因错得很自信」是同一个问题的两个面。
+
+### 修订后的推进顺序
+
+批次 0 ✅ → 1 ✅ → 4-prime ✅ → 4b ✅ → 4c ✅ → 方案 A ✅ → **2 ✅ → 3 ✅ → 4 ✅ → 5 ✅**
+
+剩余：**批次 6（差异化证据，3-7 天，需要 API 预算）** ——
+消融实验 / Evaluator 校准 / Criterion↔用例绑定 / 第二个任务模式。
+
+### 测试与成本
+
+非集成全量 **325 passed / 3 xfailed**（批次 2 结束时 250），
+另加 9 个集成测试（含 3 个对真实 PostgreSQL 的）。
+本批一次真实端到端运行 **¥1.7039**；其余验证零成本。

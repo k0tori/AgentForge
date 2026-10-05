@@ -35,7 +35,12 @@ SRC_ROOT = REPO_ROOT / "src"
 
 BACKTICKED = re.compile(r"`([^`]+)`")
 #: A token that looks like a repo-relative path.
-PATH_TOKEN = re.compile(r"^[\w][\w./-]*/(?:[\w.-]+\.py|[\w.-]+/|)$")
+#:
+#: ``.md`` is included deliberately: the references most likely to rot are the
+#: doc-to-doc ones (a validation record that gets renamed, a defect list that
+#: points at a file nobody wrote).  An earlier version only accepted ``.py``,
+#: which meant a broken ``docs/validation/…md`` link sailed straight through.
+PATH_TOKEN = re.compile(r"^[\w][\w./-]*/(?:[\w.-]+\.(?:py|md|toml|ya?ml|json|sh)|[\w.-]+/|)$")
 
 
 def _read(relative: str) -> str:

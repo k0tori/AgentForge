@@ -49,6 +49,13 @@
 | 2026-10-04 | **Sensor 只返回计数，反馈不可执行** —— Evaluator 写道"20 passed, 1 failed … I could not obtain per-test output to pin the exact node id"。它已猜对问题所在，却拿不到用例名；而 `run_tests` 本来就跑了 `pytest -v`，失败用例名就在输出里，只是被丢掉了 | Sensor | `run_tests` 新增 `failed_tests` 字段（从 `FAILED <nodeid>` / `ERROR <nodeid>` 解析、去重、上限 20）；`_format_sensor_info` 把失败用例名列进 Evaluator 输入 | `tests/unit/test_test_ops_parsing.py` |
 | 2026-10-04 | **缺陷 9（P0）：PostgreSQL 持久化层是空壳** —— 无任何 SQLModel 表模型类，`init_db()` 的 `create_all` 在空 registry 上是**合法调用**（成功、无日志、建 0 张表），任务状态只活在内存 `TaskManager` 里 | **Guide + Sensor** | 新建 `src/storage/models.py`（设计文档 12.1 的 6 张表）、`repositories.py`（含 `ensure_task` 幂等、sprint upsert、合同先删后插）、`persistence.py`（旁路门面，DB 故障只记日志）；`database.py` 显式 import 模型 —— **这正是根因**；JSONB 用 `.with_variant` 显式声明，测试**编译 PG 方言 DDL 断言里面是 `JSONB`**；Default-FAIL 同时落到 Python 默认值与 `server_default` 两层；新增 `GET /{id}/trace` 与 `GET /{id}/eval` | `docs/validation/postgres-persistence.md` |
 | 2026-10-04 | **Evaluator 的因果归因错得很自信，把 Generator 带偏了三个重试** —— 它判定 Sprint 3 失败是"多对多的核心失败"，并点名 "prime suspect 是 `tag.py` 里的 `list["Note"]`"。实测：`configure_mappers()` **通过**，多对多实现完全正确；四个失败**全部**是 Generator 自己写的测试里的 bug（子串匹配被解释性注释误伤、把 `RelationshipProperty` 对象集合和字符串比较、在 SQLAlchemy 原生 `AsyncSession` 上调 `exec()`） | Guide（部分）+ 待加固 | ① `toy-repo/CONVENTIONS.md` §8 修正：原文引用的可执行检查其实属于 **AgentForge 仓库**，Generator 却据此在自己的工作区创建了该文件并写了 4 个坏断言 —— 现已写明"本仓库不应创建同名文件"；② §8.2 补充"检查未来注解要解析 AST，不要子串匹配"；③ 新增测试钉住"手写字符串注解**可用**"（推翻上述 prime suspect）。**归因能力本身归入批次 3** | `docs/validation/postgres-persistence.md` |
+| 2026-10-05 | **缺陷 4：同一功能在同一个包里有两份实现，其中一份零引用** —— `RepeatDetector` 与 `LoopController` 的内置重复检测算法一致（SHA256 取前 16 位）、逻辑等价，但前者从未被 import | Guide | 零引用确认后删除，并同步订正 `docs/agentforge-architecture-guide.md` 里那句已经作废的描述 | `docs/agentforge-architecture-guide.md` |
+| 2026-10-05 | **缺陷 8（结构性）：Rule of Two 只是一个带函数的注释** —— `validate_tool_set()` 存在，但**没有任何代码路径调用它** | **Hook** | `ToolRegistry.register()` 调用它，并在两种情况下**拒绝注册**：工具无标注条目（未标注无法评估，沉默必须与安全可区分）、工具 `openWorld` 且非 `readOnly`。配套测试真的去注册一个带外发能力的工具，断言必然失败 | `tests/unit/test_tool_safety.py` |
+| 2026-10-05 | **安全输入有两个真相来源** —— 每个工具模块通过 `annotations=` 传一份，`TOOL_ANNOTATIONS` 里另存一份，而 Rule of Two 校验的是后者；两份一旦漂移，校验就作用在过时数据上 | **Guide + Hook** | `register()` 改为按名字查表，**`annotations=` 参数删除**；有测试断言该参数不会回来。另修掉一个潜伏 bug：原函数把硬违规与名称启发式警告混在一个列表返回，接入注册后会把名字带 `fetch` 的安全工具误挡 —— 现已拆成 `validate_tool_set()`（拒绝）与 `audit_tool_names()`（仅告警） | `tests/unit/test_tool_safety.py` |
+| 2026-10-05 | **缺陷 7：`readOnlyHint` 不准 —— 审计说对了一半** —— 审计称 `run_tests`/`run_lint` "实际只读"。实测：`ruff check` 不创建任何文件；`pytest` 会创建 `.pytest_cache/` 与 `__pycache__/`（实测新增 7 个文件） | **Sensor** | `run_lint` 改为 `readOnlyHint: True`；`run_tests` **保持 `False`**，并在标注处写明实测依据。新增一条测试**真的去跑这两个工具**，把观测到的行为与标注比对 —— 标注决定 Rule of Two，值错了要么放过不安全工具、要么挡掉安全工具 | `tests/unit/test_tool_safety.py::test_read_only_annotations_match_measured_behaviour` |
+| 2026-10-05 | **缺陷 5（结构性）：`TraceCollector` 从未被实例化** —— 类与 `to_dict()` 都在，但没有任何代码构造它；落库的是 Generator 的原始 per-call 日志，里面没有"哪个 agent 在哪个 Sprint 做了什么" | **Guide** | `_traced()` 包装三个节点产出结构化步骤；`generate` 步骤只取**本次尝试**的工具调用（原始 trace 是累积的）；`TraceStep` 补上 `verdict`/`score`（批次 3.2，score 取加权和） | `docs/validation/trace-and-replay.md` |
+| 2026-10-05 | **"没检查成"与"检查通过了"长得一样** —— replay 若把不可执行的步骤静默跳过，报告会读成"一致" | **Guide** | replay 的每次工具调用都必须带状态；产物已不在记为 `unavailable`，只读工具重跑并比对记为 `replayed/matched`，写工具记为 `skipped_side_effect`。判定分 `CONSISTENT` / `CONSISTENT_PARTIAL` / `DIVERGED` / `STRUCTURAL_ONLY` —— 一个都没重跑时**不叫通过** | `tests/unit/test_replay.py` |
+| 2026-10-05 | **状态型文档会随代码漂移** —— README 的「已就绪但未启用」表在批次 2 落地持久化后仍写着"无表模型"，无人发现（**是我上一批自己引入的**） | **Sensor** | 新增 `tests/unit/test_docs_consistency.py`（离线静态）：① 引用路径必须存在；② 表里列出的模块**不可**从 `src/main.py` 到达 —— **这一条正是能抓住上面那次漂移的**；③ `NotImplementedError` 声明属实；④ 文档里的仓库路径不得指向已删除的文件。做过反证实验确认不是空转 | `tests/unit/test_docs_consistency.py` |
 
 ---
 
@@ -63,11 +70,11 @@
 | 缺陷 1：多 Sprint 推进未实现 | **已修** | — |
 | 缺陷 2：重复检测触发后无强制力 | **已修** | — |
 | 缺陷 3：LoopController 状态跨 Sprint 累积 | **已修** | — |
-| 缺陷 4：`RepeatDetector` 死代码 | 未修 | 批次 4 |
-| 缺陷 5：`TraceCollector` 未接入主链路 | 未修 | 批次 3 |
-| 缺陷 6：RAG 工具注册但从未被调用 | 未修 | 批次 5 |
-| 缺陷 7：`run_tests`/`run_lint` 的 `readOnlyHint` 不准 | 未修 | 批次 4 |
-| 缺陷 8：Rule of Two 未接入注册链路 | 未修 | 批次 4 |
+| 缺陷 4：`RepeatDetector` 死代码 | **已修** | — |
+| 缺陷 5：`TraceCollector` 未接入主链路 | **已修** | — |
+| 缺陷 6：RAG 工具注册但从未被调用 | 未启用（有意） | 已按 5B 表态，见 README |
+| 缺陷 7：`run_tests`/`run_lint` 的 `readOnlyHint` 不准 | **已修**（只对了一半，见日志） | — |
+| 缺陷 8：Rule of Two 未接入注册链路 | **已修** | — |
 | 缺陷 12：Evaluator 的 code_diff 被截断 → 假阴性 | **已修** | — |
 | **缺陷 16：replan 在已 merge 的 codebase 上重跑** | **已修** | — |
 | **sqlmodel 多对多写法陷阱（规范与 demo 任务互斥）** | **已修** | — |
@@ -76,7 +83,9 @@
 | 缺陷 14：Generator retry 只读死循环，demo 不可复现 | **已修** | — |
 | 缺陷 15：合同缺"能不能跑"的标准 → 虚假 PASS | **已修** | — |
 | Generator 效率：单次尝试读 27 次、只写 7 次，10 个 iteration 用尽时刚拿到 ImportError 就退出了 | 未修（观察） | 待定 |
-| `ragas.py` / `calibration.py` / `replay.py` 三个 stub | 未实现 | 批次 3 / 批次 6 |
+| `ragas.py` / `calibration.py` 两个 stub | 未实现（有意） | 批次 6 |
+| **缺陷 17：schema 生成器读不到真实类型** —— 工具模块都带 `from __future__ import annotations`，`inspect.signature` 返回字符串注解，于是 `type_map.get(...)` 把**每个参数都声明成 string**；模型传 `"3"` 给 `max_depth`，工具抛 `TypeError`。两次真实运行都为此浪费了 Generator 迭代 | **已修**（批次 3 验证时发现） | — |
+| **缺陷 18：Generator 自写测试的断言错误成为终点线上的绑定约束** —— 连续两次真实运行的最终 FAIL 都源于此（2026-10-04：4 个断言有 bug；2026-10-05：`isinstance(column.type, String)` 对 `AutoString` 永远为 False，而实现完全正确） | 未修（**归因能力**问题） | 与批次 2 的「Evaluator 因果归因错得很自信」同源，待定 |
 
 ---
 
