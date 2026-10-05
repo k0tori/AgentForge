@@ -1,9 +1,19 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+from src.harness.safety.annotations import get_annotation
+from src.harness.safety.rule_of_two import (
+    RuleOfTwoError,
+    audit_tool_names,
+    validate_tool_set,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -64,14 +74,42 @@ class ToolRegistry:
         name: str,
         func: Callable,
         description: str,
-        annotations: dict[str, bool] | None = None,
     ) -> None:
-        """Register a tool with its annotations."""
+        """Register a tool, taking its annotations from the single source of truth.
+
+        Annotations are deliberately **not** a parameter.  They used to be passed
+        in by each tool module while ``TOOL_ANNOTATIONS`` kept a second copy, and
+        Rule of Two validated against the copy — two sources of truth for a
+        safety input.  The registry now reads the same table the validator does.
+
+        Registration **fails loudly** in two cases (缺陷 8):
+
+        * the tool has no entry in ``TOOL_ANNOTATIONS`` — an unannotated tool
+          cannot be evaluated, and silence would look identical to safety;
+        * the tool is ``openWorld`` and not ``readOnly`` — a Rule of Two violation.
+
+        Advisory name heuristics are logged, never raised: a guess about a name
+        must not be able to block a safe tool.
+        """
+        if get_annotation(name) is None:
+            raise RuleOfTwoError(
+                f"Tool '{name}' has no entry in TOOL_ANNOTATIONS. "
+                "Add one in src/harness/safety/annotations.py before registering it."
+            )
+
+        violations = validate_tool_set([name])
+        if violations:
+            raise RuleOfTwoError("; ".join(violations))
+
+        for warning in audit_tool_names([name]):
+            logger.warning("%s", warning)
+
+        annotation = get_annotation(name) or {}
         self._tools[name] = ToolDefinition(
             name=name,
             func=func,
             description=description,
-            annotations=annotations or {},
+            annotations=dict(annotation),
         )
 
     def get_tool(self, name: str) -> ToolDefinition | None:

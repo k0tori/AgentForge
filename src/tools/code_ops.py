@@ -42,5 +42,4 @@ registry.register(
     name="search_code",
     func=search_code,
     description="Search for a regex pattern in code files. Returns matching lines with file and line number.",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )

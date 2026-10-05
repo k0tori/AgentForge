@@ -57,24 +57,22 @@ def write_file(path: str, content: str) -> str:
     return f"Written {len(content)} bytes to {path}"
 
 
-# Register tools
+# Register tools.  Annotations live in src/harness/safety/annotations.py —
+# the registry looks them up by name and refuses to register an unannotated tool.
 registry.register(
     name="read_file",
     func=read_file,
     description="Read a file and return its content as a string.",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 
 registry.register(
     name="list_directory",
     func=list_directory,
     description="List directory tree up to max_depth levels.",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 
 registry.register(
     name="write_file",
     func=write_file,
     description="Create or overwrite a file with the given content.",
-    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
 )

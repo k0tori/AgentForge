@@ -16,5 +16,4 @@ registry.register(
     name="retrieval_search",
     func=retrieval_search,
     description="Search code repository and conventions for relevant context using RAG.",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )

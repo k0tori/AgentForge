@@ -125,12 +125,10 @@ registry.register(
     name="run_tests",
     func=run_tests,
     description="Execute pytest in the given directory. Returns pass/fail counts and output.",
-    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 
 registry.register(
     name="run_lint",
     func=run_lint,
     description="Execute ruff lint check. Returns list of issues found.",
-    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
