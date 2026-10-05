@@ -114,7 +114,8 @@ Evaluator **永远看不到** Generator 的执行过程。它只接收：
 - 超时限制（`TIMEOUT_SECONDS`）
 - 重复检测：相同动作哈希出现 ≥3 次 → 强制切换策略
 
-`RepeatDetector` 使用 SHA256(tool_name + args) 作为哈希。
+重复检测由 `LoopController` 内置实现（SHA256(tool_name + args) 取前 16 位作为动作哈希）。
+原先并存的 `RepeatDetector` 类与之功能重复且零引用，已于 2026-10-05 删除（缺陷 4）。
 
 ---
 
