@@ -81,6 +81,7 @@ class AgentState(TypedDict, total=False):
     dimension_scores: dict  # Evaluator's per-dimension scores (feeds the report, not routing)
     blocking_issues: list  # Evaluator's blocking issues (persisted to evaluations)
     evidence_issues: list  # Broken links in the criterion↔measurement chain (批次 6.3)
+    failure_attribution: dict  # Where the failing tests came from (缺陷 18)
     loop_stop_reason: str  # Why the Generator's tool loop ended (diagnostic, not routing)
     writes_completed: int  # Successful write_file calls in the last attempt
     generator_stuck: bool  # True when the last attempt produced 0 file writes

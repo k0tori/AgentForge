@@ -15,6 +15,7 @@ from src.harness.evaluation.fresh_context import (
     build_state_digest,
     truncate_diff,
 )
+from src.harness.evaluation.provenance import attribute_failures, format_for_generator
 from src.harness.evaluation.rubric import compute_verdict
 from src.tools.file_ops import read_file
 from src.tools.test_ops import run_lint, run_tests
@@ -177,6 +178,16 @@ class EvaluatorAgent(BaseAgent):
                 if issue.kind == CONTRADICTION:
                     logger.warning("Evidence chain contradiction: %s — %s", issue.criterion_id, issue.detail)
 
+        # Attribute the failing tests to this sprint's own work (缺陷 18).
+        # Two consecutive real runs died on assertions the Generator had just
+        # written, and nothing told it so — it kept "fixing" a correct
+        # implementation.  This is a fact from the diff manifest crossed with the
+        # sensor's failing node ids, not a judgement.
+        failure_attribution = attribute_failures(
+            eval_input.code_diff,
+            (sensor_results.get("tests") or {}).get("failed_tests") or [],
+        )
+
         # Build eval feedback for Generator (only if FAIL)
         blocking = result.get("blocking_issues", [])
         feedback = result.get("feedback", "")
@@ -185,6 +196,12 @@ class EvaluatorAgent(BaseAgent):
         if has_fail:
             passed = [c for c in updated_contract if c["status"] == "PASS"]
             parts = []
+            attribution_section = format_for_generator(failure_attribution)
+            if attribution_section:
+                # First, because it changes what the rest of the feedback means:
+                # "the suite is red" reads very differently when the red tests are
+                # the ones the Generator wrote ten seconds ago.
+                parts.append(attribution_section)
             if passed:
                 parts.append("Already passing (DO NOT break these):\n" + json.dumps(passed, indent=2))
             parts.append("Issues found:\n" + json.dumps(blocking, indent=2))
@@ -216,6 +233,9 @@ class EvaluatorAgent(BaseAgent):
             # have already been applied to the contract above; `unsupported`
             # findings are recorded here rather than silently dropped.
             "evidence_issues": [issue.as_dict() for issue in evidence_issues],
+            # Where the failing tests came from — for the report, and for the
+            # Generator via eval_feedback.
+            "failure_attribution": failure_attribution.as_dict(),
         }
 
     async def _run_sensors(self, sprint_workspace: str) -> dict:
