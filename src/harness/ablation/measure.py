@@ -19,17 +19,46 @@ Four measures, all of them mechanical:
     ``Relationship`` must not use ``from __future__ import annotations``.
     ``None`` when nothing declares a relationship — "nothing to check" must not
     read as "checked and fine".
+``mappers_ok``
+    ``configure_mappers()`` succeeds on the produced models.  This is the trap
+    the whole project keeps hitting (``from __future__ import annotations`` in a
+    module that declares a ``Relationship``) and it is checked **by running it**,
+    not by inspecting source — the same lesson as the SQLModel experiments.
 ``lint_clean``
     ``ruff check`` reports nothing.
+
+One measure deliberately *not* used on its own: ``suite_passes``.  The pilot
+showed why — an arm that writes no tests at all passes the suite trivially,
+because the suite is the baseline's.  ``test_functions`` is reported alongside
+so "green" can never be read without "and here is how much it tested".
 """
 
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 from src.tools.code_ops import search_code
 from src.tools.test_ops import run_lint, run_tests
+
+#: Runs in a subprocess so a broken model module cannot poison this process's
+#: mapper registry — the failure mode that makes a whole test suite go red at
+#: once (see CONVENTIONS.md §8.3).
+_MAPPER_PROBE = """
+import importlib, pkgutil, sys
+sys.path.insert(0, {root!r})
+import src.models as pkg
+for module in pkgutil.iter_modules(pkg.__path__):
+    importlib.import_module("src.models." + module.name)
+from sqlalchemy.orm import configure_mappers
+try:
+    configure_mappers()
+    print("MAPPER-OK")
+except Exception as exc:
+    print("MAPPER-FAIL", type(exc).__name__, str(exc)[:300])
+"""
 
 
 def _python_files(root: Path) -> list[Path]:
@@ -80,6 +109,46 @@ def conventions_holds(root: Path) -> bool | None:
     return True
 
 
+def count_test_functions(root: Path) -> int:
+    """How many ``def test_*`` the codebase contains.
+
+    Reported next to ``suite_passes`` because green is meaningless without it:
+    an arm that writes no tests inherits the baseline's green suite and would
+    otherwise look like a success.
+    """
+    total = 0
+    for path in _python_files(root):
+        total += path.read_text(encoding="utf-8", errors="replace").count("def test_")
+    return total
+
+
+def mappers_configure(root: Path) -> bool | None:
+    """Whether ``configure_mappers()`` succeeds on the produced models.
+
+    ``None`` when there is no ``src/models`` to probe — "nothing to check" must
+    not read as a pass.
+    """
+    if not (root / "src" / "models").is_dir():
+        return None
+
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", _MAPPER_PROBE.format(root=str(root))],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+
+    output = result.stdout + result.stderr
+    if "MAPPER-OK" in output:
+        return True
+    return False
+
+
 def measure_codebase(codebase_path: str) -> dict:
     """Run every objective measure against a produced codebase."""
     root = Path(codebase_path)
@@ -88,6 +157,8 @@ def measure_codebase(codebase_path: str) -> dict:
     lint = run_lint(codebase_path, allowed_workspace=codebase_path)
 
     return {
+        "test_functions": count_test_functions(root),
+        "mappers_ok": mappers_configure(root),
         # What the artefact does when run, not what the harness said it does.
         "suite": {
             "passed": suite["passed"],

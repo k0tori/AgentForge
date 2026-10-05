@@ -39,13 +39,23 @@ def _route_and_cleanup(state: AgentState) -> str:
     """Route after evaluation AND handle sprint workspace lifecycle."""
     route = route_after_evaluate(state)
 
-    # Ablation arms without a loop get exactly one attempt, and whatever they
-    # produced is merged so it can be measured (批次 6.1).  Without this a
-    # contract-less arm would hit the empty-contract escalate branch and have
-    # its output discarded — the measurement would then say "produced nothing"
-    # when it actually produced something unusable, which is a different claim.
+    # Ablation arms without a loop get exactly one attempt per sprint, and
+    # whatever they produced is merged so it can be measured (批次 6.1).
+    #
+    # Two things this must NOT do:
+    #
+    # * it must not block ``next_sprint``.  The first version forced "end" for
+    #   every route, so a planner-armed arm only ever executed Sprint 1 — and
+    #   the feature under test lived in Sprint 2, so the arm measured nothing
+    #   about guides at all.  The pilot caught it (`sprint=1/2`, `many_to_many
+    #   =False`).
+    # * it must not let the output be discarded.  Without the "end" fallback a
+    #   contract-less arm would hit the empty-contract escalate branch and have
+    #   its workspace deleted before anyone could measure it — the measurement
+    #   would then say "produced nothing" when it actually produced something
+    #   unusable, which is a different claim.
     profile = state.get("ablation_profile")
-    if profile is not None and not profile.loop:
+    if profile is not None and not profile.loop and route in ("generate", "replan", "escalate"):
         route = "end"
 
     sprint_workspace = state.get("sprint_workspace", "")
@@ -234,9 +244,10 @@ def build_graph(profile: AblationProfile | None = None) -> StateGraph:
         graph.add_edge("replan", "plan")
         routes["replan"] = "replan"
 
-    if profile.loop:
-        # Advancing to the next sprint is part of the loop; a one-shot arm ends
-        # after its single evaluation.
+    if profile.planner:
+        # Advancing to the next sprint is a property of having a *plan*, not of
+        # having a retry loop.  A planner-armed arm without a loop still runs
+        # every sprint — each with exactly one attempt.
         graph.add_node("next_sprint", handle_next_sprint)
         graph.add_edge("next_sprint", "generate")
         routes["next_sprint"] = "next_sprint"

@@ -56,7 +56,14 @@ def _copy_fixture(fixture: Path, target: Path) -> None:
     shutil.copytree(fixture, target, ignore=IGNORE)
 
 
-async def _run_one(profile_name: str, run_index: int, fixture: Path, workdir: Path, intent: str) -> dict:
+async def _run_one(
+    profile_name: str,
+    run_index: int,
+    fixture: Path,
+    workdir: Path,
+    intent: str,
+    baseline_tests: int,
+) -> dict:
     profile = resolve_profile(profile_name)
     codebase = workdir / f"{profile.name}-{run_index}"
     _copy_fixture(fixture, codebase)
@@ -66,6 +73,9 @@ async def _run_one(profile_name: str, run_index: int, fixture: Path, workdir: Pa
 
     state = await run_task(request=intent, codebase_path=str(codebase), task_id=task_id, ablation=profile.name)
     measure = measure_codebase(str(codebase))
+    # Reported next to suite_passes on purpose: an arm that writes no tests
+    # inherits the baseline's green suite, and "green" would then mean nothing.
+    measure["tests_added"] = measure["test_functions"] - baseline_tests
 
     cost = state.get("cost_breakdown") or {}
     total = cost.get("total") or {}
@@ -75,6 +85,9 @@ async def _run_one(profile_name: str, run_index: int, fixture: Path, workdir: Pa
         "profile_label": profile.label,
         "run_index": run_index,
         "task_id": task_id,
+        # Recorded so measures can be recomputed later without paying for the
+        # run again — a `full` run costs more than twenty `bare` ones.
+        "codebase": str(codebase),
         "outcome": {
             "final_verdict": state.get("final_verdict"),
             "current_sprint": state.get("current_sprint"),
@@ -95,7 +108,9 @@ async def _run_one(profile_name: str, run_index: int, fixture: Path, workdir: Pa
     print(
         f"[{profile.name}/{run_index}] done "
         f"suite_passes={measure['suite_passes']} "
+        f"tests_added={measure['tests_added']} "
         f"many_to_many={measure['many_to_many']} "
+        f"mappers_ok={measure['mappers_ok']} "
         f"conventions_ok={measure['conventions_ok']} "
         f"verdict={state.get('final_verdict')} "
         f"cost=¥{summary['total_cost_cny']}",
@@ -113,11 +128,23 @@ def _aggregate(runs: list[dict]) -> dict:
         "runs": count,
         "suite_passes": sum(1 for r in runs if r["measure"]["suite_passes"]),
         "many_to_many": sum(1 for r in runs if r["measure"]["many_to_many"]),
-        "conventions_ok": sum(
-            1 for r in runs if r["measure"]["conventions_ok"] is True
-        ),
+        "mappers_ok": sum(1 for r in runs if r["measure"]["mappers_ok"] is True),
+        "conventions_ok": sum(1 for r in runs if r["measure"]["conventions_ok"] is True),
         "conventions_n_a": sum(1 for r in runs if r["measure"]["conventions_ok"] is None),
         "lint_clean": sum(1 for r in runs if r["measure"]["lint_clean"]),
+        # A composite is reported but never as the headline: the pilot showed
+        # the arms differ in *which* measures they satisfy, and collapsing that
+        # into one number would hide the interesting part.
+        "task_satisfied": sum(
+            1
+            for r in runs
+            if r["measure"]["many_to_many"]
+            and r["measure"]["mappers_ok"] is not False
+            and r["measure"]["suite_passes"]
+        ),
+        "avg_tests_added": round(
+            sum(r["measure"]["tests_added"] for r in runs) / count, 1
+        ),
         "avg_cost_cny": round(sum(r["total_cost_cny"] for r in runs) / count, 4),
         "avg_tokens": int(sum(r["total_tokens"] for r in runs) / count),
         "avg_writes": round(sum(r["outcome"]["writes_completed"] or 0 for r in runs) / count, 2),
@@ -143,24 +170,37 @@ def _markdown(payload: dict) -> str:
         "",
         "## 各 arm 结果",
         "",
-        "| arm | 测试通过 | 多对多 | 规范 | lint | 平均 ¥ | 平均 tokens | 平均写入 |",
-        "|---|---|---|---|---|---|---|---|",
+        "> `suite_passes` 单独看会骗人：一个**不写测试**的 arm 会继承基线的绿套件。",
+        "> 所以它旁边始终列着 `tests_added`。",
+        "",
+        "| arm | 测试通过 | 新增测试 | 多对多 | mapper | 规范 | lint | 达标 | 平均 ¥ |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for name, agg in payload["summary"].items():
         lines.append(
-            f"| `{name}` | {agg['suite_passes']}/{agg['runs']} | {agg['many_to_many']}/{agg['runs']} "
+            f"| `{name}` | {agg['suite_passes']}/{agg['runs']} | {agg['avg_tests_added']} "
+            f"| {agg['many_to_many']}/{agg['runs']} | {agg['mappers_ok']}/{agg['runs']} "
             f"| {agg['conventions_ok']}/{agg['runs']} | {agg['lint_clean']}/{agg['runs']} "
-            f"| {agg['avg_cost_cny']} | {agg['avg_tokens']} | {agg['avg_writes']} |"
+            f"| {agg['task_satisfied']}/{agg['runs']} | {agg['avg_cost_cny']} |"
         )
-    lines += ["", "## 明细", ""]
+    lines += [
+        "",
+        "`mapper` = 产物模型的 `configure_mappers()` 能否成功（在子进程里实跑）。",
+        "`达标` = 多对多存在 ∧ mapper 未失败 ∧ 套件绿。",
+        "",
+        "## 明细",
+        "",
+    ]
     for run in payload["runs"]:
         m = run["measure"]
         lines.append(
             f"- **{run['profile']} #{run['run_index']}** "
             f"suite_passes={m['suite_passes']} (p={m['suite']['passed']} f={m['suite']['failed']} "
-            f"exit={m['suite']['exit_code']}) many_to_many={m['many_to_many']} "
+            f"exit={m['suite']['exit_code']}) tests_added={m['tests_added']} "
+            f"many_to_many={m['many_to_many']} mappers_ok={m['mappers_ok']} "
             f"conventions_ok={m['conventions_ok']} lint={m['lint']['issue_count']} "
             f"verdict={run['outcome']['final_verdict']} "
+            f"sprint={run['outcome']['current_sprint']}/{run['outcome']['total_sprints']} "
             f"writes={run['outcome']['writes_completed']} ¥{run['total_cost_cny']}"
         )
         if m["suite"]["failed_tests"]:
@@ -168,7 +208,50 @@ def _markdown(payload: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _remeasure(previous: Path, out: Path) -> int:
+    """Recompute the measures for runs that already happened.
+
+    The measures are code, and code changes.  Re-running a `full` arm to apply
+    a new measure would cost ~¥2.3 for no new information; re-measuring its
+    surviving artifact costs nothing and is exactly as valid — the artifact is
+    the thing being measured.
+    """
+    payload = json.loads(previous.read_text(encoding="utf-8"))
+    baseline = payload["baseline"]
+    baseline_tests = baseline["test_functions"]
+
+    missing: list[str] = []
+    for run in payload["runs"]:
+        codebase = run.get("codebase")
+        if not codebase or not Path(codebase).is_dir():
+            missing.append(f"{run['profile']}#{run['run_index']} ({codebase})")
+            continue
+        measure = measure_codebase(codebase)
+        measure["tests_added"] = measure["test_functions"] - baseline_tests
+        run["measure"] = measure
+        print(f"re-measured {run['profile']}#{run['run_index']}", flush=True)
+
+    if missing:
+        print(f"ERROR: artifact gone, cannot re-measure: {missing}", file=sys.stderr)
+        return 4
+
+    payload["summary"] = {
+        name: _aggregate([r for r in payload["runs"] if r["profile"] == name])
+        for name in payload["meta"]["profiles"]
+    }
+    payload["meta"]["remeasured_at"] = datetime.now(UTC).isoformat()
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    out.with_suffix(".md").write_text(_markdown(payload), encoding="utf-8")
+    print(f"written {out} and {out.with_suffix('.md')}")
+    return 0
+
+
 async def _main(args: argparse.Namespace) -> int:
+    if args.remeasure:
+        return _remeasure(Path(args.remeasure), Path(args.out))
+
     fixture = Path(args.fixture)
     if not fixture.is_dir():
         print(f"ERROR: fixture not found: {fixture}", file=sys.stderr)
@@ -195,10 +278,13 @@ async def _main(args: argparse.Namespace) -> int:
         print("ERROR: fixture 自身测试不通过，实验无法解释", file=sys.stderr)
         return 3
 
+    baseline_tests = baseline["test_functions"]
     runs: list[dict] = []
     for name in profile_names:
         for index in range(args.runs):
-            runs.append(await _run_one(name, index, fixture, workdir, args.intent))
+            runs.append(
+                await _run_one(name, index, fixture, workdir, args.intent, baseline_tests)
+            )
 
     summary = {
         name: _aggregate([r for r in runs if r["profile"] == name]) for name in profile_names
@@ -242,13 +328,21 @@ def _model_name() -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the C3 ablation experiment.")
-    parser.add_argument("--fixture", required=True, help="干净 fixture 路径（每组每次都会复制一份）")
+    parser.add_argument("--fixture", help="干净 fixture 路径（每组每次都会复制一份）")
     parser.add_argument("--intent", default=DEFAULT_INTENT)
     parser.add_argument("--runs", type=int, default=1, help="每个 arm 跑几次")
     parser.add_argument("--profiles", default="", help="逗号分隔，默认三个全跑")
     parser.add_argument("--workdir", default="/tmp/ablation", help="每次运行的副本放在这里")
     parser.add_argument("--out", required=True, help="输出 JSON 路径（同时产出同名 .md）")
-    return asyncio.run(_main(parser.parse_args()))
+    parser.add_argument(
+        "--remeasure",
+        default="",
+        help="不重跑，只对既有产物的 JSON 重算指标（省掉重跑的钱）",
+    )
+    args = parser.parse_args()
+    if not args.remeasure and not args.fixture:
+        parser.error("--fixture is required unless --remeasure is given")
+    return asyncio.run(_main(args))
 
 
 if __name__ == "__main__":
