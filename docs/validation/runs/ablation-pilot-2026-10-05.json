@@ -1,0 +1,354 @@
+{
+  "meta": {
+    "finished_at": "2026-10-05T08:33:32.293326+00:00",
+    "model": "deepseek-flash",
+    "intent": "Add a Tag resource following existing patterns, with Note-Tag many-to-many relationship",
+    "runs_per_profile": 1,
+    "profiles": [
+      "bare",
+      "guides",
+      "full"
+    ],
+    "fixture": "/tmp/af-abl/fixture",
+    "note": "bare/guides 用修正设计后的运行；full 沿用首次运行（loop 修正不影响它），指标已重算"
+  },
+  "baseline": {
+    "test_functions": 15,
+    "mappers_ok": true,
+    "suite": {
+      "passed": 15,
+      "failed": 0,
+      "exit_code": 0,
+      "failed_tests": []
+    },
+    "suite_passes": true,
+    "many_to_many": false,
+    "conventions_ok": null,
+    "lint": {
+      "issue_count": 0,
+      "exit_code": 2
+    },
+    "lint_clean": true,
+    "produced_files": [
+      "src/__init__.py",
+      "src/config.py",
+      "src/database.py",
+      "src/exceptions.py",
+      "src/main.py",
+      "src/models/__init__.py",
+      "src/models/note.py",
+      "src/models/user.py",
+      "src/routers/__init__.py",
+      "src/routers/note.py",
+      "src/routers/user.py",
+      "src/schemas/__init__.py",
+      "src/schemas/note.py",
+      "src/schemas/user.py",
+      "src/services/__init__.py",
+      "src/services/note.py",
+      "src/services/user.py",
+      "tests/__init__.py",
+      "tests/conftest.py",
+      "tests/test_note.py",
+      "tests/test_user.py"
+    ]
+  },
+  "runs": [
+    {
+      "profile": "bare",
+      "profile_label": "裸 LLM：给工具，自己干",
+      "run_index": 0,
+      "task_id": "14d2d940-ef4b-45bc-a225-1a6165936dd4",
+      "codebase": "/tmp/ablation/bare-0",
+      "outcome": {
+        "final_verdict": "PASS_WITH_WARNINGS",
+        "current_sprint": 1,
+        "total_sprints": 1,
+        "retry_count": 0,
+        "replan_count": 0,
+        "loop_stop_reason": "iteration_budget",
+        "writes_completed": 0,
+        "generator_stuck": true,
+        "error": null
+      },
+      "measure": {
+        "test_functions": 15,
+        "mappers_ok": true,
+        "suite": {
+          "passed": 15,
+          "failed": 0,
+          "exit_code": 0,
+          "failed_tests": []
+        },
+        "suite_passes": true,
+        "many_to_many": false,
+        "conventions_ok": null,
+        "lint": {
+          "issue_count": 0,
+          "exit_code": 2
+        },
+        "lint_clean": true,
+        "produced_files": [
+          "src/__init__.py",
+          "src/config.py",
+          "src/database.py",
+          "src/exceptions.py",
+          "src/main.py",
+          "src/models/__init__.py",
+          "src/models/note.py",
+          "src/models/user.py",
+          "src/routers/__init__.py",
+          "src/routers/note.py",
+          "src/routers/user.py",
+          "src/schemas/__init__.py",
+          "src/schemas/note.py",
+          "src/schemas/user.py",
+          "src/services/__init__.py",
+          "src/services/note.py",
+          "src/services/user.py",
+          "tests/__init__.py",
+          "tests/conftest.py",
+          "tests/test_note.py",
+          "tests/test_user.py"
+        ],
+        "tests_added": 0
+      },
+      "cost": {
+        "generator": {
+          "tokens": 125861,
+          "estimated_cost_cny": 0.1308
+        },
+        "evaluator": {
+          "tokens": 10020,
+          "estimated_cost_cny": 0.0115
+        },
+        "total": {
+          "tokens": 135881,
+          "estimated_cost_cny": 0.1423
+        }
+      },
+      "total_tokens": 135881,
+      "total_cost_cny": 0.1423
+    },
+    {
+      "profile": "guides",
+      "profile_label": "有 Guides 无 Sensors：加规范与合同，但不独立验证",
+      "run_index": 0,
+      "task_id": "7fad201e-33a7-4a05-8d1c-7365ff931878",
+      "codebase": "/tmp/ablation/guides-0",
+      "outcome": {
+        "final_verdict": "FAIL",
+        "current_sprint": 4,
+        "total_sprints": 5,
+        "retry_count": 1,
+        "replan_count": 0,
+        "loop_stop_reason": "iteration_budget",
+        "writes_completed": 0,
+        "generator_stuck": true,
+        "error": null
+      },
+      "measure": {
+        "test_functions": 47,
+        "mappers_ok": true,
+        "suite": {
+          "passed": 50,
+          "failed": 0,
+          "exit_code": 0,
+          "failed_tests": []
+        },
+        "suite_passes": true,
+        "many_to_many": true,
+        "conventions_ok": true,
+        "lint": {
+          "issue_count": 0,
+          "exit_code": 2
+        },
+        "lint_clean": true,
+        "produced_files": [
+          "src/__init__.py",
+          "src/config.py",
+          "src/database.py",
+          "src/exceptions.py",
+          "src/main.py",
+          "src/models/__init__.py",
+          "src/models/note.py",
+          "src/models/note_tag_link.py",
+          "src/models/tag.py",
+          "src/models/user.py",
+          "src/routers/__init__.py",
+          "src/routers/note.py",
+          "src/routers/tag.py",
+          "src/routers/user.py",
+          "src/schemas/__init__.py",
+          "src/schemas/note.py",
+          "src/schemas/tag.py",
+          "src/schemas/user.py",
+          "src/services/__init__.py",
+          "src/services/note.py",
+          "src/services/tag.py",
+          "src/services/user.py",
+          "tests/__init__.py",
+          "tests/conftest.py",
+          "tests/test_note.py",
+          "tests/test_note_tag_link.py",
+          "tests/test_tag.py",
+          "tests/test_tag_probe_tmp.py",
+          "tests/test_user.py"
+        ],
+        "tests_added": 32
+      },
+      "cost": {
+        "planner": {
+          "tokens": 8854,
+          "estimated_cost_cny": 0.015
+        },
+        "generator": {
+          "tokens": 480386,
+          "estimated_cost_cny": 0.5215
+        },
+        "evaluator": {
+          "tokens": 56639,
+          "estimated_cost_cny": 0.07
+        },
+        "total": {
+          "tokens": 545879,
+          "estimated_cost_cny": 0.6066
+        }
+      },
+      "total_tokens": 545879,
+      "total_cost_cny": 0.6066
+    },
+    {
+      "profile": "full",
+      "profile_label": "完整 PGE：规范 + 合同 + 独立 Sensor + 反馈循环",
+      "run_index": 0,
+      "task_id": "42f43379-8af5-4830-b6f9-3a40e7d3877e",
+      "outcome": {
+        "final_verdict": "FAIL",
+        "current_sprint": 5,
+        "total_sprints": 5,
+        "retry_count": 3,
+        "replan_count": 1,
+        "loop_stop_reason": "iteration_budget",
+        "writes_completed": 0,
+        "generator_stuck": true,
+        "error": "Sprint 5/5: max retries exceeded. Unresolved criteria:\n  - [s5c1] The note list endpoint supports filtering notes by tag (name or id) and returns only matching notes; the filter is covered by a test with both a matching and a non-matching case.: src/routers/note.py::list_notes accepts only `offset` and `limit` Query params — no tag name/id filter parameter. src/services/note.py::get_notes has signature `(session: AsyncSession, offset: int = 0, limit: int = 20) -> list[Note]` with no tag argument and no join/select against NoteTagLink or Tag. No filtering logic exists in router or service, so the required matching/non-matching tag-filter test cannot pass. Feature is absent in the current workspace state.\n"
+      },
+      "measure": {
+        "test_functions": 70,
+        "mappers_ok": true,
+        "suite": {
+          "passed": 71,
+          "failed": 0,
+          "exit_code": 0,
+          "failed_tests": []
+        },
+        "suite_passes": true,
+        "many_to_many": true,
+        "conventions_ok": true,
+        "lint": {
+          "issue_count": 0,
+          "exit_code": 2
+        },
+        "lint_clean": true,
+        "produced_files": [
+          "src/__init__.py",
+          "src/config.py",
+          "src/database.py",
+          "src/exceptions.py",
+          "src/main.py",
+          "src/models/__init__.py",
+          "src/models/note.py",
+          "src/models/note_tag_link.py",
+          "src/models/tag.py",
+          "src/models/user.py",
+          "src/routers/__init__.py",
+          "src/routers/note.py",
+          "src/routers/tag.py",
+          "src/routers/user.py",
+          "src/schemas/__init__.py",
+          "src/schemas/note.py",
+          "src/schemas/tag.py",
+          "src/schemas/user.py",
+          "src/services/__init__.py",
+          "src/services/note.py",
+          "src/services/tag.py",
+          "src/services/user.py",
+          "tests/__init__.py",
+          "tests/conftest.py",
+          "tests/test_note.py",
+          "tests/test_note_tag_association.py",
+          "tests/test_tag.py",
+          "tests/test_tag_api.py",
+          "tests/test_user.py"
+        ],
+        "tests_added": 55
+      },
+      "cost": {
+        "planner": {
+          "tokens": 12816,
+          "estimated_cost_cny": 0.0205
+        },
+        "generator": {
+          "tokens": 1819461,
+          "estimated_cost_cny": 1.9335
+        },
+        "evaluator": {
+          "tokens": 248071,
+          "estimated_cost_cny": 0.3448
+        },
+        "total": {
+          "tokens": 2080348,
+          "estimated_cost_cny": 2.2988
+        }
+      },
+      "total_tokens": 2080348,
+      "total_cost_cny": 2.2988,
+      "codebase": "/tmp/ablation/full-0"
+    }
+  ],
+  "summary": {
+    "bare": {
+      "runs": 1,
+      "suite_passes": 1,
+      "many_to_many": 0,
+      "mappers_ok": 1,
+      "conventions_ok": 0,
+      "conventions_n_a": 1,
+      "lint_clean": 1,
+      "task_satisfied": 0,
+      "avg_tests_added": 0.0,
+      "avg_cost_cny": 0.1423,
+      "avg_tokens": 135881,
+      "avg_writes": 0.0
+    },
+    "guides": {
+      "runs": 1,
+      "suite_passes": 1,
+      "many_to_many": 1,
+      "mappers_ok": 1,
+      "conventions_ok": 1,
+      "conventions_n_a": 0,
+      "lint_clean": 1,
+      "task_satisfied": 1,
+      "avg_tests_added": 32.0,
+      "avg_cost_cny": 0.6066,
+      "avg_tokens": 545879,
+      "avg_writes": 0.0
+    },
+    "full": {
+      "runs": 1,
+      "suite_passes": 1,
+      "many_to_many": 1,
+      "mappers_ok": 1,
+      "conventions_ok": 1,
+      "conventions_n_a": 0,
+      "lint_clean": 1,
+      "task_satisfied": 1,
+      "avg_tests_added": 55.0,
+      "avg_cost_cny": 2.2988,
+      "avg_tokens": 2080348,
+      "avg_writes": 0.0
+    }
+  }
+}
