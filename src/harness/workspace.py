@@ -63,6 +63,37 @@ def rebase_workspace_path(path: str, new_root: str) -> str | None:
     return str(Path(new_root) / suffix) if suffix else str(new_root)
 
 
+def remap_into_sprint(path: str, codebase_path: str, sprint_workspace: str) -> str | None:
+    """Rewrite a path under the original codebase to its sprint-workspace twin.
+
+    The Generator is handed **both** paths — the sprint workspace it must edit
+    and the codebase the task started from.  Measured on 2026-10-05, it spent
+    the *majority* of its file reads on the original: 187 of 305 path-bearing
+    calls in one real run, 156 of 262 in another (61% both times).  It was
+    reading a copy it cannot change, which burns the iteration and token budget
+    and shows it the pre-sprint state — so it could conclude that something it
+    had just written was missing.
+
+    The sprint workspace is seeded as a complete copy, so the model's intent
+    ("read ``src/models/tag.py``") is served correctly by the workspace file.
+    Remapping serves that intent; refusing would cost a round-trip to teach a
+    lesson the prompt should not have created.
+
+    Returns ``None`` when ``path`` is not under ``codebase_path`` — the caller
+    then leaves it alone rather than guessing.
+    """
+    if not codebase_path or not sprint_workspace:
+        return None
+
+    normalized = path.replace("\\", "/")
+    root = str(Path(codebase_path)).replace("\\", "/").rstrip("/")
+    if not root or (normalized != root and not normalized.startswith(root + "/")):
+        return None
+
+    suffix = normalized[len(root) :].lstrip("/")
+    return str(Path(sprint_workspace) / suffix) if suffix else sprint_workspace
+
+
 class SprintWorkspace:
     """Sprint 的隔离工作目录：负责 seed → 暴露路径 → merge/discard。
 

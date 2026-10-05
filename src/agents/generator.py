@@ -17,7 +17,7 @@ from src.agents.prompts.generator import (
 from src.harness.evaluation.fresh_context import build_diff_text
 from src.harness.loop.controller import LoopController
 from src.harness.safety.hooks import pre_write_hook
-from src.harness.workspace import SprintWorkspace
+from src.harness.workspace import SprintWorkspace, remap_into_sprint
 from src.tools.file_ops import read_file
 from src.tools.registry import registry
 from src.workflow.state import AgentState
@@ -82,7 +82,12 @@ class GeneratorAgent(BaseAgent):
         user = GENERATOR_USER_PROMPT.format(
             sprint_number=current_sprint,
             sprint_goal=sprint_goal,
-            codebase_path=codebase_path,
+            # The original codebase path is deliberately NOT passed: the prompt
+            # used to hand the Generator concrete read_file() examples pointing
+            # into it, and measurement showed that is where the majority of its
+            # reads went (缺陷 19).  The workspace is a complete copy, so nothing
+            # is lost.
+            sprint_workspace=sprint_workspace,
         )
 
         # Tool-calling loop
@@ -139,7 +144,7 @@ class GeneratorAgent(BaseAgent):
                 # Resolve relative paths against sprint workspace so that
                 # pre_write_hook sees the correct absolute path and tools
                 # read/write in the right directory.
-                self._resolve_tool_paths(tool_args, sprint_workspace)
+                self._resolve_tool_paths(tool_args, sprint_workspace, codebase_path)
 
                 # Check for repeated actions
                 action_hash = LoopController.hash_action(tool_name, tool_args)
@@ -256,18 +261,34 @@ class GeneratorAgent(BaseAgent):
         return workspace.create(force_reseed=(retry_count == 0))
 
     @staticmethod
-    def _resolve_tool_paths(tool_args: dict, sprint_workspace: str) -> None:
-        """Resolve relative paths in tool args against the sprint workspace.
+    def _resolve_tool_paths(tool_args: dict, sprint_workspace: str, codebase_path: str = "") -> None:
+        """Point every path argument at the sprint workspace.
 
-        LLMs typically return workspace-relative paths (e.g. ``src/models/tag.py``).
-        Without resolution, ``pre_write_hook`` would compare the CWD-relative
-        resolve against the sprint workspace and reject the write.
+        Two cases, and the second one was missing until 2026-10-05:
+
+        * **relative** (``src/models/tag.py``) — resolved against the workspace.
+          Without this ``pre_write_hook`` compares a CWD-relative resolve against
+          the workspace and rejects the write.
+        * **absolute, into the original codebase** (``/tmp/af-ab/clean-toy/...``)
+          — remapped into the workspace.  The Generator is given both paths, and
+          measurement showed it spent **61% of its file reads on the original**
+          (187/305 calls in one run, 156/262 in another): reading a copy it
+          cannot change, burning the budget, and looking at the pre-sprint state.
         """
         if "path" not in tool_args:
             return
-        p = Path(tool_args["path"])
-        if not p.is_absolute():
-            tool_args["path"] = str(Path(sprint_workspace) / p)
+
+        raw = tool_args["path"]
+        if not isinstance(raw, str) or not raw:
+            return
+
+        if not Path(raw).is_absolute():
+            tool_args["path"] = str(Path(sprint_workspace) / raw)
+            return
+
+        remapped = remap_into_sprint(raw, codebase_path, sprint_workspace)
+        if remapped is not None:
+            tool_args["path"] = remapped
 
     async def _execute_tool(self, tool_name: str, tool_args: dict) -> str:
         """Execute a tool and return the result string."""

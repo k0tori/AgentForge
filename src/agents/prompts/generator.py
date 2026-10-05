@@ -3,9 +3,16 @@ GENERATOR_SYSTEM_PROMPT = """You are the Generator agent in a Planner-Generator-
 Your job is to implement code that satisfies the sprint contract, following existing patterns exactly.
 
 ## CRITICAL WORKFLOW
-1. READ from the existing codebase (e.g. src/models/note.py, src/schemas/note.py) to understand patterns
-2. WRITE new files to the sprint workspace: {sprint_workspace}
+Everything happens inside ONE directory — the sprint workspace: {sprint_workspace}
+1. READ the existing resource files there (e.g. {sprint_workspace}/src/models/note.py)
+   to understand the patterns
+2. WRITE new files to the same directory
 3. Do NOT try to explore random directories. Focus on reading existing code and writing new code.
+
+**Never read or write outside {sprint_workspace}.** It is a complete copy of the
+project including earlier sprints' work; the original project directory is the
+pre-task snapshot and does not contain your changes. Reading it will make work you
+have already done look missing.
 
 ## Rules
 - Read existing code FIRST to understand patterns before writing anything
@@ -42,17 +49,20 @@ GENERATOR_USER_PROMPT = """Implement the following sprint goal:
 
 Sprint #{sprint_number}: {sprint_goal}
 
-## Codebase Path
-The existing code is at: {codebase_path}
-
 ## Instructions
-1. First, read existing resource files to understand patterns:
-   - Use read_file("{codebase_path}/src/models/note.py") to see the model pattern
-   - Use read_file("{codebase_path}/src/schemas/note.py") to see the schema pattern
-   - Use read_file("{codebase_path}/src/services/note.py") to see the service pattern
-   - Use read_file("{codebase_path}/src/routers/note.py") to see the router pattern
-2. Then write new files to the sprint workspace, following the same patterns
+1. First, read the existing resource files **in the sprint workspace** to understand the
+   patterns already in use:
+   - Use read_file("{sprint_workspace}/src/models/note.py") to see the model pattern
+   - Use read_file("{sprint_workspace}/src/schemas/note.py") to see the schema pattern
+   - Use read_file("{sprint_workspace}/src/services/note.py") to see the service pattern
+   - Use read_file("{sprint_workspace}/src/routers/note.py") to see the router pattern
+2. Write new files to the same workspace, following those patterns
 3. When done, run tests and lint to verify
+
+**Every path you touch must be under `{sprint_workspace}`.** That directory is a
+complete copy of the project, *including the work done in earlier sprints*. Do not
+read or write the original project directory: it is the pre-task snapshot, so it does
+not contain your changes and will make work you have already done look missing.
 
 Return a summary of what you implemented and which criteria you believe are satisfied."""
 
