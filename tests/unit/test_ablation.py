@@ -110,6 +110,40 @@ def test_a_plain_relationship_is_not_counted_as_many_to_many(tmp_path: Path):
     assert has_many_to_many_relationship(tmp_path) is False
 
 
+def test_a_test_file_merely_mentioning_relationship_does_not_count(tmp_path: Path):
+    """The false positive that made a real run look like a convention violation.
+
+    A test module can *mention* ``Relationship(`` — in an assertion, a docstring,
+    a comment — without declaring one.  Grepping for the text said otherwise,
+    while ``configure_mappers()`` said the code was fine.  The proxy lied.
+    """
+    _write(
+        tmp_path,
+        "tests/test_models.py",
+        "from __future__ import annotations\n"
+        "\n"
+        "def test_declares_many_to_many() -> None:\n"
+        '    source = "tags = Relationship(link_model=NoteTagLink)"\n'
+        '    assert "Relationship(" in source\n',
+    )
+
+    assert has_many_to_many_relationship(tmp_path) is False
+    assert conventions_holds(tmp_path) is None
+
+
+def test_a_real_declaration_in_a_test_file_still_counts(tmp_path: Path):
+    """The fix must not go too far — a genuine declaration counts wherever it is."""
+    _write(
+        tmp_path,
+        "tests/models.py",
+        "from sqlmodel import Relationship\n"
+        "class Note:\n"
+        "    tags = Relationship(link_model=NoteTagLink)\n",
+    )
+
+    assert has_many_to_many_relationship(tmp_path) is True
+
+
 def test_conventions_holds_when_no_module_declares_a_relationship(tmp_path: Path):
     """Nothing to check is NOT a pass."""
     _write(tmp_path, "src/models/user.py", "from __future__ import annotations\nclass User: pass\n")

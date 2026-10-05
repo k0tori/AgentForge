@@ -71,16 +71,50 @@ def _python_files(root: Path) -> list[Path]:
     ]
 
 
+def _relationship_calls(tree: ast.AST) -> list[ast.Call]:
+    """Every class-level ``Relationship(...)`` **declaration** in a module.
+
+    Parsed rather than grepped on purpose.  The first version of this module
+    searched for the literal text ``Relationship(``, which a *test file* can
+    contain without declaring anything — and that false positive made a run look
+    like it had violated the conventions when ``configure_mappers()`` said
+    otherwise.  The proxy check lied; the runtime check did not.
+    """
+    calls: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for statement in node.body:
+            value = None
+            if isinstance(statement, ast.AnnAssign):
+                value = statement.value
+            elif isinstance(statement, ast.Assign):
+                value = statement.value
+            if isinstance(value, ast.Call):
+                func = value.func
+                name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+                if name == "Relationship":
+                    calls.append(value)
+    return calls
+
+
+def _declares_relationship(path: Path) -> tuple[bool, list[ast.Call]]:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except SyntaxError:
+        return False, []
+    calls = _relationship_calls(tree)
+    return bool(calls), calls
+
+
 def has_many_to_many_relationship(root: Path) -> bool:
     """True if any module declares a ``Relationship`` with ``link_model=``.
 
-    Checked textually on purpose: importing the produced models would execute
-    them, and a model that fails to configure at import time is exactly one of
-    the failure modes being measured.
+    Only actual declarations count — see :func:`_relationship_calls`.
     """
     for path in _python_files(root):
-        source = path.read_text(encoding="utf-8", errors="replace")
-        if "link_model=" in source and "Relationship(" in source:
+        declares, calls = _declares_relationship(path)
+        if declares and any(kw.arg == "link_model" for call in calls for kw in call.keywords):
             return True
     return False
 
@@ -91,12 +125,7 @@ def conventions_holds(root: Path) -> bool | None:
     Returns ``None`` when no module declares one — there is nothing to check,
     and returning ``True`` there would be a false pass.
     """
-    declarers: list[Path] = []
-    for path in _python_files(root):
-        source = path.read_text(encoding="utf-8", errors="replace")
-        if "Relationship(" in source:
-            declarers.append(path)
-
+    declarers = [path for path in _python_files(root) if _declares_relationship(path)[0]]
     if not declarers:
         return None
 
