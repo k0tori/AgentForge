@@ -27,16 +27,18 @@ logger = logging.getLogger(__name__)
 
 
 class APIKeyMiddleware(BaseHTTPMiddleware):
-    """Middleware to validate API key if configured."""
+    """Require X-API-Key on every route except the health check.
+
+    A missing or blank API_KEY is not a bypass. Those requests are rejected.
+    """
 
     async def dispatch(self, request: Request, call_next):
-        # Skip auth for health check and if no API key configured
-        if request.url.path == "/api/v1/health" or not settings.API_KEY:
+        if request.url.path == "/api/v1/health":
             return await call_next(request)
 
-        # Check for API key in header
-        api_key = request.headers.get("X-API-Key")
-        if api_key is None or not hmac.compare_digest(api_key.encode(), settings.API_KEY.encode()):
+        expected = settings.API_KEY.strip()
+        provided = request.headers.get("X-API-Key")
+        if not expected or provided is None or not hmac.compare_digest(provided.encode(), expected.encode()):
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Invalid or missing API key"},

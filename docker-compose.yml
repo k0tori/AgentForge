@@ -107,7 +107,9 @@ services:
       TASK_DB_PATH: /var/lib/agentforge/tasks.sqlite
       # Empty unless the operator sets it. The demo stays off by default.
       DETERMINISTIC_EXECUTOR: ${DETERMINISTIC_EXECUTOR:-false}
-      API_KEY: ${API_KEY:-}
+      # Local compose only. The image does not contain this value. Override API_KEY
+      # for any machine that is not a private dev box. Blank is not a bypass.
+      API_KEY: ${API_KEY:-agentforge-local-dev-key}
     volumes:
       # Task rows survive image rebuilds. The path matches TASK_DB_PATH.
       - agentforge-tasks:/var/lib/agentforge

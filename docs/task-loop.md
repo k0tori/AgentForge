@@ -25,6 +25,8 @@ docker compose up -d --build
 
 这条命令不带服务名。它会构建沙箱镜像，并带上 `postgres`、`redis`、一次性的 `sandbox`、`executor` 和 `api`。`sandbox` 以退出码 0 结束后镜像留在本地，不常驻，也不挂 Docker socket。依赖没成功时，后面的 `executor` / `api` 不会变成 ready。执行端的安装标识是当前 Compose 项目名。同一台机器上的另一套安装要用另一个项目名，否则两边重启会互相删掉沙箱容器。
 
+受保护的 HTTP 路由需要 `X-API-Key`。没有设置 `API_KEY`，或者值为空，这些路由返回 401，不会放行。健康检查 `GET /api/v1/health` 不需要这个头，响应里也没有密钥。Compose 只在本地启动时注入 `agentforge-local-dev-key`；这个值不写进镜像。要换成本机自己的密钥，先设置非空的 `API_KEY` 再执行上面的命令。下面的 curl 用的就是这个本地值。
+
 默认不会设置 `DETERMINISTIC_EXECUTOR`，所以演示请求会被拒绝。只在要跑下面这条演示时，用同一条不带服务名的命令显式打开，它会按新环境重建 API 容器：
 
 ```bash
@@ -44,6 +46,7 @@ docker compose exec -u 10002 api bash -c '
 
 curl -s -X POST http://127.0.0.1:8000/api/v1/tasks/ \
   -H 'Content-Type: application/json' \
+  -H 'X-API-Key: agentforge-local-dev-key' \
   -d '{
     "intent": "Add a ping helper without a model",
     "codebase": {"type": "local_path", "path": "/app/.agentforge/work/toy-copy"},
@@ -65,7 +68,8 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/tasks/ \
 ## 查询
 
 ```bash
-curl -s http://127.0.0.1:8000/api/v1/tasks/<task_id>
+curl -s http://127.0.0.1:8000/api/v1/tasks/<task_id> \
+  -H 'X-API-Key: agentforge-local-dev-key'
 ```
 
 演示做完时 `status` 为 `completed`，`result.demo_completed` 为 true，`result.acceptance` 为 `not_run`，`result.final_verdict` 为 null。这表示文件已经出现在分支上，传感器没有跑，**不是** PGE 的 PASS。`result.result_branch` 是分支名，`result.code_diff` 是 diff。

@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     LLM_TIMEOUT_SECONDS: float = 30
     RETRIEVAL_TIMEOUT_SECONDS: float = 20
 
-    # API Security (empty means no auth required in dev)
+    # Blank rejects protected routes. Compose injects the local key; the image does not.
     API_KEY: str = ""
 
     # Execution sandbox. "docker" refuses to run generated code when Docker is down.

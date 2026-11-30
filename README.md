@@ -242,22 +242,27 @@ pytest -k "test_route"
 uvicorn src.main:app --reload
 ```
 
-API 文档：http://localhost:8000/docs
+健康检查不需要密钥：`GET /api/v1/health`。浏览器打开 http://localhost:8000/docs 不会自动带 `X-API-Key`，所以会返回 401。
 
 ### 提交任务
 
 ```bash
 # 创建任务（异步执行 PGE 循环）。字段名是 intent。
+# 受保护路由需要 X-API-Key。空的 API_KEY 不会放行。
+# Compose 的本地值是 agentforge-local-dev-key，不写进镜像。健康检查不需要这个头。
 # 不调用模型的演示见 docs/task-loop.md。它默认关闭，结果不是 PGE 的 PASS。
 curl -X POST http://localhost:8000/api/v1/tasks/ \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: agentforge-local-dev-key" \
   -d '{"intent": "参照 Note 资源，新增 Tag 资源并建立多对多关联"}'
 
 # 查询任务状态
-curl http://localhost:8000/api/v1/tasks/{task_id}
+curl http://localhost:8000/api/v1/tasks/{task_id} \
+  -H "X-API-Key: agentforge-local-dev-key"
 
 # SSE 流式监听
-curl http://localhost:8000/api/v1/tasks/{task_id}/stream
+curl http://localhost:8000/api/v1/tasks/{task_id}/stream \
+  -H "X-API-Key: agentforge-local-dev-key"
 ```
 
 ---

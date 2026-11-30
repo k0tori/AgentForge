@@ -10,11 +10,14 @@ from fastapi.testclient import TestClient
 from src.api.task_manager import TaskStatus, task_manager
 from src.main import app
 
+_TEST_API_KEY = "test-api-key"
+
 
 @pytest.fixture
-def client():
-    """Create test client."""
-    return TestClient(app)
+def client(monkeypatch: pytest.MonkeyPatch):
+    """Create test client with the key the process is configured to require."""
+    monkeypatch.setattr("src.config.settings.API_KEY", _TEST_API_KEY)
+    return TestClient(app, headers={"X-API-Key": _TEST_API_KEY})
 
 
 @pytest.fixture(autouse=True)
