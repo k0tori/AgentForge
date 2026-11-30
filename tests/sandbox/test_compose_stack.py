@@ -308,6 +308,21 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
         wrong_body = json.loads(wrong.stdout)
         assert wrong_body["status"] == "failed"
         assert wrong_body["error_code"] == "unauthorized"
+        blank = subprocess.run(
+            [
+                sys.executable, "-m", "src.cli", "Add a ping helper without a model",
+                "--codebase", str(repo),
+                "--api-url", "http://127.0.0.1:8000",
+                "--api-key", "",
+                "--change-path", "src/ping.py",
+                "--change-content", "def ping() -> str:\n    return \"pong\"\n",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, env=env,
+        )
+        assert blank.returncode != 0, blank.stdout + blank.stderr
+        assert json.loads(blank.stdout)["error_code"] == "unauthorized"
+        assert _local_refs(repo) == ""
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
         ran = subprocess.run(
             [
                 sys.executable, "-m", "src.cli", "Add a ping helper without a model",
@@ -328,10 +343,62 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
         assert body["final_verdict"] is None
         assert body["result_branch"].startswith("agentforge/")
         assert "def ping" in body["code_diff"]
+        branch = body["result_branch"]
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "symbolic-ref", "HEAD"],
+            text=True,
+        ).strip() == "refs/heads/main"
+        assert not (repo / "src" / "ping.py").exists()
+        shown = subprocess.check_output(["git", "-C", str(repo), "show", f"{branch}:src/ping.py"], text=True)
+        assert 'return "pong"' in shown
+        print("LOCAL_BRANCH", branch, subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", f"refs/heads/{branch}"],
+            text=True,
+        ).strip())
+        tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+        other = subprocess.check_output(
+            ["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit-tree", tree, "-m", "conflict"],
+            text=True,
+        ).strip()
+        subprocess.run(
+            ["git", "-C", str(repo), "update-ref", f"refs/heads/{branch}", other],
+            check=True,
+            capture_output=True,
+        )
+        conflict = subprocess.run(
+            [
+                sys.executable, "-m", "src.cli",
+                "--import-task", body["task_id"],
+                "--codebase", str(repo),
+                "--api-url", "http://127.0.0.1:8000",
+                "--api-key", KEY,
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, env=env,
+        )
+        print("CLI_CONFLICT", conflict.returncode, conflict.stdout[-800:])
+        assert conflict.returncode != 0, conflict.stdout + conflict.stderr
+        conflict_body = json.loads(conflict.stdout)
+        assert conflict_body["status"] == "failed"
+        assert conflict_body["error_code"] == "result_branch_conflict"
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", f"refs/heads/{branch}"],
+            text=True,
+        ).strip() == other
         assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
         assert not (repo / "src" / "ping.py").exists()
     finally:
         shutil.rmtree(host, ignore_errors=True)
+
+
+def _local_refs(repo: Path) -> str:
+    completed = subprocess.run(
+        ["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", "refs/heads/agentforge"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return completed.stdout.strip()
 
 
 def _read_sse(path: str) -> str:

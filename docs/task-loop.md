@@ -74,7 +74,14 @@ curl -s http://127.0.0.1:8000/api/v1/tasks/<task_id> \
 
 演示做完时 `status` 为 `completed`，`result.demo_completed` 为 true，`result.acceptance` 为 `not_run`，`result.final_verdict` 为 null。这表示文件已经出现在分支上，传感器没有跑，**不是** PGE 的 PASS。`result.result_branch` 是分支名，`result.code_diff` 是 diff。
 
-宿主机上的那份工作树不变，`src/ping.py` 不会出现在那里，HEAD 也不变。CLI 输出里的 `result_branch` 和 `code_diff` 来自 API 侧那份副本。
+成功时 CLI 把同一条 `result_branch` 写进 `--codebase` 的本地分支，不 checkout，也不 push 到任何远端。工作树不变，`src/ping.py` 不会出现在工作区里，HEAD 也不变。查看提交：
+
+```bash
+git -C /tmp/toy-copy rev-parse HEAD
+git -C /tmp/toy-copy show <result_branch>:src/ping.py
+```
+
+如果本地已经有同名分支，且它不是同一个提交、也不能快进到这个结果，命令以非 0 退出，`error_code` 为 `result_branch_conflict`，那个本地引用保持原样。空密钥或错密钥同样非 0 退出，并且不会写下 `refs/heads/agentforge/`。
 
 发布要求副本已经是有提交的 Git 仓库。没有自己的 `.git`，或者还没有 HEAD，会在 `git init`、`add`、`commit`、`worktree` 之前拒绝，不会自动建仓库或 baseline。
 

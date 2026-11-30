@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from src.codebase_archive import CodebaseRejectedError, pack_repository
+from src.result_branch import BundleRejectedError, ResultBranchConflictError, install_bundle
 
 LOCAL_API_KEY = "agentforge-local-dev-key"
 _SK = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
@@ -30,8 +31,9 @@ class CliError(Exception):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentforge")
-    parser.add_argument("request", help="What the agent should change")
+    parser.add_argument("request", nargs="?", default="", help="What the agent should change")
     parser.add_argument("--codebase", default="", help="Host git repository that already has HEAD")
+    parser.add_argument("--import-task", default="", help="Import one completed task branch into --codebase")
     parser.add_argument("--api-url", default=os.environ.get("AGENTFORGE_API_URL", "http://127.0.0.1:8000"))
     parser.add_argument("--api-key", default=None, help="X-API-Key. Defaults to API_KEY, then the local compose key")
     parser.add_argument("--executor", choices=("deterministic", "pge"), default="deterministic")
@@ -55,6 +57,10 @@ def execute(argv: list[str] | None = None) -> dict:
     args = build_parser().parse_args(argv)
     key = _api_key(args.api_key)
     base = _api_url(args.api_url)
+    if args.import_task.strip():
+        return _import_existing(args, key, base)
+    if not args.request.strip():
+        raise _failed("codebase_rejected", "pass the request to run, or pass --import-task")
     if not args.codebase.strip():
         raise _failed("codebase_rejected", "pass --codebase pointing at one existing git repository")
     change = _change(args)
@@ -90,9 +96,38 @@ def execute(argv: list[str] | None = None) -> dict:
     for _ in range(180):
         body = _request("GET", f"{base}/api/v1/tasks/{task_id}", key, None, None)
         if body.get("status") in {"completed", "failed", "interrupted"}:
-            return _summary(body)
+            summary = _summary(body)
+            if summary.get("status") == "completed" and summary.get("result_branch"):
+                _import_branch(Path(args.codebase), base, key, task_id, summary)
+            return summary
         _sleep()
     raise _failed("api_timeout", "the task did not finish", task_id=task_id)
+
+
+def _import_existing(args: argparse.Namespace, key: str, base: str) -> dict:
+    if not args.codebase.strip():
+        raise _failed("codebase_rejected", "pass --codebase pointing at one existing git repository")
+    task_id = args.import_task.strip()
+    body = _request("GET", f"{base}/api/v1/tasks/{task_id}", key, None, None)
+    summary = _summary(body)
+    if summary.get("status") != "completed" or not summary.get("result_branch"):
+        raise _failed("result_branch_missing", "the task has no result branch to import", task_id=task_id)
+    _import_branch(Path(args.codebase), base, key, task_id, summary)
+    return summary
+
+
+def _import_branch(repo: Path, base: str, key: str, task_id: str, summary: dict) -> None:
+    try:
+        payload = _request_bytes("GET", f"{base}/api/v1/tasks/{task_id}/bundle", key)
+        install_bundle(repo, str(summary["result_branch"]), payload)
+    except ResultBranchConflictError as exc:
+        summary["status"] = "failed"
+        summary["error_code"] = "result_branch_conflict"
+        summary["error"] = _redact(str(exc))
+    except BundleRejectedError as exc:
+        summary["status"] = "failed"
+        summary["error_code"] = "result_branch_missing"
+        summary["error"] = _redact(str(exc))
 
 
 def _api_key(explicit: str | None) -> str:
@@ -135,20 +170,22 @@ def _change(args: argparse.Namespace) -> dict | None:
     return {"path": args.change_path, "content": content}
 
 
-def _request(method: str, url: str, key: str, body: bytes | None, content_type: str | None) -> dict:
+def _open(method: str, url: str, key: str, body: bytes | None, content_type: str | None) -> tuple[int, bytes]:
     headers = {"X-API-Key": key}
     if content_type is not None:
         headers["Content-Type"] = content_type
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            status = response.status
-            raw = response.read()
+            return response.status, response.read()
     except urllib.error.HTTPError as exc:
-        status = exc.code
-        raw = exc.read()
+        return exc.code, exc.read()
     except urllib.error.URLError as exc:
         raise _failed("api_unreachable", "the local API is not reachable") from exc
+
+
+def _request(method: str, url: str, key: str, body: bytes | None, content_type: str | None) -> dict:
+    status, raw = _open(method, url, key, body, content_type)
     if status == 401:
         raise _failed("unauthorized", "Invalid or missing API key")
     try:
@@ -162,6 +199,17 @@ def _request(method: str, url: str, key: str, body: bytes | None, content_type: 
     if not isinstance(payload, dict):
         raise _failed("task_failed", "the API returned a response that was not JSON")
     return payload
+
+
+def _request_bytes(method: str, url: str, key: str) -> bytes:
+    status, raw = _open(method, url, key, None, None)
+    if status == 401:
+        raise _failed("unauthorized", "Invalid or missing API key")
+    if status == 404:
+        raise BundleRejectedError("result branch is not available")
+    if status >= 400:
+        raise BundleRejectedError("the API rejected the result branch")
+    return raw
 
 
 def _summary(body: dict) -> dict:
