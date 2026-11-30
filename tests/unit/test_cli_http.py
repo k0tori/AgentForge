@@ -4,6 +4,8 @@ from __future__ import annotations
 import inspect
 import io
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,22 @@ from src import cli
 
 def test_cli_source_does_not_call_run_task():
     assert "run_task(" not in inspect.getsource(cli)
+
+
+def test_python_module_entry_rejects_a_blank_key():
+    root = Path(__file__).resolve().parents[2]
+    ran = subprocess.run(
+        [sys.executable, "-m", "src.cli", "add a helper", "--codebase", "toy-repo", "--api-key", ""],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert ran.returncode == 1
+    assert "unauthorized" in ran.stdout
+    body = json.loads(ran.stdout)
+    assert body["status"] == "failed"
 
 
 def test_cli_rejects_a_non_local_api_url(capsys):

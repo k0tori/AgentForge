@@ -208,3 +208,7 @@ def _redact(text: str) -> str:
 
 def _sleep() -> None:
     time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    main()
