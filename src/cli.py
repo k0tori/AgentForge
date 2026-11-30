@@ -1,54 +1,210 @@
-"""Command line entry point: agentforge "do the thing" --codebase ./toy-repo"""
+"""HTTP client for the local AgentForge stack.
+
+``agentforge`` does not call ``run_task`` in this process. It uploads the one
+repository the operator named, then creates and polls a task.
+"""
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
+import os
+import re
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
 
-from src.config import settings
-from src.workflow.graph import run_task
+from src.codebase_archive import CodebaseRejectedError, pack_repository
+
+LOCAL_API_KEY = "agentforge-local-dev-key"
+_SK = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
+
+
+class CliError(Exception):
+    def __init__(self, summary: dict) -> None:
+        super().__init__(summary.get("error") or summary.get("error_code"))
+        self.summary = summary
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentforge")
     parser.add_argument("request", help="What the agent should change")
-    parser.add_argument("--codebase", default=settings.TOY_REPO_PATH, help="Repository to edit")
-    parser.add_argument("--task-id", default="", help="Optional task id")
+    parser.add_argument("--codebase", default="", help="Host git repository that already has HEAD")
+    parser.add_argument("--api-url", default=os.environ.get("AGENTFORGE_API_URL", "http://127.0.0.1:8000"))
+    parser.add_argument("--api-key", default=None, help="X-API-Key. Defaults to API_KEY, then the local compose key")
+    parser.add_argument("--executor", choices=("deterministic", "pge"), default="deterministic")
+    parser.add_argument("--change-path", default="", help="Relative .py path for the deterministic demo")
+    parser.add_argument("--change-file", default="", help="File whose contents are written by the demo")
+    parser.add_argument("--change-content", default="", help="Demo file contents, instead of --change-file")
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
-    from src.llm.redact import sanitize, sanitize_delivery
-    from src.logging_config import setup_logging
-    from src.workflow.failures import classify_exception, outcome_failed
-
-    setup_logging()
-
-    args = build_parser().parse_args(argv)
     try:
-        state = asyncio.run(run_task(args.request, args.codebase, args.task_id))
-    except Exception as exc:
-        code, message = classify_exception(exc)
-        state = {"task_id": args.task_id, "error_code": code, "error": message, "final_verdict": "FAIL"}
-    failed = outcome_failed(state)
-    summary = {
-        "task_id": state.get("task_id"),
-        "status": "failed" if failed else "completed",
-        "final_verdict": state.get("final_verdict"),
-        "error_code": state.get("error_code"),
-        "error": sanitize(str(state.get("error"))) if state.get("error") else None,
-        "degradations": [
-            {
-                "code": item.get("code"),
-                "message": sanitize_delivery(str(item.get("message", ""))),
-            }
-            for item in (state.get("degradations") or [])
-            if isinstance(item, dict)
-        ],
-        "result_branch": state.get("result_branch"),
-        "code_diff": sanitize_delivery(str(state.get("code_diff") or "")),
-    }
-    rendered = json.dumps(summary, ensure_ascii=False, indent=2)
-    sys.stdout.write(rendered + "\n")
+        summary = execute(argv)
+    except CliError as exc:
+        summary = exc.summary
+    failed = summary.get("status") != "completed"
+    sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     raise SystemExit(1 if failed else 0)
+
+
+def execute(argv: list[str] | None = None) -> dict:
+    args = build_parser().parse_args(argv)
+    key = _api_key(args.api_key)
+    base = _api_url(args.api_url)
+    if not args.codebase.strip():
+        raise _failed("codebase_rejected", "pass --codebase pointing at one existing git repository")
+    change = _change(args)
+    try:
+        blob = pack_repository(Path(args.codebase))
+    except CodebaseRejectedError as exc:
+        raise _failed("codebase_rejected", str(exc)) from None
+    uploaded = _request(
+        "POST",
+        f"{base}/api/v1/codebases",
+        key,
+        blob,
+        "application/gzip",
+    )
+    codebase_path = str(uploaded.get("codebase_path") or "")
+    if not codebase_path:
+        raise _failed("codebase_rejected", "the API did not return a codebase path")
+    options: dict = {"executor": args.executor}
+    if change is not None:
+        options["change"] = change
+    created = _request(
+        "POST",
+        f"{base}/api/v1/tasks/",
+        key,
+        json.dumps(
+            {"intent": args.request, "codebase": {"type": "local_path", "path": codebase_path}, "options": options}
+        ).encode(),
+        "application/json",
+    )
+    task_id = str(created.get("task_id") or "")
+    if not task_id:
+        raise _failed("task_failed", "the API did not return a task id")
+    for _ in range(180):
+        body = _request("GET", f"{base}/api/v1/tasks/{task_id}", key, None, None)
+        if body.get("status") in {"completed", "failed", "interrupted"}:
+            return _summary(body)
+        _sleep()
+    raise _failed("api_timeout", "the task did not finish", task_id=task_id)
+
+
+def _api_key(explicit: str | None) -> str:
+    if explicit is not None:
+        key = explicit.strip()
+    elif "API_KEY" in os.environ:
+        key = os.environ["API_KEY"].strip()
+    else:
+        key = LOCAL_API_KEY
+    if not key:
+        raise _failed("unauthorized", "Invalid or missing API key")
+    return key
+
+
+def _api_url(value: str) -> str:
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"} or parsed.username:
+        raise _failed("api_unreachable", "API URL must be http://127.0.0.1 or http://localhost")
+    return value.rstrip("/")
+
+
+def _change(args: argparse.Namespace) -> dict | None:
+    if args.executor != "deterministic":
+        if args.change_path or args.change_file or args.change_content:
+            raise _failed("codebase_rejected", "file changes are only sent for the deterministic demo")
+        return None
+    has_file = bool(args.change_file)
+    has_text = bool(args.change_content)
+    if not args.change_path or has_file == has_text:
+        raise _failed(
+            "codebase_rejected",
+            "the deterministic demo needs --change-path and one of --change-file or --change-content",
+        )
+    if args.change_file:
+        content = Path(args.change_file).read_text(encoding="utf-8")
+    else:
+        content = args.change_content
+    if not content.strip():
+        raise _failed("codebase_rejected", "change content must not be empty")
+    return {"path": args.change_path, "content": content}
+
+
+def _request(method: str, url: str, key: str, body: bytes | None, content_type: str | None) -> dict:
+    headers = {"X-API-Key": key}
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            status = response.status
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        raw = exc.read()
+    except urllib.error.URLError as exc:
+        raise _failed("api_unreachable", "the local API is not reachable") from exc
+    if status == 401:
+        raise _failed("unauthorized", "Invalid or missing API key")
+    try:
+        payload = json.loads(raw.decode()) if raw else {}
+    except json.JSONDecodeError as exc:
+        raise _failed("task_failed", "the API returned a response that was not JSON") from exc
+    if status >= 400:
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        code = "codebase_rejected" if status < 500 else "task_failed"
+        raise _failed(code, str(detail or "the API rejected the request"))
+    if not isinstance(payload, dict):
+        raise _failed("task_failed", "the API returned a response that was not JSON")
+    return payload
+
+
+def _summary(body: dict) -> dict:
+    result = body.get("result") if isinstance(body.get("result"), dict) else {}
+    degradations = []
+    for item in result.get("degradations") or []:
+        if isinstance(item, dict):
+            degradations.append({"code": item.get("code"), "message": _redact(str(item.get("message") or ""))})
+    error = body.get("error")
+    return {
+        "task_id": body.get("task_id"),
+        "status": body.get("status"),
+        "final_verdict": result.get("final_verdict"),
+        "error_code": body.get("error_code"),
+        "error": _redact(str(error)) if error else None,
+        "degradations": degradations,
+        "result_branch": result.get("result_branch"),
+        "code_diff": _redact(str(result.get("code_diff") or "")),
+        "demo_completed": result.get("demo_completed"),
+        "acceptance": result.get("acceptance"),
+    }
+
+
+def _failed(code: str, message: str, task_id: str | None = None) -> CliError:
+    return CliError(
+        {
+            "task_id": task_id,
+            "status": "failed",
+            "final_verdict": None,
+            "error_code": code,
+            "error": _redact(message),
+            "degradations": [],
+            "result_branch": None,
+            "code_diff": "",
+            "demo_completed": False,
+            "acceptance": None,
+        }
+    )
+
+
+def _redact(text: str) -> str:
+    return _SK.sub("[redacted]", text)
+
+
+def _sleep() -> None:
+    time.sleep(0.5)

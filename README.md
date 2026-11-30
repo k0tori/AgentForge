@@ -247,6 +247,7 @@ uvicorn src.main:app --reload
 ### 提交任务
 
 ```bash
+# 开发者入口是 CLI，见 docs/task-loop.md。它走下面这个 API，不在本进程跑任务。
 # 创建任务（异步执行 PGE 循环）。字段名是 intent。
 # 受保护路由需要 X-API-Key。空的 API_KEY 不会放行。
 # Compose 的本地值是 agentforge-local-dev-key，不写进镜像。健康检查不需要这个头。

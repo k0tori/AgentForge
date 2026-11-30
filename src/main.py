@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from src.api.routes.codebases import router as codebases_router
 from src.api.routes.health import router as health_router
 from src.api.routes.tasks import router as tasks_router
 from src.api.task_manager import WorkerBusyError, task_manager
@@ -112,4 +113,5 @@ app.add_middleware(
 app.add_middleware(APIKeyMiddleware)
 
 app.include_router(health_router)
+app.include_router(codebases_router, prefix="/api/v1")
 app.include_router(tasks_router, prefix="/api/v1")
