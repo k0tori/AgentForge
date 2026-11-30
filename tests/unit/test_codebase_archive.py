@@ -129,7 +129,13 @@ def test_upload_requires_a_key_and_keeps_the_source_worktree(tmp_path: Path, mon
         assert 'return "pong"' in imported
         tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
         other = subprocess.check_output(
-            ["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit-tree", tree, "-m", "conflict"],
+            [
+                "git", "-C", str(repo),
+                "-c", "user.email=test@local",
+                "-c", "user.name=test",
+                "-c", "commit.gpgsign=false",
+                "commit-tree", tree, "-m", "conflict",
+            ],
             text=True,
         ).strip()
         subprocess.run(

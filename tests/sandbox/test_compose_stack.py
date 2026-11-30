@@ -358,7 +358,13 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
         ).strip())
         tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
         other = subprocess.check_output(
-            ["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit-tree", tree, "-m", "conflict"],
+            [
+                "git", "-C", str(repo),
+                "-c", "user.email=you@example.com",
+                "-c", "user.name=You",
+                "-c", "commit.gpgsign=false",
+                "commit-tree", tree, "-m", "conflict",
+            ],
             text=True,
         ).strip()
         subprocess.run(
