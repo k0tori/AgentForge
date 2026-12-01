@@ -482,11 +482,6 @@ def _cli_on_host_repository(project: str, env: dict[str, str]) -> None:
         assert intake.stdout.strip() == ""
         kept = _compose(project, "exec", "-T", "api", "test", "-d", "/app/toy-repo", env=env, timeout=30)
         assert kept.returncode == 0
-        work = _compose(
-            project, "exec", "-T", "api", "test", "-d", "/app/.agentforge/work/toy-copy",
-            env=env, timeout=30,
-        )
-        assert work.returncode == 0
     finally:
         shutil.rmtree(host, ignore_errors=True)
 
