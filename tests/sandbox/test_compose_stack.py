@@ -291,6 +291,9 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
         subprocess.run([*git, "add", "-A"], cwd=repo, check=True, capture_output=True)
         subprocess.run([*git, "commit", "-m", "demo baseline"], cwd=repo, check=True, capture_output=True)
         head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        bare = host / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)], check=True, capture_output=True)
         assert not (repo / "src" / "ping.py").exists()
         wrong = subprocess.run(
             [
@@ -298,6 +301,7 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
                 "--codebase", str(repo),
                 "--api-url", "http://127.0.0.1:8000",
                 "--api-key", "wrong-key",
+                "--push",
                 "--change-path", "src/ping.py",
                 "--change-content", "def ping() -> str:\n    return \"pong\"\n",
             ],
@@ -322,6 +326,7 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
         assert blank.returncode != 0, blank.stdout + blank.stderr
         assert json.loads(blank.stdout)["error_code"] == "unauthorized"
         assert _local_refs(repo) == ""
+        assert _remote_agentforge(bare) == ""
         assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
         ran = subprocess.run(
             [
@@ -352,10 +357,12 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
         assert not (repo / "src" / "ping.py").exists()
         shown = subprocess.check_output(["git", "-C", str(repo), "show", f"{branch}:src/ping.py"], text=True)
         assert 'return "pong"' in shown
-        print("LOCAL_BRANCH", branch, subprocess.check_output(
+        local_tip = subprocess.check_output(
             ["git", "-C", str(repo), "rev-parse", f"refs/heads/{branch}"],
             text=True,
-        ).strip())
+        ).strip()
+        print("LOCAL_BRANCH", branch, local_tip)
+        assert _remote_sha(bare, branch) == ""
         tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
         other = subprocess.check_output(
             [
@@ -379,6 +386,7 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
                 "--codebase", str(repo),
                 "--api-url", "http://127.0.0.1:8000",
                 "--api-key", KEY,
+                "--push",
             ],
             cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, env=env,
         )
@@ -393,8 +401,100 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
         ).strip() == other
         assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
         assert not (repo / "src" / "ping.py").exists()
+        assert _remote_sha(bare, branch) == ""
+        pushed = subprocess.run(
+            [
+                sys.executable, "-m", "src.cli", "Add a second helper without a model",
+                "--codebase", str(repo),
+                "--api-url", "http://127.0.0.1:8000",
+                "--api-key", KEY,
+                "--push",
+                "--change-path", "src/pong.py",
+                "--change-content", "def pong() -> str:\n    return \"ping\"\n",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=180, check=False, env=env,
+        )
+        print("CLI_PUSH", pushed.returncode, pushed.stdout[-1200:], pushed.stderr[-400:])
+        assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+        pushed_body = json.loads(pushed.stdout)
+        pushed_branch = pushed_body["result_branch"]
+        pushed_tip = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", f"refs/heads/{pushed_branch}"],
+            text=True,
+        ).strip()
+        assert _remote_sha(bare, pushed_branch) == pushed_tip
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "symbolic-ref", "HEAD"], text=True,
+        ).strip() == "refs/heads/main"
+        assert not (repo / "src" / "ping.py").exists()
+        assert not (repo / "src" / "pong.py").exists()
+        remote_other = subprocess.check_output(
+            [
+                "git", "-C", str(repo),
+                "-c", "user.email=you@example.com",
+                "-c", "user.name=You",
+                "-c", "commit.gpgsign=false",
+                "commit-tree", tree, "-m", "remote conflict",
+            ],
+            text=True,
+        ).strip()
+        subprocess.run(
+            ["git", "--git-dir", str(bare), "fetch", str(repo), f"{remote_other}:refs/conflict-tmp"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "--git-dir", str(bare), "update-ref", f"refs/heads/{pushed_branch}", remote_other],
+            check=True,
+            capture_output=True,
+        )
+        rejected = subprocess.run(
+            [
+                sys.executable, "-m", "src.cli",
+                "--import-task", pushed_body["task_id"],
+                "--codebase", str(repo),
+                "--api-url", "http://127.0.0.1:8000",
+                "--api-key", KEY,
+                "--push",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, env=env,
+        )
+        print("CLI_PUSH_REJECTED", rejected.returncode, rejected.stdout[-800:])
+        assert rejected.returncode != 0, rejected.stdout + rejected.stderr
+        rejected_body = json.loads(rejected.stdout)
+        assert rejected_body["status"] == "failed"
+        assert rejected_body["error_code"] == "result_branch_push_rejected"
+        assert _remote_sha(bare, pushed_branch) == remote_other
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", f"refs/heads/{pushed_branch}"],
+            text=True,
+        ).strip() == pushed_tip
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
+        assert not (repo / "src" / "pong.py").exists()
     finally:
         shutil.rmtree(host, ignore_errors=True)
+
+
+def _remote_sha(bare: Path, branch: str) -> str:
+    listed = subprocess.run(
+        ["git", "ls-remote", str(bare), f"refs/heads/{branch}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    text = listed.stdout.strip()
+    return text.split()[0] if text else ""
+
+
+def _remote_agentforge(bare: Path) -> str:
+    listed = subprocess.run(
+        ["git", "ls-remote", str(bare), "refs/heads/agentforge"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return listed.stdout.strip()
 
 
 def _local_refs(repo: Path) -> str:

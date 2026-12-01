@@ -17,7 +17,13 @@ import urllib.request
 from pathlib import Path
 
 from src.codebase_archive import CodebaseRejectedError, pack_repository
-from src.result_branch import BundleRejectedError, ResultBranchConflictError, install_bundle
+from src.result_branch import (
+    BundleRejectedError,
+    ResultBranchConflictError,
+    ResultBranchPushRejectedError,
+    install_bundle,
+    push_branch,
+)
 
 LOCAL_API_KEY = "agentforge-local-dev-key"
 _SK = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
@@ -40,6 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--change-path", default="", help="Relative .py path for the deterministic demo")
     parser.add_argument("--change-file", default="", help="File whose contents are written by the demo")
     parser.add_argument("--change-content", default="", help="Demo file contents, instead of --change-file")
+    parser.add_argument("--push", action="store_true", help="Fast-forward only this result branch. Off by default.")
+    parser.add_argument("--remote", default="origin", help="Remote name or file URL. Used only with --push.")
     return parser
 
 
@@ -98,7 +106,7 @@ def execute(argv: list[str] | None = None) -> dict:
         if body.get("status") in {"completed", "failed", "interrupted"}:
             summary = _summary(body)
             if summary.get("status") == "completed" and summary.get("result_branch"):
-                _import_branch(Path(args.codebase), base, key, task_id, summary)
+                _import_branch(Path(args.codebase), base, key, task_id, summary, args.push, args.remote)
             return summary
         _sleep()
     raise _failed("api_timeout", "the task did not finish", task_id=task_id)
@@ -112,11 +120,19 @@ def _import_existing(args: argparse.Namespace, key: str, base: str) -> dict:
     summary = _summary(body)
     if summary.get("status") != "completed" or not summary.get("result_branch"):
         raise _failed("result_branch_missing", "the task has no result branch to import", task_id=task_id)
-    _import_branch(Path(args.codebase), base, key, task_id, summary)
+    _import_branch(Path(args.codebase), base, key, task_id, summary, args.push, args.remote)
     return summary
 
 
-def _import_branch(repo: Path, base: str, key: str, task_id: str, summary: dict) -> None:
+def _import_branch(
+    repo: Path,
+    base: str,
+    key: str,
+    task_id: str,
+    summary: dict,
+    push: bool,
+    remote: str,
+) -> None:
     try:
         payload = _request_bytes("GET", f"{base}/api/v1/tasks/{task_id}/bundle", key)
         install_bundle(repo, str(summary["result_branch"]), payload)
@@ -124,9 +140,23 @@ def _import_branch(repo: Path, base: str, key: str, task_id: str, summary: dict)
         summary["status"] = "failed"
         summary["error_code"] = "result_branch_conflict"
         summary["error"] = _redact(str(exc))
+        return
     except BundleRejectedError as exc:
         summary["status"] = "failed"
         summary["error_code"] = "result_branch_missing"
+        summary["error"] = _redact(str(exc))
+        return
+    if not push or summary.get("status") != "completed":
+        return
+    try:
+        push_branch(repo, str(summary["result_branch"]), remote)
+    except ResultBranchPushRejectedError as exc:
+        summary["status"] = "failed"
+        summary["error_code"] = "result_branch_push_rejected"
+        summary["error"] = _redact(str(exc))
+    except BundleRejectedError as exc:
+        summary["status"] = "failed"
+        summary["error_code"] = "result_branch_push_failed"
         summary["error"] = _redact(str(exc))
 
 
