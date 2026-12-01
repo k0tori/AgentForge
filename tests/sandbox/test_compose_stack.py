@@ -78,6 +78,7 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
     started = time.monotonic()
     demo_env = _env(True)
     plain_env = _env(False)
+    persisted_host: Path | None = None
     try:
         argv = ["docker", "compose", "-p", project, "-f", str(ROOT / "docker-compose.yml"), "up", "-d", "--build"]
         assert "--no-deps" not in argv
@@ -241,6 +242,22 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         )
         assert head_after.stdout.strip() == head_before
 
+        # The in-container demo writes .agentforge/work, which is not an intake
+        # token, so no result bundle is stored for it. This CLI task is the path
+        # that writes one. Its intake copy is gone before the API is recreated.
+        persisted = _submit_cli_result(demo_env)
+        persisted_host = Path(persisted["host"])
+        _assert_stored_bundle(project, demo_env, persisted["task_id"])
+        intake_before = _compose(
+            project, "exec", "-T", "api",
+            "find", "/app/.agentforge/intake", "-mindepth", "1", "-maxdepth", "1",
+            env=demo_env, timeout=30,
+        )
+        assert intake_before.returncode == 0, intake_before.stderr
+        assert intake_before.stdout.strip() == ""
+        before_bundle = _fetch_bundle(persisted["task_id"])
+        assert _bundle_refs(before_bundle) == {f"refs/heads/{persisted['branch']}": persisted["tip"]}
+
         old_api = _compose(project, "ps", "-q", "api", env=demo_env, timeout=30).stdout.strip()
         recreated = subprocess.run(
             ["docker", "compose", "-p", project, "-f", str(ROOT / "docker-compose.yml"),
@@ -271,13 +288,163 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         assert status == 200
         assert restored["status"] == "completed"
         assert restored["result"]["result_branch"] == branch
+        restored_bundle = _fetch_bundle(persisted["task_id"])
+        assert restored_bundle == before_bundle
+        assert _bundle_refs(restored_bundle) == {f"refs/heads/{persisted['branch']}": persisted["tip"]}
+        _assert_stored_bundle(project, demo_env, persisted["task_id"])
+        failed_bundle = _http("GET", f"/api/v1/tasks/{failed_id}/bundle")
+        assert failed_bundle[0] == 404
+        absent = _compose(
+            project, "exec", "-T", "-u", "10002", "api",
+            "bash", "-c", f"test ! -e /var/lib/agentforge/results/{failed_id}.bundle",
+            env=demo_env, timeout=30,
+        )
+        assert absent.returncode == 0, absent.stderr
+        _import_restored_bundle(demo_env, persisted)
         _cli_on_host_repository(project, demo_env)
     finally:
+        if persisted_host is not None:
+            shutil.rmtree(persisted_host, ignore_errors=True)
         subprocess.run(
             ["docker", "compose", "-p", project, "-f", str(ROOT / "docker-compose.yml"),
              "down", "-v", "--remove-orphans"],
             capture_output=True, text=True, timeout=180, check=False, cwd=ROOT,
         )
+
+
+def _submit_cli_result(env: dict[str, str]) -> dict[str, str]:
+    """Complete one intake task and install its branch. The host checkout is disposable."""
+    host = Path(tempfile.mkdtemp(prefix="agentforge-persist-"))
+    repo = host / "toy-copy"
+    try:
+        _init_repo(repo)
+        head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        ran = subprocess.run(
+            [
+                sys.executable, "-m", "src.cli", "Add a kept helper before the API is recreated",
+                "--codebase", str(repo),
+                "--api-url", "http://127.0.0.1:8000",
+                "--api-key", KEY,
+                "--change-path", "src/kept.py",
+                "--change-content", 'def kept() -> str:\n    return "yes"\n',
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=180, check=False, env=env,
+        )
+        print("CLI_PERSIST", ran.returncode, ran.stdout[-1500:], ran.stderr[-400:])
+        assert ran.returncode == 0, ran.stdout + ran.stderr
+        body = json.loads(ran.stdout)
+        branch = str(body["result_branch"])
+        assert body["status"] == "completed"
+        assert branch.startswith("agentforge/")
+        tip = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", f"refs/heads/{branch}"],
+            text=True,
+        ).strip()
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
+        assert not (repo / "src" / "kept.py").exists()
+        return {"host": str(host), "task_id": str(body["task_id"]), "branch": branch, "tip": tip}
+    except Exception:
+        shutil.rmtree(host, ignore_errors=True)
+        raise
+
+
+def _import_restored_bundle(env: dict[str, str], persisted: dict[str, str]) -> None:
+    """Import the pre-recreate task into a new checkout. Do not push or move HEAD."""
+    host = Path(tempfile.mkdtemp(prefix="agentforge-import-"))
+    repo = host / "toy-copy"
+    try:
+        _init_repo(repo)
+        head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        ran = subprocess.run(
+            [
+                sys.executable, "-m", "src.cli",
+                "--import-task", persisted["task_id"],
+                "--codebase", str(repo),
+                "--api-url", "http://127.0.0.1:8000",
+                "--api-key", KEY,
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, env=env,
+        )
+        print("CLI_RESTORED", ran.returncode, ran.stdout[-800:], ran.stderr[-400:])
+        assert ran.returncode == 0, ran.stdout + ran.stderr
+        body = json.loads(ran.stdout)
+        branch = persisted["branch"]
+        assert body["status"] == "completed"
+        assert body["result_branch"] == branch
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", f"refs/heads/{branch}"],
+            text=True,
+        ).strip() == persisted["tip"]
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "symbolic-ref", "HEAD"],
+            text=True,
+        ).strip() == "refs/heads/main"
+        assert not (repo / "src" / "kept.py").exists()
+        shown = subprocess.check_output(["git", "-C", str(repo), "show", f"{branch}:src/kept.py"], text=True)
+        assert 'return "yes"' in shown
+    finally:
+        shutil.rmtree(host, ignore_errors=True)
+
+
+def _assert_stored_bundle(project: str, env: dict[str, str], task_id: str) -> None:
+    on_volume = _compose(
+        project, "exec", "-T", "-u", "10002", "api",
+        "bash", "-c", f"test -f /var/lib/agentforge/results/{task_id}.bundle",
+        env=env, timeout=30,
+    )
+    assert on_volume.returncode == 0, on_volume.stderr
+    writable = _compose(
+        project, "exec", "-T", "-u", "10002", "api",
+        "bash", "-c", f"test ! -e /app/.agentforge/results/{task_id}.bundle",
+        env=env, timeout=30,
+    )
+    assert writable.returncode == 0, writable.stderr
+
+
+def _fetch_bundle(task_id: str) -> bytes:
+    status, payload = _http_bytes(f"/api/v1/tasks/{task_id}/bundle")
+    assert status == 200, payload[:200]
+    return payload
+
+
+def _bundle_refs(payload: bytes) -> dict[str, str]:
+    with tempfile.NamedTemporaryFile(prefix="agentforge-bundle-", delete=False) as handle:
+        handle.write(payload)
+        name = handle.name
+    try:
+        listed = subprocess.run(
+            ["git", "bundle", "list-heads", name],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+    finally:
+        Path(name).unlink(missing_ok=True)
+    assert listed.returncode == 0, listed.stderr
+    refs: dict[str, str] = {}
+    for line in listed.stdout.splitlines():
+        sha, ref = line.split(maxsplit=1)
+        refs[ref] = sha
+    return refs
+
+
+def _init_repo(repo: Path) -> None:
+    shutil.copytree(ROOT / "toy-repo", repo, ignore=shutil.ignore_patterns(".git"))
+    git = ["git", "-c", "user.email=you@example.com", "-c", "user.name=You", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*git, "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-m", "demo baseline"], cwd=repo, check=True, capture_output=True)
+
+
+def _http_bytes(path: str, key: str | None = KEY) -> tuple[int, bytes]:
+    headers = {}
+    if key is not None:
+        headers["X-API-Key"] = key
+    request = urllib.request.Request(f"http://127.0.0.1:8000{path}", headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
 
 
 def _cli_on_host_repository(project: str, env: dict[str, str]) -> None:

@@ -1,8 +1,11 @@
 """Drop a finished task's intake copy without dropping its result branch.
 
-Completed tasks keep a git bundle under ``.agentforge/results``. Failed and
-interrupted tasks only remove their own intake token. Anything that is not
-``<root>/.agentforge/intake/<32 hex>`` is left alone.
+Completed tasks keep a git bundle beside the task database, at
+``<directory of the database>/results/<task-id>.bundle``. The local default
+database is ``.agentforge/tasks.sqlite``, so those files stay in
+``.agentforge/results``. Compose puts the database on the task volume, and the
+bundle goes with it. Failed and interrupted tasks only remove their own intake
+token. Anything that is not ``<root>/.agentforge/intake/<32 hex>`` is left alone.
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ def settle_intake(
     codebase_path: str,
     result_branch: str | None,
     root: Path | None = None,
+    database_path: str | None = None,
 ) -> None:
     """Release one finished task's copy. A running task is not passed here."""
     token = locate_intake_token(codebase_path, root=root)
@@ -38,7 +42,7 @@ def settle_intake(
         except BundleRejectedError:
             logger.warning("Keeping intake copy because the result bundle could not be saved")
             return
-        if not _store_bundle(task_id, payload, root=root):
+        if not _store_bundle(task_id, payload, database_path=database_path):
             logger.warning("Keeping intake copy because the result bundle could not be saved")
             return
     _remove_token(token)
@@ -50,12 +54,16 @@ def load_task_bundle(
     branch: str,
     codebase_path: str,
     root: Path | None = None,
+    database_path: str | None = None,
 ) -> bytes:
     """Return the saved bundle, or the intake copy when it has not been removed yet."""
-    stored = _stored_bundle(task_id, root=root)
+    stored = _stored_bundle(task_id, database_path=database_path)
     if stored is not None:
-        payload = stored.read_bytes()
-        if bundle_contains_only(payload, branch):
+        try:
+            payload = stored.read_bytes()
+        except OSError:
+            payload = b""
+        if payload and bundle_contains_only(payload, branch):
             return payload
     token = locate_intake_token(codebase_path, root=root)
     if token is None:
@@ -90,38 +98,87 @@ def locate_intake_token(path: str, *, root: Path | None = None) -> Path | None:
     return candidate
 
 
-def _store_bundle(task_id: str, payload: bytes, *, root: Path | None) -> bool:
-    if not _TASK_ID.fullmatch(task_id) or not payload:
+def _store_bundle(task_id: str, payload: bytes, *, database_path: str | None) -> bool:
+    if not payload:
         return False
-    base = root or Path.cwd()
-    agentforge = base / ".agentforge"
-    if agentforge.is_symlink() or not agentforge.is_dir():
+    destination = _bundle_path(task_id, database_path)
+    if destination is None:
         return False
-    results = agentforge / "results"
-    if results.is_symlink():
-        return False
-    results.mkdir(exist_ok=True)
-    if results.is_symlink() or not results.is_dir():
-        return False
-    destination = results / f"{task_id}.bundle"
-    if destination.is_symlink():
-        return False
+    results = destination.parent
     temporary = results / f"{task_id}.bundle.tmp"
-    if temporary.is_symlink():
+    try:
+        if results.is_symlink() or temporary.is_symlink() or destination.is_symlink():
+            return False
+        results.mkdir(exist_ok=True)
+        if results.is_symlink() or not results.is_dir():
+            return False
+        if temporary.is_symlink() or destination.is_symlink():
+            return False
+        temporary.write_bytes(payload)
+        os.replace(temporary, destination)
+    except OSError:
+        logger.warning("Result bundle could not be written beside the task database")
         return False
-    temporary.write_bytes(payload)
-    os.replace(temporary, destination)
-    return destination.is_file() and not destination.is_symlink()
+    try:
+        return destination.is_file() and not destination.is_symlink()
+    except OSError:
+        return False
 
 
-def _stored_bundle(task_id: str, *, root: Path | None) -> Path | None:
-    if not _TASK_ID.fullmatch(task_id):
+def _stored_bundle(task_id: str, *, database_path: str | None) -> Path | None:
+    path = _bundle_path(task_id, database_path)
+    if path is None:
         return None
-    base = root or Path.cwd()
-    path = base / ".agentforge" / "results" / f"{task_id}.bundle"
-    if path.is_symlink() or not path.is_file():
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+    except OSError:
         return None
     return path
+
+
+def _bundle_path(task_id: str, database_path: str | None) -> Path | None:
+    if not _TASK_ID.fullmatch(task_id):
+        return None
+    results = _results_dir(database_path)
+    if results is None:
+        return None
+    return results / f"{task_id}.bundle"
+
+
+def _results_dir(database_path: str | None) -> Path | None:
+    location = _task_database(database_path)
+    if location is None:
+        return None
+    parent = Path(location).parent
+    try:
+        if parent.is_symlink() or not parent.is_dir():
+            return None
+        results = parent / "results"
+        if results.is_symlink():
+            return None
+    except OSError:
+        return None
+    return results
+
+
+def _task_database(explicit: str | None) -> str | None:
+    """Use the caller's database. An omitted path follows the bound store, then settings."""
+    if explicit is not None:
+        cleaned = explicit.strip()
+        if not cleaned or "\x00" in cleaned:
+            return None
+        return cleaned
+    from src.api.task_manager import task_manager
+    from src.config import settings
+
+    bound = task_manager.database_path
+    if bound and bound.strip() and "\x00" not in bound:
+        return bound
+    configured = settings.TASK_DB_PATH.strip()
+    if not configured or "\x00" in configured:
+        return None
+    return configured
 
 
 def _remove_token(token: Path) -> None:

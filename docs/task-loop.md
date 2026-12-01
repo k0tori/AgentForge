@@ -55,7 +55,7 @@ agentforge "Add a ping helper without a model" \
   --change-file /tmp/ping.py
 ```
 
-`agentforge` 是上面这个 API 的客户端。它只读取你点名的那个仓库，打包后用 `X-API-Key` 上传。API 把副本放在自己的 `.agentforge/intake/<token>/` 下面再跑任务。任务进入终态后，只删这一份 token。已完成任务的结果分支会先存成 bundle，所以 `--import-task` 和 `GET /api/v1/tasks/<id>/bundle` 在副本删掉之后仍然拿到同一条分支。失败或中断的任务也会删掉自己的副本。Compose 不会把 `$HOME` 或整个宿主家目录挂进 API。API 仍然没有 Docker socket，CLI 也不会把 socket 交回去。
+`agentforge` 是上面这个 API 的客户端。它只读取你点名的那个仓库，打包后用 `X-API-Key` 上传。API 把副本放在自己的 `.agentforge/intake/<token>/` 下面再跑任务。任务进入终态后，只删这一份 token。已完成任务的结果分支会先存成 bundle，写在任务库旁边：本地默认是 `.agentforge/results/<task-id>.bundle`，Compose 里是 `/var/lib/agentforge/results/<task-id>.bundle`，和 `tasks.sqlite` 同一个卷。所以 `--import-task` 和 `GET /api/v1/tasks/<id>/bundle` 在副本删掉之后，以及 API 容器重建之后，仍然拿到同一条分支。失败或中断的任务也会删掉自己的副本，但不留下结果 bundle。Compose 不会把 `$HOME` 或整个宿主家目录挂进 API。API 仍然没有 Docker socket，CLI 也不会把 socket 交回去。
 
 没带密钥、密钥错了，或者 API 没起来，命令以非 0 退出，输出里的 `status` 是 `failed`。空的 `API_KEY` 不会改走本进程。默认 `--executor` 是 `deterministic`。服务器上的 `DETERMINISTIC_EXECUTOR` 仍然默认关闭，所以上面那条带 `DETERMINISTIC_EXECUTOR=1` 的 compose 命令才打得开演示。这条演示不需要 `DEEPSEEK_API_KEY`。
 

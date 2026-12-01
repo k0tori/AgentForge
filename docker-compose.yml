@@ -111,7 +111,8 @@ services:
       # for any machine that is not a private dev box. Blank is not a bypass.
       API_KEY: ${API_KEY:-agentforge-local-dev-key}
     volumes:
-      # Task rows survive image rebuilds. The path matches TASK_DB_PATH.
+      # Task rows and result bundles survive image rebuilds. Bundles are
+      # <directory of TASK_DB_PATH>/results/<task-id>.bundle on this volume.
       - agentforge-tasks:/var/lib/agentforge
       # Same host path the executor gives to dockerd. This is not the Docker socket.
       - /var/lib/agentforge/workspaces:/var/lib/agentforge/workspaces

@@ -90,6 +90,14 @@ class TaskManager:
         self._started: set[uuid.UUID] = set()
         self._owner = True
 
+    @property
+    def database_path(self) -> str | None:
+        """Path of the bound task database. Bundles are stored beside this file."""
+        store = self._store
+        if store is None:
+            return None
+        return store.path
+
     def use_memory(self) -> None:
         """Drop the persistent store and the in-memory cache. Used by tests."""
         if self._store is not None:
@@ -348,6 +356,7 @@ class TaskManager:
             status=task.status.value,
             codebase_path=task.codebase_path,
             result_branch=branch or None,
+            database_path=self.database_path or "",
         )
 
     async def emit_event(self, task_id: uuid.UUID, event: TaskEvent) -> None:
