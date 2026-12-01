@@ -17,9 +17,10 @@ from src.config import settings
 from src.harness.deadline import DeadlineExceededError
 from src.harness.publish_guard import PublishRejectedError
 from src.harness.workspace import published_branch_name
+from src.intake_lifecycle import load_task_bundle
 from src.llm.errors import MESSAGES
 from src.llm.redact import sanitize
-from src.result_branch import BundleRejectedError, export_bundle
+from src.result_branch import BundleRejectedError
 from src.workflow.deterministic import run_deterministic_change
 from src.workflow.failures import classify_exception, outcome_failed
 from src.workflow.graph import run_task
@@ -298,30 +299,14 @@ async def get_task_bundle(task_id: uuid.UUID) -> Response:
     if task is None or recorded != expected:
         raise HTTPException(status_code=404, detail="result branch is not available")
     try:
-        payload = export_bundle(_intake_repo(task.codebase_path), expected)
+        payload = load_task_bundle(
+            task_id=str(task.task_id),
+            branch=expected,
+            codebase_path=task.codebase_path,
+        )
     except BundleRejectedError as exc:
         raise HTTPException(status_code=404, detail="result branch is not available") from exc
     return Response(content=payload, media_type="application/octet-stream")
-
-
-def _intake_repo(path: str) -> Path:
-    """Only a real directory created under this process's intake copy."""
-    intake = Path.cwd() / ".agentforge" / "intake"
-    if intake.is_symlink() or not intake.is_dir():
-        raise BundleRejectedError("result branch is not available")
-    candidate = Path(path)
-    if not candidate.is_absolute() or candidate.is_symlink() or not candidate.is_dir():
-        raise BundleRejectedError("result branch is not available")
-    walking = Path(candidate.anchor)
-    for part in candidate.parts[1:]:
-        walking = walking / part
-        if walking.is_symlink():
-            raise BundleRejectedError("result branch is not available")
-    try:
-        candidate.resolve().relative_to(intake.resolve())
-    except ValueError as exc:
-        raise BundleRejectedError("result branch is not available") from exc
-    return candidate
 
 
 @router.get("/{task_id}/stream")

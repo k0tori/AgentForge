@@ -144,6 +144,7 @@ class TaskManager:
             task.completed_at = datetime.now(UTC)
             task.events.append(TaskEvent(event="interrupted", data={"status": TaskStatus.INTERRUPTED.value}))
             self._persist(task)
+            self._settle_intake(task)
             count += 1
         return count
 
@@ -310,6 +311,7 @@ class TaskManager:
         task.status = TaskStatus.COMPLETED
         task.completed_at = datetime.now(UTC)
         self._persist(task)
+        self._settle_intake(task)
 
     def set_error(
         self,
@@ -333,6 +335,20 @@ class TaskManager:
         task.status = TaskStatus.FAILED
         task.completed_at = datetime.now(UTC)
         self._persist(task)
+        self._settle_intake(task)
+
+    def _settle_intake(self, task: TaskState) -> None:
+        from src.intake_lifecycle import settle_intake
+
+        branch = ""
+        if isinstance(task.result, dict):
+            branch = str(task.result.get("result_branch") or "")
+        settle_intake(
+            task_id=str(task.task_id),
+            status=task.status.value,
+            codebase_path=task.codebase_path,
+            result_branch=branch or None,
+        )
 
     async def emit_event(self, task_id: uuid.UUID, event: TaskEvent) -> None:
         """Emit an SSE event for a task."""
