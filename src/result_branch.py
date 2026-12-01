@@ -107,11 +107,12 @@ def push_branch(repo: Path, branch: str, remote: str = "origin") -> None:
     if local.returncode != 0:
         raise BundleRejectedError("result branch is not available")
     local_sha = local.stdout.strip()
-    refs_before = _ref_list(repo)
+    refs_before = _ref_map(repo)
     url = _remote_url(repo, remote)
     pushed = _git(repo, "push", "--no-tags", url, f"{full}:{full}")
+    _drop_push_bookkeeping(repo, branch, refs_before)
     if pushed.returncode != 0:
-        if _ref_list(repo) != refs_before or _git_out(repo, "rev-parse", "HEAD") != head_before:
+        if _ref_map(repo) != refs_before or _git_out(repo, "rev-parse", "HEAD") != head_before:
             raise BundleRejectedError("refusing to rewrite local refs after a rejected push")
         detail = (pushed.stderr or pushed.stdout or "").lower()
         rejected = (
@@ -132,7 +133,7 @@ def push_branch(repo: Path, branch: str, remote: str = "origin") -> None:
         raise BundleRejectedError("refusing to move the current HEAD")
     if _git_out(repo, "rev-parse", "--verify", full) != local_sha:
         raise BundleRejectedError("refusing to rewrite the local result branch")
-    if _ref_list(repo) != refs_before:
+    if _ref_map(repo) != refs_before:
         raise BundleRejectedError("refusing to rewrite local refs other than the result branch")
 
 
@@ -160,11 +161,31 @@ def _ls_remote(repo: Path, url: str, full: str) -> str:
     return lines[0].split()[0]
 
 
-def _ref_list(repo: Path) -> str:
+def _ref_map(repo: Path) -> dict[str, str]:
     listed = _git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
     if listed.returncode != 0:
         raise BundleRejectedError("could not read local refs")
-    return listed.stdout
+    refs: dict[str, str] = {}
+    for line in listed.stdout.splitlines():
+        name, _, sha = line.rpartition(" ")
+        if name and sha:
+            refs[name] = sha
+    return refs
+
+
+def _drop_push_bookkeeping(repo: Path, branch: str, before: dict[str, str]) -> None:
+    """Remove remote-tracking refs a URL push may add. Leave every other ref untouched."""
+    after = _ref_map(repo)
+    for name, sha in after.items():
+        if name in before and before[name] == sha:
+            continue
+        if name.startswith("refs/remotes/") and name.endswith(f"/{branch}"):
+            _git(repo, "update-ref", "-d", name)
+            continue
+        if name not in before:
+            _git(repo, "update-ref", "-d", name)
+        else:
+            _git(repo, "update-ref", name, before[name])
 
 
 def _require_branch(branch: str) -> None:
