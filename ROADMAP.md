@@ -126,12 +126,26 @@ M3–M11 的行为保留：重启只回收本安装标识下的容器；CLI 仍�
 
 未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明。
 
+## M13
+
+终态是 `failed` 或 `interrupted`（含发布被拒后记成 failed）时，如果任务结果里已经有 `result_branch`，并且这条分支就在该任务自己的 intake 副本上，先按 completed 的同一套规则把 bundle 写到任务库旁边的 `results/<task-id>.bundle`，成功后再删这份 intake。Compose 下仍是 `/var/lib/agentforge/results/`。导出或保存失败则留下这份 intake。没有记下 `result_branch`，或记下的名字在 intake 上并不存在时，不写 bundle，只删这份 intake。不会因为 `published_branch_name()` 的期望名去导出或编造分支。缺密钥的 PGE 失败仍然没有 bundle，`GET /bundle` 仍是 404。
+
+状态保持 `failed` / `interrupted`。不改成 completed，不改 `acceptance` / `final_verdict`，也不把这条分支当成验收通过。中断错误里“该分支不是已接受的结果”仍然成立。
+
+`GET /api/v1/tasks/{id}/bundle` 对已经存了 bundle 的 failed/interrupted 任务返回同一份只含 `refs/heads/agentforge/<task-id>` 的 bundle；没有 bundle 时仍 404。鉴权与 completed 相同。API 容器重建后，同一 `GET` 的正文不变。
+
+普通跑任务仍只在 `status == completed` 时自动把分支写进开发者仓库。`--import-task` 可以给“已有 `result_branch` 且 bundle 可取”的 failed/interrupted 任务写入该引用：不 checkout，不改工作树，不移动 HEAD。成功写入后，打印的 summary 仍是原来的 failed/interrupted 状态和错误，进程以非 0 退出。`--push` 仍只在 summary status 为 completed 时推送。
+
+M7–M12 保留：执行端镜像钉仍跨重启持久化；completed 的 bundle 路径和重建后可取行为不变；终态仍只删自己的 intake；API 不持有 Docker socket；Compose 不挂 `$HOME`；`--push` 默认关，不 force-push，不 checkout。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
 - 确定性路径是演示。`completed` 只表示分支写完，不表示 PGE 验收通过。
 - 发布用跨进程文件锁。锁在临时目录，按仓库路径分开。
-- 进程在 `git commit` 之后、结果写成 completed 之前退出时，任务是 `interrupted`。分支名会出现在错误说明里，不能当成成功。
+- 进程在 `git commit` 之后、结果写成 completed 之前退出时，任务是 `interrupted`。如果 `result_branch` 已经记下，并且这条分支还在该任务自己的 intake 上，bundle 会留在任务库旁边，重建后仍能导出；状态仍是 `interrupted`，不能当成成功。错误说明里的期望分支名，若没有写进 `result_branch`，不会被导出。
 - `executor` 持有 Docker socket。`api` 不挂 socket、不以 root 运行、镜像里没有 docker CLI。沙箱容器不挂 socket、不带宿主环境、无网络。执行端被攻破仍然等于宿主 Docker 权限；容器逃逸不在这条边界里被证明不可能。
 - 沙箱钉是执行端卷上的本地 image ID，不是 registry digest。普通重启不会跟着 `SANDBOX_IMAGE` 标签走。有意重建镜像后要按 `docs/sandbox.md` 显式刷新，否则仍用旧 ID；旧 ID 被删掉时运行失败，不会悄悄改用新标签。
 - 没有配置 `DEEPSEEK_API_KEY`。真实模型 smoke 未跑。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。

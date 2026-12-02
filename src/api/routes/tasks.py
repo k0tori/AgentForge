@@ -290,11 +290,18 @@ async def get_task(task_id: uuid.UUID) -> TaskStatusResponse:
 
 @router.get("/{task_id}/bundle")
 async def get_task_bundle(task_id: uuid.UUID) -> Response:
-    """Return the completed task's result branch as a git bundle."""
+    """Return one recorded result branch as a git bundle.
+
+    Completed, failed, and interrupted tasks all use this route. The branch must
+    already be stored as ``result_branch`` and must be this task's own
+    ``agentforge/<task-id>`` ref. A failure that never recorded a branch stays 404.
+    The response does not change the task status.
+    """
     task = task_manager.get_task(task_id)
     expected = published_branch_name(str(task_id))
     recorded = ""
-    if task is not None and task.status == TaskStatus.COMPLETED and isinstance(task.result, dict):
+    exportable = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
+    if task is not None and task.status in exportable and isinstance(task.result, dict):
         recorded = str(task.result.get("result_branch") or "")
     if task is None or recorded != expected:
         raise HTTPException(status_code=404, detail="result branch is not available")

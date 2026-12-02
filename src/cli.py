@@ -39,7 +39,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentforge")
     parser.add_argument("request", nargs="?", default="", help="What the agent should change")
     parser.add_argument("--codebase", default="", help="Host git repository that already has HEAD")
-    parser.add_argument("--import-task", default="", help="Import one completed task branch into --codebase")
+    parser.add_argument(
+        "--import-task",
+        default="",
+        help="Write one stored result branch into --codebase. Does not check it out.",
+    )
     parser.add_argument("--api-url", default=os.environ.get("AGENTFORGE_API_URL", "http://127.0.0.1:8000"))
     parser.add_argument("--api-key", default=None, help="X-API-Key. Defaults to API_KEY, then the local compose key")
     parser.add_argument("--executor", choices=("deterministic", "pge"), default="deterministic")
@@ -105,6 +109,8 @@ def execute(argv: list[str] | None = None) -> dict:
         body = _request("GET", f"{base}/api/v1/tasks/{task_id}", key, None, None)
         if body.get("status") in {"completed", "failed", "interrupted"}:
             summary = _summary(body)
+            # Only a completed run is written into the developer repository.
+            # Failed and interrupted branches stay on the API until --import-task.
             if summary.get("status") == "completed" and summary.get("result_branch"):
                 _import_branch(Path(args.codebase), base, key, task_id, summary, args.push, args.remote)
             return summary
@@ -118,7 +124,8 @@ def _import_existing(args: argparse.Namespace, key: str, base: str) -> dict:
     task_id = args.import_task.strip()
     body = _request("GET", f"{base}/api/v1/tasks/{task_id}", key, None, None)
     summary = _summary(body)
-    if summary.get("status") != "completed" or not summary.get("result_branch"):
+    status = summary.get("status")
+    if status not in {"completed", "failed", "interrupted"} or not summary.get("result_branch"):
         raise _failed("result_branch_missing", "the task has no result branch to import", task_id=task_id)
     _import_branch(Path(args.codebase), base, key, task_id, summary, args.push, args.remote)
     return summary

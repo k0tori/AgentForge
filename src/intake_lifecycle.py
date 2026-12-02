@@ -1,11 +1,18 @@
-"""Drop a finished task's intake copy without dropping its result branch.
+"""Drop a finished task's intake copy without dropping a recorded result branch.
 
-Completed tasks keep a git bundle beside the task database, at
-``<directory of the database>/results/<task-id>.bundle``. The local default
-database is ``.agentforge/tasks.sqlite``, so those files stay in
+Tasks that already have a result branch keep a git bundle beside the task
+database, at ``<directory of the database>/results/<task-id>.bundle``. The local
+default database is ``.agentforge/tasks.sqlite``, so those files stay in
 ``.agentforge/results``. Compose puts the database on the task volume, and the
-bundle goes with it. Failed and interrupted tasks only remove their own intake
-token. Anything that is not ``<root>/.agentforge/intake/<32 hex>`` is left alone.
+bundle goes with it.
+
+``completed`` always tries to save the recorded branch before deleting the
+intake. ``failed`` and ``interrupted`` do the same only when that recorded
+branch already exists on this task's own intake copy. A missing recorded
+branch, or no ``result_branch`` at all, deletes the intake and writes nothing.
+An export or save failure leaves the intake in place. The expected name from
+``published_branch_name()`` is not used unless it was actually recorded.
+Anything that is not ``<root>/.agentforge/intake/<32 hex>`` is left alone.
 """
 from __future__ import annotations
 
@@ -15,7 +22,7 @@ import re
 import shutil
 from pathlib import Path
 
-from src.result_branch import BundleRejectedError, bundle_contains_only, export_bundle
+from src.result_branch import BundleRejectedError, bundle_contains_only, export_bundle, recorded_branch_state
 
 logger = logging.getLogger(__name__)
 
@@ -32,11 +39,23 @@ def settle_intake(
     root: Path | None = None,
     database_path: str | None = None,
 ) -> None:
-    """Release one finished task's copy. A running task is not passed here."""
+    """Release one finished task's copy. A running task is not passed here.
+
+    Saving a bundle does not change the task status. Failure and interruption
+    stay failure and interruption.
+    """
     token = locate_intake_token(codebase_path, root=root)
     if token is None:
         return
-    if status == "completed" and result_branch:
+    if result_branch and status in {"completed", "failed", "interrupted"}:
+        if status != "completed":
+            state = recorded_branch_state(token, result_branch)
+            if state == "unknown":
+                logger.warning("Keeping intake copy because the result bundle could not be saved")
+                return
+            if state != "present":
+                _remove_token(token)
+                return
         try:
             payload = export_bundle(token, result_branch)
         except BundleRejectedError:

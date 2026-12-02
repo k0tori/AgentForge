@@ -258,6 +258,39 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         before_bundle = _fetch_bundle(persisted["task_id"])
         assert _bundle_refs(before_bundle) == {f"refs/heads/{persisted['branch']}": persisted["tip"]}
 
+        # Stop the API so this one-off can own the task database. It records a
+        # branch, then a second owner marks that task interrupted and stores the
+        # bundle before the intake copy disappears. The long-running API stays
+        # stopped until that file is on the task volume.
+        residual = _record_noncompleted_bundles(project, demo_env)
+        residual_bundles: dict[str, bytes] = {}
+        residual_tasks: dict[str, dict] = {}
+        for kind, info in residual.items():
+            denied = _http_bytes(f"/api/v1/tasks/{info['task_id']}/bundle", key=None)
+            assert denied[0] == 401, denied[1][:200]
+            residual_bundles[kind] = _fetch_bundle(info["task_id"])
+            assert _bundle_refs(residual_bundles[kind]) == {f"refs/heads/{info['branch']}": info["tip"]}
+            _assert_stored_bundle(project, demo_env, info["task_id"])
+            task_status, task_raw = _http("GET", f"/api/v1/tasks/{info['task_id']}")
+            assert task_status == 200, task_raw
+            task_body = json.loads(task_raw)
+            assert task_body["status"] == info["status"]
+            assert task_body["status"] != "completed"
+            assert task_body["result"]["result_branch"] == info["branch"]
+            assert task_body["result"]["acceptance"] == info["acceptance"]
+            assert task_body["result"]["demo_completed"] is False
+            assert task_body["result"].get("final_verdict") == info["final_verdict"]
+            assert "not an accepted result" in task_body["error"]
+            assert info["branch"] in task_body["error"]
+            residual_tasks[kind] = task_body
+        intake_open = _compose(
+            project, "exec", "-T", "api",
+            "find", "/app/.agentforge/intake", "-mindepth", "1", "-maxdepth", "1",
+            env=demo_env, timeout=30,
+        )
+        assert intake_open.returncode == 0, intake_open.stderr
+        assert intake_open.stdout.strip() == ""
+
         old_api = _compose(project, "ps", "-q", "api", env=demo_env, timeout=30).stdout.strip()
         recreated = subprocess.run(
             ["docker", "compose", "-p", project, "-f", str(ROOT / "docker-compose.yml"),
@@ -292,6 +325,13 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         assert restored_bundle == before_bundle
         assert _bundle_refs(restored_bundle) == {f"refs/heads/{persisted['branch']}": persisted["tip"]}
         _assert_stored_bundle(project, demo_env, persisted["task_id"])
+        for kind, info in residual.items():
+            again_status, again_raw = _http("GET", f"/api/v1/tasks/{info['task_id']}")
+            assert again_status == 200, again_raw
+            assert json.loads(again_raw) == residual_tasks[kind]
+            again_bundle = _fetch_bundle(info["task_id"])
+            assert again_bundle == residual_bundles[kind]
+            _assert_stored_bundle(project, demo_env, info["task_id"])
         failed_bundle = _http("GET", f"/api/v1/tasks/{failed_id}/bundle")
         assert failed_bundle[0] == 404
         absent = _compose(
@@ -301,6 +341,8 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         )
         assert absent.returncode == 0, absent.stderr
         _import_restored_bundle(demo_env, persisted)
+        for kind, info in residual.items():
+            _import_noncompleted_bundle(demo_env, residual_tasks[kind], info)
         _cli_on_host_repository(project, demo_env)
     finally:
         if persisted_host is not None:
@@ -310,6 +352,256 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
              "down", "-v", "--remove-orphans"],
             capture_output=True, text=True, timeout=180, check=False, cwd=ROOT,
         )
+
+
+_NONCOMPLETED_SCRIPT = r"""
+import json
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+from src.api.task_manager import TaskManager, TaskStatus
+from src.codebase_archive import import_archive, pack_repository
+from src.harness.workspace import published_branch_name
+
+ROOT = Path("/app")
+DB = "/var/lib/agentforge/tasks.sqlite"
+GIT = [
+    "git",
+    "-c", "user.email=you@example.com",
+    "-c", "user.name=You",
+    "-c", "commit.gpgsign=false",
+]
+
+
+def run(args, cwd=None):
+    completed = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    if completed.returncode != 0:
+        sys.stderr.write(completed.stderr)
+        sys.stderr.write(completed.stdout)
+        raise SystemExit(completed.returncode)
+    return completed
+
+
+def make_repo(name):
+    repo = Path("/tmp") / name
+    if repo.exists():
+        shutil.rmtree(repo)
+    shutil.copytree(ROOT / "toy-repo", repo, ignore=shutil.ignore_patterns(".git"))
+    run(["git", "init", "-b", "main"], cwd=repo)
+    run([*GIT, "add", "-A"], cwd=repo)
+    run([*GIT, "commit", "-m", "base"], cwd=repo)
+    return repo
+
+
+def commit_on_branch(intake, branch, relative, content):
+    run(["git", "-C", str(intake), "checkout", "-b", branch])
+    target = intake / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    git = ["git", "-C", str(intake), *GIT[1:]]
+    run([*git, "add", "--", relative])
+    run([*git, "commit", "-m", "result"])
+    tip = subprocess.check_output(
+        ["git", "-C", str(intake), "rev-parse", "HEAD"], text=True,
+    ).strip()
+    run(["git", "-C", str(intake), "checkout", "main"])
+    return tip
+
+
+def assert_bundle(task_id, branch, tip):
+    path = Path("/var/lib/agentforge/results") / f"{task_id}.bundle"
+    layered = Path("/app/.agentforge/results") / f"{task_id}.bundle"
+    if not path.is_file() or layered.exists():
+        raise SystemExit(f"bundle location is wrong for {task_id}")
+    listed = subprocess.check_output(["git", "bundle", "list-heads", str(path)], text=True)
+    lines = [line.strip() for line in listed.splitlines() if line.strip()]
+    if lines != [f"{tip} refs/heads/{branch}"]:
+        raise SystemExit("bundle refs " + repr(lines))
+
+
+def describe(task, tip, relative, marker):
+    result = task.result or {}
+    return {
+        "task_id": str(task.task_id),
+        "branch": result.get("result_branch"),
+        "tip": tip,
+        "status": task.status.value,
+        "acceptance": result.get("acceptance"),
+        "final_verdict": result.get("final_verdict"),
+        "relative": relative,
+        "marker": marker,
+    }
+
+
+def main():
+    import os
+    os.chdir("/app")
+    manager = TaskManager()
+    manager.bind(DB)
+    source = make_repo("m13-source")
+    blob = pack_repository(source)
+
+    interrupted_copy = Path(import_archive(blob))
+    interrupted = manager.create_task("record then stop", str(interrupted_copy))
+    manager.update_status(interrupted.task_id, TaskStatus.RUNNING)
+    interrupted_branch = published_branch_name(str(interrupted.task_id))
+    interrupted_tip = commit_on_branch(
+        interrupted_copy,
+        interrupted_branch,
+        "src/kept_interrupt.py",
+        'def kept_interrupt() -> str:\n    return "held"\n',
+    )
+    manager.record_branch(interrupted.task_id, interrupted_branch)
+    recorded = manager.get_task(interrupted.task_id)
+    if recorded is None or recorded.status != TaskStatus.RUNNING:
+        raise SystemExit("record_branch did not leave the task running")
+    if recorded.result.get("demo_completed") is not False:
+        raise SystemExit("record_branch marked the demo completed")
+    if recorded.result.get("acceptance") != "not_run":
+        raise SystemExit("record_branch changed acceptance")
+
+    failed_copy = Path(import_archive(blob))
+    failed = manager.create_task("rejected after the branch existed", str(failed_copy))
+    manager.update_status(failed.task_id, TaskStatus.RUNNING)
+    failed_branch = published_branch_name(str(failed.task_id))
+    failed_tip = commit_on_branch(
+        failed_copy,
+        failed_branch,
+        "src/kept_failed.py",
+        'def kept_failed() -> str:\n    return "nope"\n',
+    )
+    message = f"Branch {failed_branch} was left for inspection and is not an accepted result."
+    manager.set_error(
+        failed.task_id,
+        message,
+        code="publish_rejected",
+        result={
+            "final_verdict": "FAIL",
+            "error_code": "publish_rejected",
+            "acceptance": "failed",
+            "demo_completed": False,
+            "result_branch": failed_branch,
+            "note": message,
+        },
+    )
+    rejected = manager.get_task(failed.task_id)
+    if rejected is None or rejected.status != TaskStatus.FAILED:
+        raise SystemExit("rejected task did not stay failed")
+    if rejected.result.get("final_verdict") != "FAIL":
+        raise SystemExit("rejected task was treated as accepted")
+    if failed_copy.exists():
+        raise SystemExit("failed intake was kept after the bundle was stored")
+    assert_bundle(str(failed.task_id), failed_branch, failed_tip)
+
+    manager.use_memory()
+    restarted = TaskManager()
+    count = restarted.bind(DB)
+    if count != 1:
+        raise SystemExit(f"expected one interrupted task, got {count}")
+    loaded = restarted.get_task(interrupted.task_id)
+    if loaded is None or loaded.status != TaskStatus.INTERRUPTED:
+        raise SystemExit("restart did not interrupt the recorded task")
+    if loaded.result.get("result_branch") != interrupted_branch:
+        raise SystemExit("restart dropped the recorded branch")
+    if loaded.result.get("demo_completed") is not False or loaded.result.get("acceptance") != "not_run":
+        raise SystemExit("restart changed the recorded result into a success")
+    if "not an accepted result" not in (loaded.error or "") or "did not succeed" not in (loaded.error or ""):
+        raise SystemExit(loaded.error or "missing interrupt error")
+    if interrupted_copy.exists():
+        raise SystemExit("interrupted intake was kept after the bundle was stored")
+    assert_bundle(str(interrupted.task_id), interrupted_branch, interrupted_tip)
+    restarted.use_memory()
+    checkpoint = sqlite3.connect(DB)
+    checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    checkpoint.close()
+    payload = {
+        "interrupted": describe(
+            loaded, interrupted_tip, "src/kept_interrupt.py", 'return "held"',
+        ),
+        "failed": describe(rejected, failed_tip, "src/kept_failed.py", 'return "nope"'),
+    }
+    print("M13_JSON " + json.dumps(payload), flush=True)
+
+
+main()
+"""
+
+
+def _record_noncompleted_bundles(project: str, env: dict[str, str]) -> dict[str, dict]:
+    """Persist failed and interrupted bundles, then start the API again."""
+    stopped = _compose(project, "stop", "api", env=env, timeout=90)
+    assert stopped.returncode == 0, stopped.stderr[-2000:]
+    ran = subprocess.run(
+        [
+            "docker", "compose", "-p", project, "-f", str(ROOT / "docker-compose.yml"),
+            "run", "--rm", "--no-deps", "-T", "api", "python", "-",
+        ],
+        input=_NONCOMPLETED_SCRIPT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+        cwd=ROOT,
+        env=env,
+    )
+    print("M13_SCRIPT", ran.returncode, ran.stdout[-2000:], ran.stderr[-2000:])
+    assert ran.returncode == 0, ran.stderr[-2000:] + ran.stdout[-2000:]
+    line = next(item for item in reversed(ran.stdout.splitlines()) if item.startswith("M13_JSON "))
+    started = _compose(project, "start", "api", env=env, timeout=90)
+    assert started.returncode == 0, started.stderr[-2000:]
+    _wait_health()
+    return json.loads(line.removeprefix("M13_JSON "))
+
+
+def _import_noncompleted_bundle(env: dict[str, str], task: dict, info: dict) -> None:
+    """Import a failed or interrupted bundle. The summary stays unsuccessful."""
+    host = Path(tempfile.mkdtemp(prefix="agentforge-import-open-"))
+    repo = host / "toy-copy"
+    try:
+        _init_repo(repo)
+        head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        ran = subprocess.run(
+            [
+                sys.executable, "-m", "src.cli",
+                "--import-task", str(task["task_id"]),
+                "--codebase", str(repo),
+                "--api-url", "http://127.0.0.1:8000",
+                "--api-key", KEY,
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, env=env,
+        )
+        print("CLI_OPEN", ran.returncode, ran.stdout[-800:], ran.stderr[-400:])
+        assert ran.returncode != 0, ran.stdout + ran.stderr
+        body = json.loads(ran.stdout)
+        result = task["result"]
+        assert body["status"] == task["status"]
+        assert body["status"] in {"failed", "interrupted"}
+        assert body["error"] == task["error"]
+        assert body["error_code"] == task["error_code"]
+        assert body["result_branch"] == info["branch"]
+        assert body["acceptance"] == result["acceptance"]
+        assert body["final_verdict"] == result.get("final_verdict")
+        assert body["demo_completed"] is False
+        branch = str(info["branch"])
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", f"refs/heads/{branch}"],
+            text=True,
+        ).strip() == info["tip"]
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "symbolic-ref", "HEAD"],
+            text=True,
+        ).strip() == "refs/heads/main"
+        assert subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True) == ""
+        relative = str(info["relative"])
+        assert not (repo / relative).exists()
+        shown = subprocess.check_output(["git", "-C", str(repo), "show", f"{branch}:{relative}"], text=True)
+        assert str(info["marker"]) in shown
+    finally:
+        shutil.rmtree(host, ignore_errors=True)
 
 
 def _submit_cli_result(env: dict[str, str]) -> dict[str, str]:
