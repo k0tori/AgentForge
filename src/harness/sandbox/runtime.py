@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -114,23 +115,95 @@ _MISSING_IMAGE = (
 
 
 def reset_image_pin() -> None:
-    """Forget a pin. Tests that rebuild the tag call this. The executor process does not."""
+    """Forget the in-memory pin. This does not delete the persisted pin file."""
     global _pinned_image, _pin_attempted
     _pinned_image = None
     _pin_attempted = False
 
 
-def pin_configured_image() -> str | None:
-    """Resolve SANDBOX_IMAGE once to its local image id.
+def image_pin_path(executor_id: str | None = None) -> Path:
+    """One regular file per installation id. Two ids never share a pin."""
+    from src.config import settings
+    from src.harness.sandbox.policy import checked_executor_id
 
-    Later changes to that tag are ignored. A missing image stays missing until
-    this process starts again. This does not pull.
-    """
-    global _pinned_image, _pin_attempted
+    directory = Path(settings.SANDBOX_IMAGE_PIN_DIR)
+    if not directory.is_absolute():
+        raise SandboxUnavailableError("SANDBOX_IMAGE_PIN_DIR must be an absolute path")
+    return directory / checked_executor_id(executor_id)
+
+
+def image_pin_refresh_requested() -> bool:
+    """True only when this process was started with the explicit refresh switch."""
+    from src.config import settings
+
+    return settings.SANDBOX_IMAGE_PIN_REFRESH is True
+
+
+def _read_persisted_pin(path: Path) -> tuple[str, str | None]:
+    """Return absent, invalid, or ok plus the local image id. Do not follow links."""
+    from src.harness.sandbox.policy import checked_image_digest
+
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "invalid", None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return "invalid", None
+        blob = os.read(descriptor, 257)
+    except OSError:
+        return "invalid", None
+    finally:
+        os.close(descriptor)
+    if len(blob) > 256:
+        return "invalid", None
+    try:
+        text = blob.decode("utf-8").strip()
+    except UnicodeError:
+        return "invalid", None
+    try:
+        return "ok", checked_image_digest(text)
+    except SandboxUnavailableError:
+        return "invalid", None
+
+
+def _write_persisted_pin(path: Path, image_id: str) -> None:
+    """Replace this installation's pin. A symlink is left untouched."""
+    directory = path.parent
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SandboxUnavailableError(f"Cannot create the sandbox image pin directory: {directory}") from exc
+    if directory.is_symlink() or path.is_symlink():
+        raise SandboxUnavailableError("Refusing to write the sandbox image pin through a symlink")
+    temporary = directory / f".{path.name}.tmp"
+    payload = (image_id + "\n").encode("utf-8")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    except OSError as exc:
+        raise SandboxUnavailableError(f"Cannot persist the sandbox image pin: {path}") from exc
+    try:
+        os.write(descriptor, payload)
+        os.fchmod(descriptor, 0o644)
+    except OSError as exc:
+        raise SandboxUnavailableError(f"Cannot persist the sandbox image pin: {path}") from exc
+    finally:
+        os.close(descriptor)
+    try:
+        os.replace(temporary, path)
+    except OSError as exc:
+        temporary.unlink(missing_ok=True)
+        raise SandboxUnavailableError(f"Cannot persist the sandbox image pin: {path}") from exc
+
+
+def _resolve_and_persist(path: Path) -> str | None:
+    """Inspect the current tag once and store its local image id. This does not pull."""
+    global _pinned_image
     from src.harness.sandbox.policy import checked_image_digest, checked_sandbox_tag
 
-    _pin_attempted = True
-    _pinned_image = None
     tag = checked_sandbox_tag()
     if not local_docker_ready() or not local_image_present(tag):
         logger.info("Sandbox image is not present locally; it was not pulled")
@@ -144,10 +217,50 @@ def pin_configured_image() -> str | None:
     )
     image_id = (probe.stdout or "").strip()
     if probe.returncode != 0:
+        logger.info("Sandbox image is not present locally; it was not pulled")
         return None
-    _pinned_image = checked_image_digest(image_id)
+    pinned = checked_image_digest(image_id)
+    logger.info("Resolved sandbox image tag %s", pinned[:19])
+    _write_persisted_pin(path, pinned)
+    _pinned_image = pinned
     logger.info("Pinned sandbox image %s", _pinned_image[:19])
     return _pinned_image
+
+
+def pin_configured_image() -> str | None:
+    """Use the persisted local image id, or create it when this installation has none.
+
+    A new process reads the pin file. It does not inspect SANDBOX_IMAGE while
+    that id is still local, even if the tag now points somewhere else. Delete
+    the file, or set SANDBOX_IMAGE_PIN_REFRESH, to adopt a new id on purpose.
+    A missing id fails closed. This does not pull.
+    """
+    global _pinned_image, _pin_attempted
+
+    _pin_attempted = True
+    _pinned_image = None
+    path = image_pin_path()
+    if image_pin_refresh_requested():
+        logger.info("Refreshing persisted sandbox image pin from the current tag")
+        return _resolve_and_persist(path)
+    state, stored = _read_persisted_pin(path)
+    if state == "invalid":
+        logger.info(
+            "Persisted sandbox image pin is unusable; the current tag was not resolved and it was not pulled"
+        )
+        return None
+    if state == "ok" and stored is not None:
+        if local_image_present(stored):
+            _pinned_image = stored
+            logger.info("Reusing persisted sandbox image %s", _pinned_image[:19])
+            return _pinned_image
+        logger.info(
+            "Persisted sandbox image %s is not present locally; "
+            "the current tag was not resolved and it was not pulled",
+            stored[:19],
+        )
+        return None
+    return _resolve_and_persist(path)
 
 
 def image_is_pinned() -> bool:

@@ -59,11 +59,18 @@ services:
       SANDBOX_RUN_UID: "10002"
       SANDBOX_RUN_GID: "10002"
       SANDBOX_IMAGE: agentforge-sandbox:latest
+      # Pin files live here, one per SANDBOX_EXECUTOR_ID. Do not set
+      # SANDBOX_IMAGE_PIN_REFRESH on this service: a normal restart must not
+      # resolve the tag again. See docs/sandbox.md.
+      SANDBOX_IMAGE_PIN_DIR: /var/lib/agentforge/image-pins
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Same absolute path in the container and on the host. dockerd opens the host path.
       - /var/lib/agentforge/workspaces:/var/lib/agentforge/workspaces
       - executor-sock:/run/agentforge
+      # Survives executor recreate. Not mounted on the API. Compose prefixes the
+      # volume with the project name, so two projects do not share a pin.
+      - executor-image-pins:/var/lib/agentforge/image-pins
     healthcheck:
       test:
         [
@@ -132,3 +139,4 @@ volumes:
   pgdata:
   agentforge-tasks:
   executor-sock:
+  executor-image-pins:
