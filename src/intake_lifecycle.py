@@ -1,4 +1,4 @@
-"""Drop a finished task's intake copy without dropping a recorded result branch.
+"""Drop a finished task's intake copy without dropping a result branch.
 
 Tasks that already have a result branch keep a git bundle beside the task
 database, at ``<directory of the database>/results/<task-id>.bundle``. The local
@@ -7,12 +7,17 @@ default database is ``.agentforge/tasks.sqlite``, so those files stay in
 bundle goes with it.
 
 ``completed`` always tries to save the recorded branch before deleting the
-intake. ``failed`` and ``interrupted`` do the same only when that recorded
-branch already exists on this task's own intake copy. A missing recorded
-branch, or no ``result_branch`` at all, deletes the intake and writes nothing.
-An export or save failure leaves the intake in place. The expected name from
-``published_branch_name()`` is not used unless it was actually recorded.
-Anything that is not ``<root>/.agentforge/intake/<32 hex>`` is left alone.
+intake. ``failed`` and ``interrupted`` do the same when that recorded branch
+already exists on this task's own intake copy. A recorded name that is not on
+the intake deletes the copy and writes nothing. ``published_branch_name()`` is
+not a substitute for that name.
+
+When ``result_branch`` is missing, a failed or interrupted task checks only
+this intake for ``refs/heads/agentforge/<task-id>``. The ref is exported and
+the caller records the name before the intake is removed. A missing ref deletes
+the intake and writes nothing. An export, save, or write-back failure leaves
+the intake in place. Names are not read out of the task error. Anything that
+is not ``<root>/.agentforge/intake/<32 hex>`` is left alone.
 """
 from __future__ import annotations
 
@@ -20,6 +25,7 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 
 from src.result_branch import BundleRejectedError, bundle_contains_only, export_bundle, recorded_branch_state
@@ -38,11 +44,14 @@ def settle_intake(
     result_branch: str | None,
     root: Path | None = None,
     database_path: str | None = None,
+    record_result_branch: Callable[[str], bool] | None = None,
 ) -> None:
     """Release one finished task's copy. A running task is not passed here.
 
     Saving a bundle does not change the task status. Failure and interruption
-    stay failure and interruption.
+    stay failure and interruption. ``record_result_branch`` runs only after the
+    unrecorded ref has been stored, and only for a failed or interrupted task
+    that had no branch name yet.
     """
     token = locate_intake_token(codebase_path, root=root)
     if token is None:
@@ -64,7 +73,55 @@ def settle_intake(
         if not _store_bundle(task_id, payload, database_path=database_path):
             logger.warning("Keeping intake copy because the result bundle could not be saved")
             return
+    elif status in {"failed", "interrupted"} and not _recover_unrecorded_branch(
+        token,
+        task_id,
+        database_path=database_path,
+        record_result_branch=record_result_branch,
+    ):
+        return
     _remove_token(token)
+
+
+def _recover_unrecorded_branch(
+    token: Path,
+    task_id: str,
+    *,
+    database_path: str | None,
+    record_result_branch: Callable[[str], bool] | None,
+) -> bool:
+    """Store ``refs/heads/agentforge/<task-id>`` when no name was recorded.
+
+    Returns True when the intake copy should be deleted. False leaves it in
+    place. This looks only at ``token``. It does not read an error string and
+    does not invent a ref that is not already there.
+    """
+    from src.harness.workspace import published_branch_name
+
+    expected = published_branch_name(task_id)
+    state = recorded_branch_state(token, expected)
+    if state == "unknown":
+        logger.warning("Keeping intake copy because the result bundle could not be saved")
+        return False
+    if state != "present":
+        return True
+    try:
+        payload = export_bundle(token, expected)
+    except BundleRejectedError:
+        logger.warning("Keeping intake copy because the result bundle could not be saved")
+        return False
+    if not _store_bundle(task_id, payload, database_path=database_path):
+        logger.warning("Keeping intake copy because the result bundle could not be saved")
+        return False
+    try:
+        recorded = record_result_branch(expected) if record_result_branch is not None else False
+    except Exception:
+        logger.warning("Keeping intake copy because the result branch could not be recorded")
+        return False
+    if recorded is not True:
+        logger.warning("Keeping intake copy because the result branch could not be recorded")
+        return False
+    return True
 
 
 def load_task_bundle(

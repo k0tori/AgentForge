@@ -277,11 +277,15 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
             assert task_body["status"] == info["status"]
             assert task_body["status"] != "completed"
             assert task_body["result"]["result_branch"] == info["branch"]
-            assert task_body["result"]["acceptance"] == info["acceptance"]
-            assert task_body["result"]["demo_completed"] is False
+            assert task_body["result"].get("acceptance") == info["acceptance"]
+            assert task_body["result"].get("demo_completed") is not True
+            assert task_body["result"].get("demo_completed") == info["demo_completed"]
             assert task_body["result"].get("final_verdict") == info["final_verdict"]
             assert "not an accepted result" in task_body["error"]
-            assert info["branch"] in task_body["error"]
+            if info["names_branch"]:
+                assert info["branch"] in task_body["error"]
+            else:
+                assert info["branch"] not in task_body["error"]
             residual_tasks[kind] = task_body
         intake_open = _compose(
             project, "exec", "-T", "api",
@@ -424,13 +428,16 @@ def assert_bundle(task_id, branch, tip):
 
 def describe(task, tip, relative, marker):
     result = task.result or {}
+    branch = result.get("result_branch")
     return {
         "task_id": str(task.task_id),
-        "branch": result.get("result_branch"),
+        "branch": branch,
         "tip": tip,
         "status": task.status.value,
         "acceptance": result.get("acceptance"),
         "final_verdict": result.get("final_verdict"),
+        "demo_completed": result.get("demo_completed"),
+        "names_branch": bool(branch) and branch in (task.error or ""),
         "relative": relative,
         "marker": marker,
     }
@@ -496,11 +503,65 @@ def main():
         raise SystemExit("failed intake was kept after the bundle was stored")
     assert_bundle(str(failed.task_id), failed_branch, failed_tip)
 
+    open_copy = Path(import_archive(blob))
+    opened = manager.create_task("branch written before the name was stored", str(open_copy))
+    manager.update_status(opened.task_id, TaskStatus.RUNNING)
+    opened_branch = published_branch_name(str(opened.task_id))
+    opened_tip = commit_on_branch(
+        open_copy,
+        opened_branch,
+        "src/kept_open.py",
+        'def kept_open() -> str:\n    return "open"\n',
+    )
+    if (manager.get_task(opened.task_id).result or {}).get("result_branch"):
+        raise SystemExit("unrecorded task already had a result branch")
+
+    quiet_copy = Path(import_archive(blob))
+    quiet = manager.create_task("failed before the name was stored", str(quiet_copy))
+    manager.update_status(quiet.task_id, TaskStatus.RUNNING)
+    quiet_branch = published_branch_name(str(quiet.task_id))
+    quiet_tip = commit_on_branch(
+        quiet_copy,
+        quiet_branch,
+        "src/kept_quiet.py",
+        'def kept_quiet() -> str:\n    return "quiet"\n',
+    )
+    decoy = "agentforge/mentioned-only-in-the-error"
+    quiet_message = f"Branch {decoy} was left for inspection and is not an accepted result."
+    manager.set_error(
+        quiet.task_id,
+        quiet_message,
+        code="publish_rejected",
+        result={
+            "final_verdict": "FAIL",
+            "error_code": "publish_rejected",
+            "acceptance": "failed",
+            "demo_completed": False,
+            "note": quiet_message,
+        },
+    )
+    quiet_loaded = manager.get_task(quiet.task_id)
+    if quiet_loaded is None or quiet_loaded.status != TaskStatus.FAILED:
+        raise SystemExit("unrecorded failure did not stay failed")
+    if quiet_loaded.result.get("result_branch") != quiet_branch:
+        raise SystemExit("unrecorded failure did not record the intake ref")
+    if quiet_loaded.result.get("result_branch") == decoy or decoy in (quiet_loaded.result.get("result_branch") or ""):
+        raise SystemExit("unrecorded failure copied a branch name out of the error")
+    if quiet_loaded.result.get("acceptance") != "failed" or quiet_loaded.result.get("final_verdict") != "FAIL":
+        raise SystemExit("unrecorded failure changed the verdict")
+    if quiet_loaded.result.get("demo_completed") is not False:
+        raise SystemExit("unrecorded failure became a completed demo")
+    if quiet_loaded.error != quiet_message or quiet_loaded.error_code != "publish_rejected":
+        raise SystemExit("unrecorded failure rewrote the error")
+    if quiet_copy.exists():
+        raise SystemExit("unrecorded failure kept its intake")
+    assert_bundle(str(quiet.task_id), quiet_branch, quiet_tip)
+
     manager.use_memory()
     restarted = TaskManager()
     count = restarted.bind(DB)
-    if count != 1:
-        raise SystemExit(f"expected one interrupted task, got {count}")
+    if count != 2:
+        raise SystemExit(f"expected two interrupted tasks, got {count}")
     loaded = restarted.get_task(interrupted.task_id)
     if loaded is None or loaded.status != TaskStatus.INTERRUPTED:
         raise SystemExit("restart did not interrupt the recorded task")
@@ -513,6 +574,21 @@ def main():
     if interrupted_copy.exists():
         raise SystemExit("interrupted intake was kept after the bundle was stored")
     assert_bundle(str(interrupted.task_id), interrupted_branch, interrupted_tip)
+    opened_loaded = restarted.get_task(opened.task_id)
+    if opened_loaded is None or opened_loaded.status != TaskStatus.INTERRUPTED:
+        raise SystemExit("restart did not interrupt the unrecorded task")
+    if (opened_loaded.result or {}).get("result_branch") != opened_branch:
+        raise SystemExit("restart did not record the branch that was already on the intake")
+    if opened_loaded.result.get("demo_completed") is not None or opened_loaded.result.get("acceptance") is not None:
+        raise SystemExit("restart invented acceptance for the unrecorded task")
+    if opened_loaded.result.get("final_verdict") is not None:
+        raise SystemExit("restart invented a verdict for the unrecorded task")
+    opened_error = opened_loaded.error or ""
+    if "did not succeed" not in opened_error or "not an accepted result" not in opened_error:
+        raise SystemExit(opened_error or "missing interrupt error")
+    if open_copy.exists():
+        raise SystemExit("unrecorded intake was kept after the bundle was stored")
+    assert_bundle(str(opened.task_id), opened_branch, opened_tip)
     restarted.use_memory()
     checkpoint = sqlite3.connect(DB)
     checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -522,6 +598,10 @@ def main():
             loaded, interrupted_tip, "src/kept_interrupt.py", 'return "held"',
         ),
         "failed": describe(rejected, failed_tip, "src/kept_failed.py", 'return "nope"'),
+        "recovered_interrupted": describe(
+            opened_loaded, opened_tip, "src/kept_open.py", 'return "open"',
+        ),
+        "recovered_failed": describe(quiet_loaded, quiet_tip, "src/kept_quiet.py", 'return "quiet"'),
     }
     print("M13_JSON " + json.dumps(payload), flush=True)
 
@@ -582,9 +662,10 @@ def _import_noncompleted_bundle(env: dict[str, str], task: dict, info: dict) -> 
         assert body["error"] == task["error"]
         assert body["error_code"] == task["error_code"]
         assert body["result_branch"] == info["branch"]
-        assert body["acceptance"] == result["acceptance"]
+        assert body["acceptance"] == result.get("acceptance")
         assert body["final_verdict"] == result.get("final_verdict")
-        assert body["demo_completed"] is False
+        assert body["demo_completed"] is not True
+        assert body["demo_completed"] == result.get("demo_completed")
         branch = str(info["branch"])
         assert subprocess.check_output(
             ["git", "-C", str(repo), "rev-parse", f"refs/heads/{branch}"],
