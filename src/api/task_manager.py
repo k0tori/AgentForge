@@ -142,7 +142,8 @@ class TaskManager:
             if task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
                 continue
             expected = published_branch_name(str(task.task_id))
-            recorded = (task.result or {}).get("result_branch") or expected
+            recorded_name = str((task.result or {}).get("result_branch") or "").strip()
+            recorded = recorded_name or expected
             task.status = TaskStatus.INTERRUPTED
             task.error = (
                 "Process restarted while this task was in progress. "
@@ -348,16 +349,66 @@ class TaskManager:
     def _settle_intake(self, task: TaskState) -> None:
         from src.intake_lifecycle import settle_intake
 
-        branch = ""
+        raw = ""
         if isinstance(task.result, dict):
-            branch = str(task.result.get("result_branch") or "")
+            raw = str(task.result.get("result_branch") or "")
         settle_intake(
             task_id=str(task.task_id),
             status=task.status.value,
             codebase_path=task.codebase_path,
-            result_branch=branch or None,
+            result_branch=raw if raw.strip() else None,
             database_path=self.database_path or "",
+            record_result_branch=lambda branch: self._record_recovered_branch(task, branch),
         )
+
+    def _record_recovered_branch(self, task: TaskState, branch: str) -> bool:
+        """Write one intake ref onto a failed or interrupted result.
+
+        Status, acceptance, final verdict, error, and error code stay as they
+        are. ``demo_completed`` is not changed.
+        """
+        from src.harness.workspace import published_branch_name
+
+        if task.status not in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+            return False
+        if branch != published_branch_name(str(task.task_id)):
+            return False
+        previous = None if task.result is None else dict(task.result)
+        if previous and str(previous.get("result_branch") or "").strip():
+            return False
+        payload = dict(previous or {})
+        payload["result_branch"] = branch
+        task.result = payload
+        try:
+            self._persist(task)
+        except Exception:
+            logger.warning("Could not record the recovered result branch")
+            task.result = previous
+            return False
+        if not self._recovered_branch_landed(task, branch, previous):
+            task.result = previous
+            try:
+                self._persist(task)
+            except Exception:
+                logger.warning("Could not restore the task result after a failed branch write")
+            return False
+        return True
+
+    def _recovered_branch_landed(self, task: TaskState, branch: str, previous: dict[str, Any] | None) -> bool:
+        if self._store is None:
+            return True
+        fresh = self._store.get(str(task.task_id))
+        if fresh is None or fresh.status != task.status:
+            return False
+        if fresh.error != task.error or fresh.error_code != task.error_code:
+            return False
+        if not isinstance(fresh.result, dict) or fresh.result.get("result_branch") != branch:
+            return False
+        before = previous or {}
+        for key in ("acceptance", "final_verdict", "demo_completed"):
+            if fresh.result.get(key) != before.get(key):
+                return False
+        return True
 
     async def emit_event(self, task_id: uuid.UUID, event: TaskEvent) -> None:
         """Emit an SSE event for a task."""

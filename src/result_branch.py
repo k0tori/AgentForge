@@ -27,6 +27,25 @@ class ResultBranchPushRejectedError(BundleRejectedError):
     """The remote ref exists and cannot fast-forward to this result."""
 
 
+def recorded_branch_state(repo: Path, branch: str) -> str:
+    """Whether ``refs/heads/<branch>`` is already in ``repo``.
+
+    Returns ``present``, ``absent``, or ``unknown``. This does not create a ref
+    and does not substitute another name.
+    """
+    try:
+        _require_branch(branch)
+        _require_repo(repo)
+        completed = _git(repo, "rev-parse", "--verify", f"refs/heads/{branch}")
+    except (BundleRejectedError, OSError, subprocess.SubprocessError):
+        return "unknown"
+    if completed.returncode == 0 and completed.stdout.strip():
+        return "present"
+    if completed.returncode != 0:
+        return "absent"
+    return "unknown"
+
+
 def bundle_contains_only(payload: bytes, branch: str) -> bool:
     """True when the bundle advertises exactly one branch ref."""
     try:

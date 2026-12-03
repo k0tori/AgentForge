@@ -55,7 +55,7 @@ agentforge "Add a ping helper without a model" \
   --change-file /tmp/ping.py
 ```
 
-`agentforge` 是上面这个 API 的客户端。它只读取你点名的那个仓库，打包后用 `X-API-Key` 上传。API 把副本放在自己的 `.agentforge/intake/<token>/` 下面再跑任务。任务进入终态后，只删这一份 token。已完成任务的结果分支会先存成 bundle，写在任务库旁边：本地默认是 `.agentforge/results/<task-id>.bundle`，Compose 里是 `/var/lib/agentforge/results/<task-id>.bundle`，和 `tasks.sqlite` 同一个卷。所以 `--import-task` 和 `GET /api/v1/tasks/<id>/bundle` 在副本删掉之后，以及 API 容器重建之后，仍然拿到同一条分支。失败或中断的任务也会删掉自己的副本，但不留下结果 bundle。Compose 不会把 `$HOME` 或整个宿主家目录挂进 API。API 仍然没有 Docker socket，CLI 也不会把 socket 交回去。
+`agentforge` 是上面这个 API 的客户端。它只读取你点名的那个仓库，打包后用 `X-API-Key` 上传。API 把副本放在自己的 `.agentforge/intake/<token>/` 下面再跑任务。任务进入终态后，只删这一份 token。结果分支会先存成 bundle，写在任务库旁边：本地默认是 `.agentforge/results/<task-id>.bundle`，Compose 里是 `/var/lib/agentforge/results/<task-id>.bundle`，和 `tasks.sqlite` 同一个卷。已完成任务一直如此。失败或中断的任务如果已经记下 `result_branch`，并且这条分支就在该任务自己的 intake 上，也按同样的规则先存 bundle 再删副本。记下的名字并不存在时，不用期望名顶替，不存 bundle，只删这份 intake。只有 `result_branch` 缺失或为空时，才看这份 intake 上是否已经有 `refs/heads/agentforge/<task-id>`。引用在，就导出这一条并补记 `result_branch`，状态仍是 `failed` 或 `interrupted`；引用不在，就不存 bundle，也不补记。不会从错误说明里编造分支名，也不扫别的 token。这样一份 bundle 仍然不是验收通过。所以 `--import-task` 和 `GET /api/v1/tasks/<id>/bundle` 在副本删掉之后，以及 API 容器重建之后，仍然拿到已经存下来的那一条分支；没有 bundle 时 `GET` 是 404。普通跑任务只在 `completed` 时把分支自动写进你的仓库。`--import-task` 也可以写入失败或中断任务的这份引用，但不 checkout，不改工作树，不移动 HEAD，命令仍以非 0 退出，summary 里的状态和错误保持原样。`--push` 只在 `completed` 时推送。Compose 不会把 `$HOME` 或整个宿主家目录挂进 API。API 仍然没有 Docker socket，CLI 也不会把 socket 交回去。
 
 没带密钥、密钥错了，或者 API 没起来，命令以非 0 退出，输出里的 `status` 是 `failed`。空的 `API_KEY` 不会改走本进程。默认 `--executor` 是 `deterministic`。服务器上的 `DETERMINISTIC_EXECUTOR` 仍然默认关闭，所以上面那条带 `DETERMINISTIC_EXECUTOR=1` 的 compose 命令才打得开演示。这条演示不需要 `DEEPSEEK_API_KEY`。
 
@@ -93,6 +93,6 @@ git -C /tmp/toy-copy show <result_branch>:src/ping.py
 
 还没创建提交或分支时，拒绝会说明没有 commit、也没有新分支。如果临时分支已经写出来之后才失败，错误会写出这条分支的名字，并说明它留着复查、不是验收结果。
 
-持有写锁的进程退出后，再启动的进程仍能查到已完成结果。退出时还在 `pending` 或 `running` 的任务会变成 `interrupted`。如果 git 分支已经写出来、数据库还没记成 completed，状态也是 `interrupted`，`demo_completed` 不会变成 true，这条分支不能当成验收通过。另一个还活着的进程不会被这次启动收成 interrupted。
+持有写锁的进程退出后，再启动的进程仍能查到已完成结果。退出时还在 `pending` 或 `running` 的任务会变成 `interrupted`。如果 git 分支已经写出来、数据库还没记成 completed，状态也是 `interrupted`，`demo_completed` 不会变成 true，这条分支不能当成验收通过。若当时已经把分支名写进 `result_branch`，并且分支还在该任务自己的 intake 上，重建后 `GET /bundle` 仍能导出这一份，`--import-task` 可以把它写进另一个仓库的引用，但不会把它收成 completed。若当时还没写下 `result_branch`，但这份 intake 上已经有 `refs/heads/agentforge/<task-id>`，结算会导出这一条并补记 `result_branch`，状态仍是 `interrupted`，不能当成验收通过。只出现在错误说明里、intake 上并没有这条引用的名字不会被导出，也不会被写进 `result_branch`。另一个还活着的进程不会被这次启动收成 interrupted。
 
 真实模型任务不要设置 `executor`（默认 `pge`）。它需要已有的 `DEEPSEEK_API_KEY`，以及 compose 里的执行端和本地沙箱镜像。当前环境没有这份密钥，所以模型质量仍是未验证项。API 容器不挂 Docker socket，也不带 docker CLI；只有执行端持有 socket。沙箱容器本身不挂 socket。
