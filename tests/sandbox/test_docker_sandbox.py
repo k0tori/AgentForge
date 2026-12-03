@@ -16,11 +16,13 @@ pytestmark = [pytest.mark.sandbox, pytest.mark.integration]
 
 
 @pytest.fixture(autouse=True)
-def _executor_instance(monkeypatch):
+def _executor_instance(monkeypatch, tmp_path: Path):
     from src.harness.sandbox.runtime import reset_image_pin
 
     reset_image_pin()
     monkeypatch.setattr("src.config.settings.SANDBOX_EXECUTOR_ID", "docker-sandbox-test")
+    monkeypatch.setattr("src.config.settings.SANDBOX_IMAGE_PIN_DIR", str(tmp_path / "image-pins"))
+    monkeypatch.setattr("src.config.settings.SANDBOX_IMAGE_PIN_REFRESH", False)
 
 IMAGE = "agentforge-sandbox:latest"
 

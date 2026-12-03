@@ -212,7 +212,7 @@ docker compose up -d postgres redis
 - **PostgreSQL**（pgvector 扩展）— 端口 5432
 - **Redis** — 端口 6379
 
-不带服务名的 `docker compose up -d --build` 会构建并启动 `sandbox`、`executor`、`api-init` 和 `api`。`sandbox` 只是把镜像留在本地的一次性服务，不挂 Docker socket，也不常驻。`executor` 单独持有 Docker socket；`api` 以 uid 10002 运行，不挂 socket。任务库在卷 `agentforge-tasks` 的 `/var/lib/agentforge/tasks.sqlite`，重建容器不会丢掉任务记录。共享工作区是宿主路径 `/var/lib/agentforge/workspaces`，容器内外使用同一绝对路径。只启动数据库时：
+不带服务名的 `docker compose up -d --build` 会构建并启动 `sandbox`、`executor`、`api-init` 和 `api`。`sandbox` 只是把镜像留在本地的一次性服务，不挂 Docker socket，也不常驻。`executor` 单独持有 Docker socket；`api` 以 uid 10002 运行，不挂 socket。任务库在卷 `agentforge-tasks` 的 `/var/lib/agentforge/tasks.sqlite`，重建容器不会丢掉任务记录。共享工作区是宿主路径 `/var/lib/agentforge/workspaces`，容器内外使用同一绝对路径。执行端把当时解析到的本地 image ID 记在卷 `executor-image-pins`。之后普通重启和 `up -d` 不会因为标签变了就换沙箱镜像。重建镜像后要使用新的 ID，按 `docs/sandbox.md` 删除钉文件，或只对一次进程设置 `SANDBOX_IMAGE_PIN_REFRESH=1`。只启动数据库时：
 
 ```bash
 docker compose up -d postgres redis

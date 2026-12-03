@@ -114,6 +114,18 @@ PR #6，head `72f2f7d09aa63e87dac5ceb5a2dd9a593a8888fa`。`API_KEY` 缺失或为
 
 未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树。
 
+## M12
+
+执行端把本地沙箱 image ID 的钉写进自己的卷 `executor-image-pins`，路径是 `/var/lib/agentforge/image-pins/<SANDBOX_EXECUTOR_ID>`。进程重启和容器重建后仍读这个钉。已有有效钉、且该 ID 还在本地时，不再 `docker image inspect` 当前 `SANDBOX_IMAGE` 标签，即使标签已经指向别的本地镜像。没有钉的第一次启动才解析当前标签并写入。钉上的 ID 不在本地，或钉文件不可用时，走 `image_missing` / `sandbox_image_missing`，不拉取，不在宿主执行，也不改用当前标签。`docker run` 仍使用这个本地 ID 和 `--pull never`。这不是 registry digest，也不向外部仓库推镜像。
+
+这个卷只挂在执行端上，不挂到 API，也不是任务库卷。Compose 不挂 `$HOME`。卷名带 Compose 项目前缀，钉文件再按 `SANDBOX_EXECUTOR_ID` 分开，两个 Compose 项目不能共用一个钉。API 仍不持有 Docker socket。
+
+显式刷新才改用新的本地 ID：删掉该标识的钉文件后重启执行端，或只对一次进程设置 `SANDBOX_IMAGE_PIN_REFRESH=1`。不要把这个变量写进 Compose 服务环境。普通重启和普通 `up -d` 不刷新。刷新时如果当前标签不在本地，旧钉保持原样。
+
+M3–M11 的行为保留：重启只回收本安装标识下的容器；CLI 仍是 HTTP 客户端，`--push` 默认关，不 force-push，不 checkout，不改开发者 HEAD 或工作树；intake 终态清理和结果 bundle 持久化不变。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
@@ -121,4 +133,5 @@ PR #6，head `72f2f7d09aa63e87dac5ceb5a2dd9a593a8888fa`。`API_KEY` 缺失或为
 - 发布用跨进程文件锁。锁在临时目录，按仓库路径分开。
 - 进程在 `git commit` 之后、结果写成 completed 之前退出时，任务是 `interrupted`。分支名会出现在错误说明里，不能当成成功。
 - `executor` 持有 Docker socket。`api` 不挂 socket、不以 root 运行、镜像里没有 docker CLI。沙箱容器不挂 socket、不带宿主环境、无网络。执行端被攻破仍然等于宿主 Docker 权限；容器逃逸不在这条边界里被证明不可能。
+- 沙箱钉是执行端卷上的本地 image ID，不是 registry digest。普通重启不会跟着 `SANDBOX_IMAGE` 标签走。有意重建镜像后要按 `docs/sandbox.md` 显式刷新，否则仍用旧 ID；旧 ID 被删掉时运行失败，不会悄悄改用新标签。
 - 没有配置 `DEEPSEEK_API_KEY`。真实模型 smoke 未跑。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。

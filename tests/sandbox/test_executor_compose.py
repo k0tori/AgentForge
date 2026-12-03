@@ -445,6 +445,7 @@ def test_restart_reaps_only_this_executor_instance(stack: str):
     def start_executor(key: str, instance: str) -> None:
         roots[key].mkdir(parents=True, exist_ok=True)
         socks[key].mkdir(parents=True, exist_ok=True)
+        (base / "image-pins").mkdir(parents=True, exist_ok=True)
         started = subprocess.run(
             [
                 "docker", "run", "-d", "--name", names[f"exec_{key}"],
@@ -457,9 +458,11 @@ def test_restart_reaps_only_this_executor_instance(stack: str):
                 "-e", "SANDBOX_RUN_UID=10002",
                 "-e", "SANDBOX_RUN_GID=10002",
                 "-e", "SANDBOX_IMAGE=agentforge-sandbox:latest",
+                "-e", "SANDBOX_IMAGE_PIN_DIR=/var/lib/agentforge/image-pins",
                 "-v", "/var/run/docker.sock:/var/run/docker.sock",
                 "-v", f"{roots[key]}:{roots[key]}",
                 "-v", f"{socks[key]}:/run/agentforge",
+                "-v", f"{base / 'image-pins'}:/var/lib/agentforge/image-pins",
                 "agentforge-executor:latest",
             ],
             capture_output=True,
@@ -566,26 +569,43 @@ def test_restart_reaps_only_this_executor_instance(stack: str):
         )
 
 
-def _start_named_executor(name: str, instance: str, root: Path, sock: Path, image: str) -> None:
+def _start_named_executor(
+    name: str,
+    instance: str,
+    root: Path,
+    sock: Path,
+    image: str,
+    *,
+    pin_dir: Path | None = None,
+    refresh: bool = False,
+) -> Path:
+    """Start an executor whose pin file survives `docker rm` of this container."""
     root.mkdir(parents=True, exist_ok=True)
     sock.mkdir(parents=True, exist_ok=True)
+    pins = pin_dir if pin_dir is not None else root.parent / "image-pins"
+    pins.mkdir(parents=True, exist_ok=True)
+    refresh_env = ["-e", "SANDBOX_IMAGE_PIN_REFRESH=1"] if refresh else []
+    command = [
+        "docker", "run", "-d", "--name", name,
+        "--user", "0:0",
+        "-e", f"SANDBOX_EXECUTOR_ID={instance}",
+        "-e", "SANDBOX_EXECUTOR_SOCK=/run/agentforge/executor.sock",
+        "-e", f"SANDBOX_WORKSPACE_ROOT={root}",
+        "-e", "SANDBOX_API_UID=10002",
+        "-e", "SANDBOX_API_GID=10002",
+        "-e", "SANDBOX_RUN_UID=10002",
+        "-e", "SANDBOX_RUN_GID=10002",
+        "-e", f"SANDBOX_IMAGE={image}",
+        *refresh_env,
+        "-e", "SANDBOX_IMAGE_PIN_DIR=/var/lib/agentforge/image-pins",
+        "-v", "/var/run/docker.sock:/var/run/docker.sock",
+        "-v", f"{root}:{root}",
+        "-v", f"{sock}:/run/agentforge",
+        "-v", f"{pins}:/var/lib/agentforge/image-pins",
+        "agentforge-executor:latest",
+    ]
     started = subprocess.run(
-        [
-            "docker", "run", "-d", "--name", name,
-            "--user", "0:0",
-            "-e", f"SANDBOX_EXECUTOR_ID={instance}",
-            "-e", "SANDBOX_EXECUTOR_SOCK=/run/agentforge/executor.sock",
-            "-e", f"SANDBOX_WORKSPACE_ROOT={root}",
-            "-e", "SANDBOX_API_UID=10002",
-            "-e", "SANDBOX_API_GID=10002",
-            "-e", "SANDBOX_RUN_UID=10002",
-            "-e", "SANDBOX_RUN_GID=10002",
-            "-e", f"SANDBOX_IMAGE={image}",
-            "-v", "/var/run/docker.sock:/var/run/docker.sock",
-            "-v", f"{root}:{root}",
-            "-v", f"{sock}:/run/agentforge",
-            "agentforge-executor:latest",
-        ],
+        command,
         capture_output=True,
         text=True,
         timeout=60,
@@ -607,6 +627,58 @@ def _start_named_executor(name: str, instance: str, root: Path, sock: Path, imag
         return "executor listening" in logs
 
     assert _wait_until(listening, 20), logs
+    return pins
+
+
+def _restart_named_executor(
+    name: str,
+    instance: str,
+    root: Path,
+    sock: Path,
+    image: str,
+    pin_dir: Path,
+    *,
+    refresh: bool = False,
+) -> None:
+    removed = subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True, timeout=30, check=False)
+    assert removed.returncode == 0, removed.stderr
+    _start_named_executor(name, instance, root, sock, image, pin_dir=pin_dir, refresh=refresh)
+
+
+def _container_logs(name: str) -> str:
+    probe = subprocess.run(["docker", "logs", name], capture_output=True, text=True, timeout=20, check=False)
+    return probe.stdout + probe.stderr
+
+
+def _pytest_imports_pytest(root: Path, sock: Path) -> subprocess.CompletedProcess[str]:
+    """A real pytest that imports pytest. It passes only on the sandbox image."""
+    return subprocess.run(
+        [
+            "docker", "run", "--rm", "--user", "10002:10002",
+            "--entrypoint", "python",
+            "-v", f"{root}:{root}",
+            "-v", f"{sock}:/run/agentforge",
+            "-e", "SANDBOX_EXECUTOR_SOCK=/run/agentforge/executor.sock",
+            "-e", f"SANDBOX_WORKSPACE_ROOT={root}",
+            "agentforge-executor:latest",
+            "-c",
+            (
+                "import os; from pathlib import Path; "
+                "from src.harness.sandbox.client import prepare, run; "
+                "name=prepare(); "
+                "target=Path(os.environ['SANDBOX_WORKSPACE_ROOT'])/name; "
+                "target.joinpath('test_pin.py').write_text("
+                "'def test_pin():\\n    import pytest\\n    assert pytest.__doc__ is not None\\n',"
+                "encoding='utf-8'); "
+                "result=run(name,'pytest',60,'test_pin.py'); "
+                "raise SystemExit(result.returncode)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
 
 
 def _raw_pytest(root: Path, sock: Path) -> subprocess.CompletedProcess[str]:
@@ -795,6 +867,7 @@ def test_failed_sandbox_does_not_make_executor_ready(tmp_path: Path):
 
 
 def test_missing_image_is_not_pulled(stack: str):
+    """A missing tag is not pulled. A new process still does not pull or write a pin."""
     del stack
     suffix = uuid.uuid4().hex[:8]
     tag = f"agentforge-absent-{suffix}:local"
@@ -804,19 +877,15 @@ def test_missing_image_is_not_pulled(stack: str):
     root = base / "var" / "lib" / "workspaces"
     sock = base / "sock"
     try:
-        _start_named_executor(name, instance, root, sock, tag)
+        pins = _start_named_executor(name, instance, root, sock, tag)
         client = _raw_pytest(root, sock)
         assert client.returncode == 0, client.stdout + client.stderr
         assert "RUN image_missing" in client.stdout
         assert "passed" not in client.stdout.lower()
-        logs = subprocess.run(
-            ["docker", "logs", name],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-        assert "was not pulled" in (logs.stdout + logs.stderr)
+        logs = _container_logs(name)
+        assert "was not pulled" in logs
+        assert "Resolved sandbox image tag" not in logs
+        assert not (pins / instance).exists()
         absent = subprocess.run(
             ["docker", "image", "inspect", tag],
             capture_output=True,
@@ -826,6 +895,23 @@ def test_missing_image_is_not_pulled(stack: str):
         )
         assert absent.returncode != 0
         assert _instance_ids(instance) == []
+        _restart_named_executor(name, instance, root, sock, tag, pins)
+        again = _raw_pytest(root, sock)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert "RUN image_missing" in again.stdout
+        restarted = _container_logs(name)
+        assert "was not pulled" in restarted
+        assert "Resolved sandbox image tag" not in restarted
+        assert "Reusing persisted sandbox image" not in restarted
+        assert not (pins / instance).exists()
+        still_absent = subprocess.run(
+            ["docker", "image", "inspect", tag],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert still_absent.returncode != 0
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
         leftovers = _instance_ids(instance)
@@ -843,7 +929,7 @@ def test_missing_image_is_not_pulled(stack: str):
 
 
 def test_deleted_pinned_image_id_fails_a_real_run(stack: str):
-    """Remove only an isolated image id. Do not delete agentforge-sandbox:latest."""
+    """A deleted pin stays deleted across a new process, even if the tag now points at a real image."""
     del stack
     suffix = uuid.uuid4().hex[:8]
     tag = f"agentforge-iso-{suffix}:local"
@@ -877,7 +963,8 @@ def test_deleted_pinned_image_id_fails_a_real_run(stack: str):
         )
         assert inspected.returncode == 0, inspected.stderr
         image_id = inspected.stdout.strip()
-        _start_named_executor(name, instance, root, sock, tag)
+        pins = _start_named_executor(name, instance, root, sock, tag)
+        assert (pins / instance).read_text(encoding="utf-8").strip() == image_id
         removed = subprocess.run(
             ["docker", "rmi", tag],
             capture_output=True,
@@ -899,6 +986,33 @@ def test_deleted_pinned_image_id_fails_a_real_run(stack: str):
         assert "RUN image_missing" in client.stdout
         assert "passed" not in client.stdout.lower()
         assert _instance_ids(instance) == []
+        retag = subprocess.run(
+            ["docker", "tag", "agentforge-sandbox:latest", tag],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert retag.returncode == 0, retag.stderr
+        moved = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert moved.returncode == 0, moved.stderr
+        assert moved.stdout.strip() != image_id
+        _restart_named_executor(name, instance, root, sock, tag, pins)
+        restarted = _container_logs(name)
+        assert "was not pulled" in restarted
+        assert "Resolved sandbox image tag" not in restarted
+        assert "Reusing persisted sandbox image" not in restarted
+        assert (pins / instance).read_text(encoding="utf-8").strip() == image_id
+        again = _raw_pytest(root, sock)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert "RUN image_missing" in again.stdout
+        assert "passed" not in again.stdout.lower()
         latest = subprocess.run(
             ["docker", "image", "inspect", "agentforge-sandbox:latest"],
             capture_output=True,
@@ -912,6 +1026,7 @@ def test_deleted_pinned_image_id_fails_a_real_run(stack: str):
         leftovers = _instance_ids(instance)
         if leftovers:
             subprocess.run(["docker", "rm", "-f", *leftovers], capture_output=True, check=False)
+        subprocess.run(["docker", "rmi", tag], capture_output=True, check=False)
         if image_id:
             subprocess.run(["docker", "rmi", image_id], capture_output=True, check=False)
         subprocess.run(
@@ -926,6 +1041,7 @@ def test_deleted_pinned_image_id_fails_a_real_run(stack: str):
 
 
 def test_pinned_digest_ignores_a_retagged_latest(stack: str):
+    """A new executor process keeps the pinned id. Only an explicit refresh follows the tag."""
     del stack
     original = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Id}}", "agentforge-sandbox:latest"],
@@ -936,6 +1052,16 @@ def test_pinned_digest_ignores_a_retagged_latest(stack: str):
     )
     assert original.returncode == 0, original.stderr
     original_id = original.stdout.strip()
+    slim = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", "python:3.12-slim-bookworm"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert slim.returncode == 0, slim.stderr
+    slim_id = slim.stdout.strip()
+    assert slim_id != original_id
     suffix = uuid.uuid4().hex[:8]
     instance = f"pin-{suffix}"
     name = f"af-pin-{suffix}"
@@ -943,7 +1069,8 @@ def test_pinned_digest_ignores_a_retagged_latest(stack: str):
     root = base / "var" / "lib" / "workspaces"
     sock = base / "sock"
     try:
-        _start_named_executor(name, instance, root, sock, "agentforge-sandbox:latest")
+        pins = _start_named_executor(name, instance, root, sock, "agentforge-sandbox:latest")
+        assert (pins / instance).read_text(encoding="utf-8").strip() == original_id
         retag = subprocess.run(
             ["docker", "tag", "python:3.12-slim-bookworm", "agentforge-sandbox:latest"],
             capture_output=True,
@@ -963,34 +1090,28 @@ def test_pinned_digest_ignores_a_retagged_latest(stack: str):
             check=False,
         )
         assert decoy.returncode != 0
-        client = subprocess.run(
-            [
-                "docker", "run", "--rm", "--user", "10002:10002",
-                "--entrypoint", "python",
-                "-v", f"{root}:{root}",
-                "-v", f"{sock}:/run/agentforge",
-                "-e", "SANDBOX_EXECUTOR_SOCK=/run/agentforge/executor.sock",
-                "-e", f"SANDBOX_WORKSPACE_ROOT={root}",
-                "agentforge-executor:latest",
-                "-c",
-                (
-                    "import os; from pathlib import Path; "
-                    "from src.harness.sandbox.client import prepare, run; "
-                    "name=prepare(); "
-                    "target=Path(os.environ['SANDBOX_WORKSPACE_ROOT'])/name; "
-                    "target.joinpath('test_pin.py').write_text("
-                    "'def test_pin():\\n    import pytest\\n    assert pytest.__doc__ is not None\\n',"
-                    "encoding='utf-8'); "
-                    "result=run(name,'pytest',60,'test_pin.py'); "
-                    "raise SystemExit(result.returncode)"
-                ),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=90,
-            check=False,
-        )
+        client = _pytest_imports_pytest(root, sock)
         assert client.returncode == 0, client.stdout + client.stderr
+        _restart_named_executor(name, instance, root, sock, "agentforge-sandbox:latest", pins)
+        restarted = _container_logs(name)
+        assert "Reusing persisted sandbox image" in restarted
+        assert "Resolved sandbox image tag" not in restarted
+        assert "Refreshing persisted sandbox image pin" not in restarted
+        assert (pins / instance).read_text(encoding="utf-8").strip() == original_id
+        again = _pytest_imports_pytest(root, sock)
+        assert again.returncode == 0, again.stdout + again.stderr
+        _restart_named_executor(
+            name, instance, root, sock, "agentforge-sandbox:latest", pins, refresh=True,
+        )
+        refreshed = _container_logs(name)
+        assert "Refreshing persisted sandbox image pin" in refreshed
+        assert "Resolved sandbox image tag" in refreshed
+        assert (pins / instance).read_text(encoding="utf-8").strip() == slim_id
+        adopted = _raw_pytest(root, sock)
+        assert adopted.returncode == 0, adopted.stdout + adopted.stderr
+        assert "RUN image_missing" not in adopted.stdout
+        assert "RUN exit 0" not in adopted.stdout
+        assert "RUN exit" in adopted.stdout
     finally:
         subprocess.run(
             ["docker", "tag", original_id, "agentforge-sandbox:latest"],

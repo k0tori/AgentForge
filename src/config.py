@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     # "host" is an explicit local-development opt-in and runs pytest/ruff in this process.
     SANDBOX_MODE: str = "docker"
     SANDBOX_IMAGE: str = "agentforge-sandbox:latest"
+    # One file per SANDBOX_EXECUTOR_ID. The executor container mounts a volume
+    # here. The API does not. A relative path is refused so the pin cannot land
+    # in the API working directory.
+    SANDBOX_IMAGE_PIN_DIR: str = "/var/lib/agentforge/image-pins"
+    # One process only. Leave this unset on ordinary restarts and in Compose.
+    # True re-resolves SANDBOX_IMAGE and overwrites this installation's pin.
+    SANDBOX_IMAGE_PIN_REFRESH: bool = False
     SANDBOX_MEMORY: str = "512m"
     SANDBOX_CPUS: str = "1"
     SANDBOX_PIDS_LIMIT: int = 128
