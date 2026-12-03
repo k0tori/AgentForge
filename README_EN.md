@@ -234,6 +234,7 @@ uvicorn src.main:app --reload
 ### Submit a Task
 
 ```bash
+# The developer entry is the CLI in docs/task-loop.md. It calls this API and does not run the task in-process.
 # Create task (async PGE execution). The field name is intent.
 # Protected routes require X-API-Key. A blank API_KEY does not leave them open.
 # Compose injects agentforge-local-dev-key for local use. It is not in the image.

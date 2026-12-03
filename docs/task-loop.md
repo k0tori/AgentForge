@@ -33,35 +33,35 @@ docker compose up -d --build
 DETERMINISTIC_EXECUTOR=1 docker compose up -d --build
 ```
 
-在 API 容器里准备一份已提交的 toy-repo 副本。路径必须在容器工作目录的 `.agentforge/` 下面：
+在宿主机准备一份已经有提交的仓库。可以用 toy-repo 的副本。CLI 不会替你 `git init`，也不会改你正在编辑的工作树。
 
 ```bash
-docker compose exec -u 10002 api bash -c '
-  rm -rf /app/.agentforge/work/toy-copy
-  cp -a /app/toy-repo /app/.agentforge/work/toy-copy
-  git -C /app/.agentforge/work/toy-copy init -b main
-  git -C /app/.agentforge/work/toy-copy -c user.email=you@example.com -c user.name=You add -A
-  git -C /app/.agentforge/work/toy-copy -c user.email=you@example.com -c user.name=You commit -m "demo baseline"
-'
+rm -rf /tmp/toy-copy
+cp -a toy-repo /tmp/toy-copy
+git -C /tmp/toy-copy init -b main
+git -C /tmp/toy-copy -c user.email=you@example.com -c user.name=You add -A
+git -C /tmp/toy-copy -c user.email=you@example.com -c user.name=You commit -m "demo baseline"
 
-curl -s -X POST http://127.0.0.1:8000/api/v1/tasks/ \
-  -H 'Content-Type: application/json' \
-  -H 'X-API-Key: agentforge-local-dev-key' \
-  -d '{
-    "intent": "Add a ping helper without a model",
-    "codebase": {"type": "local_path", "path": "/app/.agentforge/work/toy-copy"},
-    "options": {
-      "executor": "deterministic",
-      "idempotency_key": "ping-once",
-      "change": {
-        "path": "src/ping.py",
-        "content": "def ping() -> str:\n    return \"pong\"\n"
-      }
-    }
-  }'
+cat > /tmp/ping.py <<'EOF'
+def ping() -> str:
+    return "pong"
+EOF
+
+agentforge "Add a ping helper without a model" \
+  --codebase /tmp/toy-copy \
+  --api-url http://127.0.0.1:8000 \
+  --api-key agentforge-local-dev-key \
+  --change-path src/ping.py \
+  --change-file /tmp/ping.py
 ```
 
-请求字段是 `intent`，不是 `request`。`codebase.path` 必须是 API 进程工作目录 `/app` 里 `.agentforge/` 下的真实目录，不能是符号链接，也不能指向镜像里的 `/app/toy-repo` 本身。这条演示不需要 `DEEPSEEK_API_KEY`。
+`agentforge` 是上面这个 API 的客户端。它只读取你点名的那个仓库，打包后用 `X-API-Key` 上传。API 把副本放在自己的 `.agentforge/intake/` 下面再跑任务。Compose 不会把 `$HOME` 或整个宿主家目录挂进 API。API 仍然没有 Docker socket，CLI 也不会把 socket 交回去。
+
+没带密钥、密钥错了，或者 API 没起来，命令以非 0 退出，输出里的 `status` 是 `failed`。空的 `API_KEY` 不会改走本进程。默认 `--executor` 是 `deterministic`。服务器上的 `DETERMINISTIC_EXECUTOR` 仍然默认关闭，所以上面那条带 `DETERMINISTIC_EXECUTOR=1` 的 compose 命令才打得开演示。这条演示不需要 `DEEPSEEK_API_KEY`。
+
+仓库里不能有符号链接。压缩后超过 8 MiB，或展开后超过 32 MiB，会拒绝。没有 HEAD 也会拒绝，并且不会自动做 baseline。
+
+请求字段在 HTTP 里仍是 `intent`。API 收到的 `codebase.path` 是它自己 `.agentforge/intake/` 下的真实目录，不是你宿主机上的路径，也不是镜像里的 `/app/toy-repo`。
 
 同一个 `idempotency_key` 配上完全相同的请求会返回原来的任务。键相同但 intent、路径或文件内容不同，返回 409，不会去改第二个文件。
 
@@ -74,11 +74,7 @@ curl -s http://127.0.0.1:8000/api/v1/tasks/<task_id> \
 
 演示做完时 `status` 为 `completed`，`result.demo_completed` 为 true，`result.acceptance` 为 `not_run`，`result.final_verdict` 为 null。这表示文件已经出现在分支上，传感器没有跑，**不是** PGE 的 PASS。`result.result_branch` 是分支名，`result.code_diff` 是 diff。
 
-副本里的工作区文件不变。查看提交：
-
-```bash
-docker compose exec -u 10002 api git -C /app/.agentforge/work/toy-copy show <result_branch>:src/ping.py
-```
+宿主机上的那份工作树不变，`src/ping.py` 不会出现在那里，HEAD 也不变。CLI 输出里的 `result_branch` 和 `code_diff` 来自 API 侧那份副本。
 
 发布要求副本已经是有提交的 Git 仓库。没有自己的 `.git`，或者还没有 HEAD，会在 `git init`、`add`、`commit`、`worktree` 之前拒绝，不会自动建仓库或 baseline。
 

@@ -117,14 +117,21 @@ def test_fail_verdict_is_not_success():
     assert outcome_failed({"executor": "deterministic", "demo_completed": True, "final_verdict": None}) is False
 
 
-def test_cli_missing_key_exits_nonzero(monkeypatch, capsys):
+def test_cli_blank_api_key_does_not_run_in_process(monkeypatch, capsys):
     from src.cli import main
 
-    monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "")
+    called = {"run": False}
+
+    def boom(*_args, **_kwargs):
+        called["run"] = True
+        raise AssertionError("in-process run_task")
+
+    monkeypatch.setattr("src.workflow.graph.run_task", boom)
     with pytest.raises(SystemExit) as exc:
-        main(["add a helper", "--codebase", "toy-repo", "--task-id", "cli-missing"])
+        main(["add a helper", "--codebase", "toy-repo", "--api-key", ""])
     assert exc.value.code == 1
+    assert called["run"] is False
     output = capsys.readouterr().out
-    assert "missing_model_config" in output
-    assert "sk-" not in output
+    assert "unauthorized" in output
+    assert '"status": "failed"' in output
     assert "add a helper" not in output

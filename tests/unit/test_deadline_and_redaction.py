@@ -5,6 +5,7 @@ A stuck thread is left alive on purpose: asyncio cancellation does not stop it.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import subprocess
 import threading
@@ -186,23 +187,81 @@ async def test_model_await_is_cancelled_and_a_thread_is_not(monkeypatch):
     assert SECRET not in str(exc.value)
 
 
-def test_cli_output_redacts_a_fake_secret(monkeypatch, capsys):
+def test_cli_output_redacts_a_fake_secret(monkeypatch, capsys, tmp_path: Path):
     from src.cli import main
 
-    async def fake_run(*_args, **_kwargs):
-        return {
-            "task_id": "cli-secret",
-            "error": f"provider returned {SECRET}",
-            "error_code": "model_failed",
-            "final_verdict": "FAIL",
-            "degradations": [{"code": "retrieval_unavailable", "message": "off"}],
-        }
+    repo = tmp_path / "repo"
+    _committed_repo(repo)
 
-    monkeypatch.setattr("src.cli.run_task", fake_run)
+    def fake_open(request, timeout=60):
+        del timeout
+        url = request.full_url
+        if url.endswith("/codebases"):
+            body = '{"codebase_path": "/app/.agentforge/intake/abc"}'
+            status = 201
+        elif url.endswith("/tasks/"):
+            body = '{"task_id": "cli-secret", "status": "pending", "sse_url": "/x"}'
+            status = 202
+        else:
+            body = json.dumps(
+                {
+                    "task_id": "cli-secret",
+                    "status": "failed",
+                    "error": f"provider returned {SECRET}",
+                    "error_code": "model_failed",
+                    "result": {
+                        "final_verdict": "FAIL",
+                        "degradations": [{"code": "retrieval_unavailable", "message": "off"}],
+                        "code_diff": "",
+                        "result_branch": None,
+                    },
+                }
+            )
+            status = 200
+        return _FakeHTTP(status, body)
+
+    monkeypatch.setattr("src.cli.urllib.request.urlopen", fake_open)
     with pytest.raises(SystemExit) as exc:
-        main(["do not print this prompt", "--codebase", "toy-repo"])
+        main(
+            [
+                "do not print this prompt",
+                "--codebase",
+                str(repo),
+                "--change-path",
+                "src/ping.py",
+                "--change-content",
+                "def ping() -> str:\n    return \"pong\"\n",
+                "--api-key",
+                "test-api-key",
+            ]
+        )
     assert exc.value.code == 1
     output = capsys.readouterr().out
     assert SECRET not in output
     assert "do not print this prompt" not in output
     assert "retrieval_unavailable" in output
+
+
+class _FakeHTTP:
+    def __init__(self, status: int, body: str) -> None:
+        self.status = status
+        self._body = body.encode()
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> bool:
+        return False
+
+
+def _committed_repo(path: Path) -> None:
+    path.mkdir()
+    (path / "src").mkdir()
+    (path / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    git = ["git", "-c", "user.email=test@local", "-c", "user.name=test", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True)
+    subprocess.run([*git, "add", "-A"], cwd=path, check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-m", "base"], cwd=path, check=True, capture_output=True)

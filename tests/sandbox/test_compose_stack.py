@@ -8,7 +8,10 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import shutil
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -268,12 +271,67 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         assert status == 200
         assert restored["status"] == "completed"
         assert restored["result"]["result_branch"] == branch
+        _cli_on_host_repository(demo_env)
     finally:
         subprocess.run(
             ["docker", "compose", "-p", project, "-f", str(ROOT / "docker-compose.yml"),
              "down", "-v", "--remove-orphans"],
             capture_output=True, text=True, timeout=180, check=False, cwd=ROOT,
         )
+
+
+def _cli_on_host_repository(env: dict[str, str]) -> None:
+    """Submit a host git checkout through the CLI. Do not prepare it inside the API container."""
+    host = Path(tempfile.mkdtemp(prefix="agentforge-cli-"))
+    repo = host / "toy-copy"
+    try:
+        shutil.copytree(ROOT / "toy-repo", repo, ignore=shutil.ignore_patterns(".git"))
+        git = ["git", "-c", "user.email=you@example.com", "-c", "user.name=You", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+        subprocess.run([*git, "add", "-A"], cwd=repo, check=True, capture_output=True)
+        subprocess.run([*git, "commit", "-m", "demo baseline"], cwd=repo, check=True, capture_output=True)
+        head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        assert not (repo / "src" / "ping.py").exists()
+        wrong = subprocess.run(
+            [
+                sys.executable, "-m", "src.cli", "Add a ping helper without a model",
+                "--codebase", str(repo),
+                "--api-url", "http://127.0.0.1:8000",
+                "--api-key", "wrong-key",
+                "--change-path", "src/ping.py",
+                "--change-content", "def ping() -> str:\n    return \"pong\"\n",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, env=env,
+        )
+        print("CLI_WRONG", wrong.returncode, wrong.stdout[-500:])
+        assert wrong.returncode != 0, wrong.stdout + wrong.stderr
+        wrong_body = json.loads(wrong.stdout)
+        assert wrong_body["status"] == "failed"
+        assert wrong_body["error_code"] == "unauthorized"
+        ran = subprocess.run(
+            [
+                sys.executable, "-m", "src.cli", "Add a ping helper without a model",
+                "--codebase", str(repo),
+                "--api-url", "http://127.0.0.1:8000",
+                "--api-key", KEY,
+                "--change-path", "src/ping.py",
+                "--change-content", "def ping() -> str:\n    return \"pong\"\n",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=180, check=False, env=env,
+        )
+        print("CLI", ran.returncode, ran.stdout[-1500:], ran.stderr[-500:])
+        assert ran.returncode == 0, ran.stdout + ran.stderr
+        body = json.loads(ran.stdout)
+        assert body["status"] == "completed"
+        assert body["demo_completed"] is True
+        assert body["acceptance"] == "not_run"
+        assert body["final_verdict"] is None
+        assert body["result_branch"].startswith("agentforge/")
+        assert "def ping" in body["code_diff"]
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
+        assert not (repo / "src" / "ping.py").exists()
+    finally:
+        shutil.rmtree(host, ignore_errors=True)
 
 
 def _read_sse(path: str) -> str:
