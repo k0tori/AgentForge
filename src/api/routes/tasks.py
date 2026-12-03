@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import Response
 from sse_starlette.sse import EventSourceResponse
 
 from src.api.schemas.task import TaskCreateRequest, TaskCreateResponse, TaskStatusResponse
@@ -15,8 +16,10 @@ from src.api.task_manager import IdempotencyConflictError, TaskEvent, TaskStatus
 from src.config import settings
 from src.harness.deadline import DeadlineExceededError
 from src.harness.publish_guard import PublishRejectedError
+from src.harness.workspace import published_branch_name
 from src.llm.errors import MESSAGES
 from src.llm.redact import sanitize
+from src.result_branch import BundleRejectedError, export_bundle
 from src.workflow.deterministic import run_deterministic_change
 from src.workflow.failures import classify_exception, outcome_failed
 from src.workflow.graph import run_task
@@ -282,6 +285,43 @@ async def get_task(task_id: uuid.UUID) -> TaskStatusResponse:
         error=task.error,
         error_code=task.error_code,
     )
+
+
+@router.get("/{task_id}/bundle")
+async def get_task_bundle(task_id: uuid.UUID) -> Response:
+    """Return the completed task's result branch as a git bundle."""
+    task = task_manager.get_task(task_id)
+    expected = published_branch_name(str(task_id))
+    recorded = ""
+    if task is not None and task.status == TaskStatus.COMPLETED and isinstance(task.result, dict):
+        recorded = str(task.result.get("result_branch") or "")
+    if task is None or recorded != expected:
+        raise HTTPException(status_code=404, detail="result branch is not available")
+    try:
+        payload = export_bundle(_intake_repo(task.codebase_path), expected)
+    except BundleRejectedError as exc:
+        raise HTTPException(status_code=404, detail="result branch is not available") from exc
+    return Response(content=payload, media_type="application/octet-stream")
+
+
+def _intake_repo(path: str) -> Path:
+    """Only a real directory created under this process's intake copy."""
+    intake = Path.cwd() / ".agentforge" / "intake"
+    if intake.is_symlink() or not intake.is_dir():
+        raise BundleRejectedError("result branch is not available")
+    candidate = Path(path)
+    if not candidate.is_absolute() or candidate.is_symlink() or not candidate.is_dir():
+        raise BundleRejectedError("result branch is not available")
+    walking = Path(candidate.anchor)
+    for part in candidate.parts[1:]:
+        walking = walking / part
+        if walking.is_symlink():
+            raise BundleRejectedError("result branch is not available")
+    try:
+        candidate.resolve().relative_to(intake.resolve())
+    except ValueError as exc:
+        raise BundleRejectedError("result branch is not available") from exc
+    return candidate
 
 
 @router.get("/{task_id}/stream")

@@ -86,7 +86,13 @@ PR #6，head `72f2f7d09aa63e87dac5ceb5a2dd9a593a8888fa`。`API_KEY` 缺失或为
 
 验收路径是确定性演示。没有模型密钥时不会改成宿主执行，也不会把 Docker socket 交给 API。
 
-未做：真实模型 smoke、多 worker、UI、生产发布、把结果分支推回开发者的远端、清理 intake 副本。
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 push 到远端、清理 intake 副本。本地结果分支的写回在 M8。
+
+## M8
+
+任务成功后，CLI 从 API 取回这条结果分支的 git bundle，并把它写成 `--codebase` 里的 `refs/heads/agentforge/<task-id>`。不 checkout，不改工作树，不移动 HEAD，不自动 push。同名本地引用如果不是同一提交且不能快进，就拒绝，不覆盖。空密钥或错密钥不写任何新引用。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、远端 push、清理 intake、把结果 checkout 到工作树。
 
 ## 已知风险
 

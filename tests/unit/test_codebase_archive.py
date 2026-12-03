@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from src.api.task_manager import task_manager
 from src.codebase_archive import CodebaseRejectedError, import_archive, pack_repository
 from src.main import app
+from src.result_branch import ResultBranchConflictError, install_bundle
 
 _KEY = "test-api-key"
 
@@ -115,6 +116,39 @@ def test_upload_requires_a_key_and_keeps_the_source_worktree(tmp_path: Path, mon
         assert 'return "pong"' in shown
         assert not (stored / "src" / "ping.py").exists()
         assert (repo / "src" / "keep.py").read_text(encoding="utf-8") == original
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
+        assert not (repo / "src" / "ping.py").exists()
+        denied_bundle = client.get(f"/api/v1/tasks/{task_id}/bundle")
+        assert denied_bundle.status_code == 401
+        exported = client.get(f"/api/v1/tasks/{task_id}/bundle", headers={"X-API-Key": _KEY})
+        assert exported.status_code == 200, exported.text
+        install_bundle(repo, branch, exported.content)
+        assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
+        assert not (repo / "src" / "ping.py").exists()
+        imported = subprocess.check_output(["git", "-C", str(repo), "show", f"{branch}:src/ping.py"], text=True)
+        assert 'return "pong"' in imported
+        tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+        other = subprocess.check_output(
+            [
+                "git", "-C", str(repo),
+                "-c", "user.email=test@local",
+                "-c", "user.name=test",
+                "-c", "commit.gpgsign=false",
+                "commit-tree", tree, "-m", "conflict",
+            ],
+            text=True,
+        ).strip()
+        subprocess.run(
+            ["git", "-C", str(repo), "update-ref", f"refs/heads/{branch}", other],
+            check=True,
+            capture_output=True,
+        )
+        with pytest.raises(ResultBranchConflictError):
+            install_bundle(repo, branch, exported.content)
+        assert subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", f"refs/heads/{branch}"],
+            text=True,
+        ).strip() == other
         assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
         assert not (repo / "src" / "ping.py").exists()
     finally:
