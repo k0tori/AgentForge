@@ -195,7 +195,7 @@ Edit `.env` with your API key:
 ```env
 DEEPSEEK_API_KEY=sk-your-key-here
 DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-chat
+DEEPSEEK_MODEL=deepseek-flash
 
 DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/agentforge
 REDIS_URL=redis://localhost:6379

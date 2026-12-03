@@ -127,7 +127,7 @@ Evaluator **永远看不到** Generator 的执行过程。它只接收：
 |--------|--------|------|
 | `DEEPSEEK_API_KEY` | (空) | DeepSeek API 密钥 |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | API 端点 |
-| `DEEPSEEK_MODEL` | `deepseek-chat` | 模型名称 |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | 模型名称 |
 | `DATABASE_URL` | `postgresql+asyncpg://...` | 数据库连接 |
 | `REDIS_URL` | `redis://localhost:6379` | Redis 连接 |
 | `MAX_SPRINT_RETRIES` | 3 | 最大重试次数 |
