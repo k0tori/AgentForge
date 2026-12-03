@@ -17,6 +17,8 @@ from httpx import ASGITransport, AsyncClient
 from src.api.task_manager import TaskManager, TaskStatus
 from src.main import app
 
+_AUTH = {"X-API-Key": "test-api-key"}
+
 
 def _copy_toy_repo(*, commit: bool = True) -> Path:
     """Copy toy-repo. Publish needs a committed repo, so the default commits the copy."""
@@ -66,6 +68,7 @@ def task_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     database = tmp_path / "tasks.sqlite"
     monkeypatch.setattr("src.config.settings.TASK_DB_PATH", str(database))
     monkeypatch.setattr("src.config.settings.DETERMINISTIC_EXECUTOR", True)
+    monkeypatch.setattr("src.config.settings.API_KEY", _AUTH["X-API-Key"])
     task_manager.bind(str(database))
     yield database
     task_manager.use_memory()
@@ -77,7 +80,7 @@ async def test_deterministic_task_publishes_a_branch_and_keeps_the_worktree(task
     original = (codebase / "src" / "main.py").read_text(encoding="utf-8")
     try:
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:
             created = await client.post("/api/v1/tasks/", json=_payload(codebase, "src/ping.py"))
             assert created.status_code == 202
             body = created.json()
@@ -110,7 +113,7 @@ async def test_failed_change_does_not_publish_or_edit_the_worktree(task_db: Path
     codebase = _copy_toy_repo()
     try:
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:
             created = await client.post(
                 "/api/v1/tasks/",
                 json={
@@ -137,7 +140,7 @@ async def test_same_idempotency_key_and_body_reuses_one_task(task_db: Path):
     codebase = _copy_toy_repo()
     try:
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:
             payload = _payload(codebase, "src/ping.py", "same-key")
             first = await client.post("/api/v1/tasks/", json=payload)
             second = await client.post("/api/v1/tasks/", json=payload)
@@ -157,7 +160,7 @@ async def test_same_idempotency_key_with_different_body_conflicts(task_db: Path)
     codebase = _copy_toy_repo()
     try:
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:
             first = await client.post("/api/v1/tasks/", json=_payload(codebase, "src/ping.py", "same-key"))
             second = await client.post("/api/v1/tasks/", json=_payload(codebase, "src/other.py", "same-key"))
             assert second.status_code == 409
@@ -182,7 +185,7 @@ async def test_concurrent_tasks_do_not_share_branches(task_db: Path):
     codebase = _copy_toy_repo()
     try:
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:
             first, second = await asyncio.gather(
                 client.post("/api/v1/tasks/", json=_payload(codebase, "src/one.py", "one")),
                 client.post("/api/v1/tasks/", json=_payload(codebase, "src/two.py", "two")),
@@ -278,7 +281,7 @@ async def test_deterministic_executor_is_disabled_unless_enabled(task_db: Path, 
     codebase = _copy_toy_repo(commit=False)
     try:
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:
             created = await client.post("/api/v1/tasks/", json=_payload(codebase, "src/ping.py"))
         assert created.status_code == 403
         assert not (codebase / ".git").exists()
@@ -289,7 +292,7 @@ async def test_deterministic_executor_is_disabled_unless_enabled(task_db: Path, 
 @pytest.mark.asyncio
 async def test_deterministic_codebase_must_stay_under_agentforge(task_db: Path):
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:
         created = await client.post(
             "/api/v1/tasks/",
             json=_payload(Path.cwd() / "toy-repo", "src/ping.py"),
@@ -306,7 +309,7 @@ async def test_deterministic_symlink_is_not_published(task_db: Path):
     (codebase / "src" / "leak.py").symlink_to(secret)
     try:
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:
             created = await client.post("/api/v1/tasks/", json=_payload(codebase, "src/ping.py"))
             finished = await _wait_terminal(client, created.json()["task_id"])
         assert finished["status"] == "failed"

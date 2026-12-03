@@ -20,7 +20,7 @@ import pytest
 pytestmark = [pytest.mark.stack, pytest.mark.integration]
 
 ROOT = Path(__file__).resolve().parents[2]
-KEY = "m5-stack-test-key"
+KEY = "agentforge-local-dev-key"
 DOCUMENTED = ("docker", "compose", "up", "-d", "--build")
 
 
@@ -37,7 +37,7 @@ def _env(demo: bool) -> dict[str, str]:
     env = os.environ.copy()
     env.pop("DEEPSEEK_API_KEY", None)
     env.pop("DETERMINISTIC_EXECUTOR", None)
-    env["API_KEY"] = KEY
+    env.pop("API_KEY", None)
     if demo:
         env["DETERMINISTIC_EXECUTOR"] = "1"
     return env
@@ -122,6 +122,13 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         assert health["status"] == "healthy"
         assert health["postgres"] is True
         assert health["redis"] is True
+        assert KEY not in json.dumps(health)
+        configured = _compose(
+            project, "exec", "-T", "api", "python", "-c",
+            "import os; print(os.environ.get('API_KEY') == 'agentforge-local-dev-key')",
+            env=plain_env, timeout=30,
+        )
+        assert configured.stdout.strip() == "True", configured.stderr
 
         identity = _compose(project, "exec", "-T", "api", "id", "-u", env=plain_env, timeout=30)
         assert identity.stdout.strip() == "10002"

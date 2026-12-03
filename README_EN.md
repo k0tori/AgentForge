@@ -229,22 +229,27 @@ pytest -k "test_route"
 uvicorn src.main:app --reload
 ```
 
-API docs: http://localhost:8000/docs
+`GET /api/v1/health` does not need a key. A browser open of http://localhost:8000/docs does not send `X-API-Key`, so it returns 401.
 
 ### Submit a Task
 
 ```bash
 # Create task (async PGE execution). The field name is intent.
-# A no-model loop that still writes a branch is documented in docs/task-loop.md.
+# Protected routes require X-API-Key. A blank API_KEY does not leave them open.
+# Compose injects agentforge-local-dev-key for local use. It is not in the image.
+# GET /api/v1/health does not use the header. The no-model demo is docs/task-loop.md.
 curl -X POST http://localhost:8000/api/v1/tasks/ \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: agentforge-local-dev-key" \
   -d '{"intent": "Add a Tag resource with Note-Tag many-to-many association"}'
 
 # Check task status
-curl http://localhost:8000/api/v1/tasks/{task_id}
+curl http://localhost:8000/api/v1/tasks/{task_id} \
+  -H "X-API-Key: agentforge-local-dev-key"
 
 # SSE stream
-curl http://localhost:8000/api/v1/tasks/{task_id}/stream
+curl http://localhost:8000/api/v1/tasks/{task_id}/stream \
+  -H "X-API-Key: agentforge-local-dev-key"
 ```
 
 ---

@@ -15,11 +15,14 @@ from src.api.task_manager import task_manager
 from src.config import settings
 from src.main import app
 
+_AUTH = {"X-API-Key": "test-api-key"}
+
 
 @pytest.fixture
 def task_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     database = tmp_path / "tasks.sqlite"
     monkeypatch.setattr(settings, "TASK_DB_PATH", str(database))
+    monkeypatch.setattr(settings, "API_KEY", _AUTH["X-API-Key"])
     task_manager.bind(str(database))
     yield database
     task_manager.use_memory()
@@ -45,7 +48,7 @@ def _body() -> dict:
 async def test_missing_key_is_persisted_failed_and_visible_on_stream(task_db: Path, monkeypatch):
     monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "")
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test", timeout=5) as client:
+    async with AsyncClient(transport=transport, base_url="http://test", timeout=5, headers=_AUTH) as client:
         created = await client.post("/api/v1/tasks/", json=_body())
         assert created.status_code == 202
         task_id = created.json()["task_id"]
@@ -75,7 +78,7 @@ async def test_missing_docker_and_image_fail_without_leaking_the_key(task_db: Pa
     monkeypatch.setattr(settings, "SANDBOX_MODE", "docker")
     monkeypatch.setattr("src.harness.sandbox.runtime.docker_ready", lambda: False)
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test", timeout=5) as client:
+    async with AsyncClient(transport=transport, base_url="http://test", timeout=5, headers=_AUTH) as client:
         created = await client.post("/api/v1/tasks/", json=_body())
         docker_failed = await _wait(client, created.json()["task_id"])
     assert docker_failed["status"] == "failed"
@@ -84,7 +87,7 @@ async def test_missing_docker_and_image_fail_without_leaking_the_key(task_db: Pa
 
     monkeypatch.setattr("src.harness.sandbox.runtime.docker_ready", lambda: True)
     monkeypatch.setattr("src.harness.sandbox.runtime.image_present", lambda _image: False)
-    async with AsyncClient(transport=transport, base_url="http://test", timeout=5) as client:
+    async with AsyncClient(transport=transport, base_url="http://test", timeout=5, headers=_AUTH) as client:
         created = await client.post("/api/v1/tasks/", json=_body())
         image_failed = await _wait(client, created.json()["task_id"])
     assert image_failed["error_code"] == "sandbox_image_missing"
@@ -111,7 +114,7 @@ async def test_execution_timeout_fails_the_task(task_db: Path, monkeypatch):
     monkeypatch.setattr("src.workflow.preflight.assess_retrieval", ready)
     monkeypatch.setattr("src.workflow.graph.get_compiled_graph", lambda: _Slow())
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test", timeout=5) as client:
+    async with AsyncClient(transport=transport, base_url="http://test", timeout=5, headers=_AUTH) as client:
         created = await client.post("/api/v1/tasks/", json=_body())
         finished = await _wait(client, created.json()["task_id"])
     assert finished["status"] == "failed"
@@ -135,7 +138,7 @@ async def test_retrieval_degradation_is_visible_on_get(task_db: Path, monkeypatc
     monkeypatch.setattr("src.workflow.preflight.storage_available", down)
     monkeypatch.setattr("src.workflow.graph.get_compiled_graph", lambda: _Pass())
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test", timeout=5) as client:
+    async with AsyncClient(transport=transport, base_url="http://test", timeout=5, headers=_AUTH) as client:
         created = await client.post("/api/v1/tasks/", json=_body())
         finished = await _wait(client, created.json()["task_id"])
     assert finished["status"] == "completed"
