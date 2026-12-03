@@ -98,7 +98,13 @@ PR #6，head `72f2f7d09aa63e87dac5ceb5a2dd9a593a8888fa`。`API_KEY` 缺失或为
 
 `--push` 默认关闭。加上之后，只在本地结果分支写成功时，把 `refs/heads/agentforge/<task-id>` 以非强制快进推到 `origin`（或 `--remote`）。不推当前分支，不 force-push，不 checkout，不改工作树，不移动 HEAD。远端不能快进时拒绝，本地和远端的结果引用都不被改写。空密钥、错密钥或本地冲突都不会 push。
 
-未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、清理 intake、把结果 checkout 到工作树。
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树。intake 副本的清理在 M10。
+
+## M10
+
+任务进入终态后，API 只删除这个任务自己的 `.agentforge/intake/<token>/`。正在跑的任务保留自己的副本。别的 token、宿主机仓库、工作树和 HEAD 都不碰。已完成任务在删除前把 `refs/heads/agentforge/<task-id>` 存成 `.agentforge/results/<task-id>.bundle`，所以 `GET /api/v1/tasks/{id}/bundle` 在副本消失后仍导出同一条分支。失败、中断和被拒的任务也删掉自己的 intake。导入失败时的回滚保持原样。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树。
 
 ## 已知风险
 

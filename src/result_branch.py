@@ -27,6 +27,16 @@ class ResultBranchPushRejectedError(BundleRejectedError):
     """The remote ref exists and cannot fast-forward to this result."""
 
 
+def bundle_contains_only(payload: bytes, branch: str) -> bool:
+    """True when the bundle advertises exactly one branch ref."""
+    try:
+        _require_branch(branch)
+        tips = _bundle_tips(Path(tempfile.gettempdir()), payload)
+    except BundleRejectedError:
+        return False
+    return list(tips) == [f"refs/heads/{branch}"]
+
+
 def export_bundle(repo: Path, branch: str) -> bytes:
     """Read one branch out of a repository. This does not update any ref."""
     _require_branch(branch)

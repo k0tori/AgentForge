@@ -112,9 +112,7 @@ def test_upload_requires_a_key_and_keeps_the_source_worktree(tmp_path: Path, mon
         assert "def ping" in status["result"]["code_diff"]
         branch = status["result"]["result_branch"]
         assert branch.startswith("agentforge/")
-        shown = subprocess.check_output(["git", "-C", str(stored), "show", f"{branch}:src/ping.py"], text=True)
-        assert 'return "pong"' in shown
-        assert not (stored / "src" / "ping.py").exists()
+        assert not stored.exists()
         assert (repo / "src" / "keep.py").read_text(encoding="utf-8") == original
         assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
         assert not (repo / "src" / "ping.py").exists()

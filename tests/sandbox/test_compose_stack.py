@@ -271,7 +271,7 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         assert status == 200
         assert restored["status"] == "completed"
         assert restored["result"]["result_branch"] == branch
-        _cli_on_host_repository(demo_env)
+        _cli_on_host_repository(project, demo_env)
     finally:
         subprocess.run(
             ["docker", "compose", "-p", project, "-f", str(ROOT / "docker-compose.yml"),
@@ -280,7 +280,7 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         )
 
 
-def _cli_on_host_repository(env: dict[str, str]) -> None:
+def _cli_on_host_repository(project: str, env: dict[str, str]) -> None:
     """Submit a host git checkout through the CLI. Do not prepare it inside the API container."""
     host = Path(tempfile.mkdtemp(prefix="agentforge-cli-"))
     repo = host / "toy-copy"
@@ -472,6 +472,16 @@ def _cli_on_host_repository(env: dict[str, str]) -> None:
         ).strip() == pushed_tip
         assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == head
         assert not (repo / "src" / "pong.py").exists()
+        intake = _compose(
+            project, "exec", "-T", "api",
+            "find", "/app/.agentforge/intake", "-mindepth", "1", "-maxdepth", "1",
+            env=env, timeout=30,
+        )
+        print("INTAKE_LEFT", intake.stdout.strip())
+        assert intake.returncode == 0, intake.stderr
+        assert intake.stdout.strip() == ""
+        kept = _compose(project, "exec", "-T", "api", "test", "-d", "/app/toy-repo", env=env, timeout=30)
+        assert kept.returncode == 0
     finally:
         shutil.rmtree(host, ignore_errors=True)
 
