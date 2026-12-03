@@ -106,6 +106,14 @@ PR #6，head `72f2f7d09aa63e87dac5ceb5a2dd9a593a8888fa`。`API_KEY` 缺失或为
 
 未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树。
 
+## M11
+
+已完成任务的结果 bundle 和任务库写在同一目录。`TASK_DB_PATH` 是 `/var/lib/agentforge/tasks.sqlite` 时，文件在 `/var/lib/agentforge/results/<task-id>.bundle`，跟着 `agentforge-tasks` 卷走。本地默认 `.agentforge/tasks.sqlite` 仍把 bundle 放在 `.agentforge/results/`。API 容器重建之后，先前 completed 的任务还能查到，`GET /api/v1/tasks/{id}/bundle` 仍只导出 `refs/heads/agentforge/<task-id>`。CLI `--import-task` 仍把这条分支写进开发者仓库：不 checkout，不改工作树，不移动 HEAD。
+
+终态仍只删自己的 `.agentforge/intake/<token>/`。completed 且有结果分支时，先成功保存 bundle 再删 intake；保存失败则留下 intake。失败、中断和被拒不存结果 bundle。不靠留下 intake 副本扛过重建。Compose 仍不挂 `$HOME`，API 仍不持有 Docker socket。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。

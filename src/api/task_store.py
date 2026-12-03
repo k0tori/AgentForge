@@ -53,6 +53,10 @@ class SqliteTaskStore:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN error_code TEXT")
         self._conn.commit()
 
+    @property
+    def path(self) -> str:
+        return self._path
+
     def acquire_owner(self) -> bool:
         """Take the single-writer lock. False means another live process holds it."""
         if self._owner_fd is not None:

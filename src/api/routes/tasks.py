@@ -303,6 +303,7 @@ async def get_task_bundle(task_id: uuid.UUID) -> Response:
             task_id=str(task.task_id),
             branch=expected,
             codebase_path=task.codebase_path,
+            database_path=task_manager.database_path or "",
         )
     except BundleRejectedError as exc:
         raise HTTPException(status_code=404, detail="result branch is not available") from exc
