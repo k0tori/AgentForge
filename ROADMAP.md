@@ -92,7 +92,13 @@ PR #6，head `72f2f7d09aa63e87dac5ceb5a2dd9a593a8888fa`。`API_KEY` 缺失或为
 
 任务成功后，CLI 从 API 取回这条结果分支的 git bundle，并把它写成 `--codebase` 里的 `refs/heads/agentforge/<task-id>`。不 checkout，不改工作树，不移动 HEAD，不自动 push。同名本地引用如果不是同一提交且不能快进，就拒绝，不覆盖。空密钥或错密钥不写任何新引用。
 
-未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、远端 push、清理 intake、把结果 checkout 到工作树。
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、清理 intake、把结果 checkout 到工作树。显式 `--push` 在 M9。
+
+## M9
+
+`--push` 默认关闭。加上之后，只在本地结果分支写成功时，把 `refs/heads/agentforge/<task-id>` 以非强制快进推到 `origin`（或 `--remote`）。不推当前分支，不 force-push，不 checkout，不改工作树，不移动 HEAD。远端不能快进时拒绝，本地和远端的结果引用都不被改写。空密钥、错密钥或本地冲突都不会 push。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、清理 intake、把结果 checkout 到工作树。
 
 ## 已知风险
 

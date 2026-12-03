@@ -23,6 +23,10 @@ class ResultBranchConflictError(BundleRejectedError):
     """A local branch of this name exists and cannot move forward."""
 
 
+class ResultBranchPushRejectedError(BundleRejectedError):
+    """The remote ref exists and cannot fast-forward to this result."""
+
+
 def export_bundle(repo: Path, branch: str) -> bytes:
     """Read one branch out of a repository. This does not update any ref."""
     _require_branch(branch)
@@ -91,6 +95,97 @@ def install_bundle(repo: Path, branch: str, payload: bytes) -> None:
             raise BundleRejectedError("refusing to move the current HEAD")
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def push_branch(repo: Path, branch: str, remote: str = "origin") -> None:
+    """Fast-forward one result branch. This command does not use a force option."""
+    _require_branch(branch)
+    _require_repo(repo)
+    head_before = _git_out(repo, "rev-parse", "HEAD")
+    full = f"refs/heads/{branch}"
+    local = _git(repo, "rev-parse", "--verify", full)
+    if local.returncode != 0:
+        raise BundleRejectedError("result branch is not available")
+    local_sha = local.stdout.strip()
+    refs_before = _ref_map(repo)
+    url = _remote_url(repo, remote)
+    pushed = _git(repo, "push", "--no-tags", url, f"{full}:{full}")
+    _drop_push_bookkeeping(repo, branch, refs_before)
+    if pushed.returncode != 0:
+        if _ref_map(repo) != refs_before or _git_out(repo, "rev-parse", "HEAD") != head_before:
+            raise BundleRejectedError("refusing to rewrite local refs after a rejected push")
+        detail = (pushed.stderr or pushed.stdout or "").lower()
+        rejected = (
+            "non-fast-forward" in detail
+            or "[rejected]" in detail
+            or "updates were rejected" in detail
+            or "failed to push some refs" in detail
+        )
+        if rejected:
+            raise ResultBranchPushRejectedError(
+                f"remote ref {branch} already exists and is not a fast-forward"
+            )
+        raise BundleRejectedError("could not push the result branch")
+    remote_sha = _ls_remote(repo, url, full)
+    if remote_sha != local_sha:
+        raise BundleRejectedError("could not push the result branch")
+    if _git_out(repo, "rev-parse", "HEAD") != head_before:
+        raise BundleRejectedError("refusing to move the current HEAD")
+    if _git_out(repo, "rev-parse", "--verify", full) != local_sha:
+        raise BundleRejectedError("refusing to rewrite the local result branch")
+    if _ref_map(repo) != refs_before:
+        raise BundleRejectedError("refusing to rewrite local refs other than the result branch")
+
+
+def _remote_url(repo: Path, remote: str) -> str:
+    if "\n" in remote or "\x00" in remote or not remote.strip():
+        raise BundleRejectedError("remote is not allowed")
+    if remote.startswith(("file://", "/", "./", "../")):
+        return remote
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}", remote):
+        raise BundleRejectedError("remote name is not allowed")
+    found = _git(repo, "remote", "get-url", remote)
+    url = found.stdout.strip()
+    if found.returncode != 0 or not url:
+        raise BundleRejectedError(f"remote {remote} is not configured")
+    return url
+
+
+def _ls_remote(repo: Path, url: str, full: str) -> str:
+    listed = _git(repo, "ls-remote", url, full)
+    if listed.returncode != 0:
+        raise BundleRejectedError("could not read the remote result branch")
+    lines = [line for line in listed.stdout.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    return lines[0].split()[0]
+
+
+def _ref_map(repo: Path) -> dict[str, str]:
+    listed = _git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+    if listed.returncode != 0:
+        raise BundleRejectedError("could not read local refs")
+    refs: dict[str, str] = {}
+    for line in listed.stdout.splitlines():
+        name, _, sha = line.rpartition(" ")
+        if name and sha:
+            refs[name] = sha
+    return refs
+
+
+def _drop_push_bookkeeping(repo: Path, branch: str, before: dict[str, str]) -> None:
+    """Remove remote-tracking refs a URL push may add. Leave every other ref untouched."""
+    after = _ref_map(repo)
+    for name, sha in after.items():
+        if name in before and before[name] == sha:
+            continue
+        if name.startswith("refs/remotes/") and name.endswith(f"/{branch}"):
+            _git(repo, "update-ref", "-d", name)
+            continue
+        if name not in before:
+            _git(repo, "update-ref", "-d", name)
+        else:
+            _git(repo, "update-ref", name, before[name])
 
 
 def _require_branch(branch: str) -> None:
