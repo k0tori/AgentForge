@@ -211,12 +211,20 @@ REDIS_URL=redis://localhost:6379
 ### 启动基础设施
 
 ```bash
-docker-compose up -d
+docker compose up -d postgres redis
 ```
 
 这会启动：
 - **PostgreSQL**（pgvector 扩展）— 端口 5432
 - **Redis** — 端口 6379
+
+不带服务名的 `docker compose up -d --build` 会构建并启动 `sandbox`、`executor`、`api-init` 和 `api`。`sandbox` 只是把镜像留在本地的一次性服务，不挂 Docker socket，也不常驻。`executor` 单独持有 Docker socket；`api` 以 uid 10002 运行，不挂 socket。任务库在卷 `agentforge-tasks` 的 `/var/lib/agentforge/tasks.sqlite`，重建容器不会丢掉任务记录。共享工作区是宿主路径 `/var/lib/agentforge/workspaces`，容器内外使用同一绝对路径。执行端把当时解析到的本地 image ID 记在卷 `executor-image-pins`。之后普通重启和 `up -d` 不会因为标签变了就换沙箱镜像。重建镜像后要使用新的 ID，按 `docs/sandbox.md` 删除钉文件，或只对一次进程设置 `SANDBOX_IMAGE_PIN_REFRESH=1`。只启动数据库时：
+
+```bash
+docker compose up -d postgres redis
+```
+
+这不会构建沙箱镜像。完整说明见 `docs/sandbox.md`。
 
 ### 运行测试
 
@@ -240,21 +248,28 @@ pytest -k "test_route"
 uvicorn src.main:app --reload
 ```
 
-API 文档：http://localhost:8000/docs
+健康检查不需要密钥：`GET /api/v1/health`。浏览器打开 http://localhost:8000/docs 不会自动带 `X-API-Key`，所以会返回 401。
 
 ### 提交任务
 
 ```bash
-# 创建任务（异步执行 PGE 循环）
+# 开发者入口是 CLI，见 docs/task-loop.md。它走下面这个 API，不在本进程跑任务。
+# 创建任务（异步执行 PGE 循环）。字段名是 intent。
+# 受保护路由需要 X-API-Key。空的 API_KEY 不会放行。
+# Compose 的本地值是 agentforge-local-dev-key，不写进镜像。健康检查不需要这个头。
+# 不调用模型的演示见 docs/task-loop.md。它默认关闭，结果不是 PGE 的 PASS。
 curl -X POST http://localhost:8000/api/v1/tasks/ \
   -H "Content-Type: application/json" \
-  -d '{"request": "参照 Note 资源，新增 Tag 资源并建立多对多关联"}'
+  -H "X-API-Key: agentforge-local-dev-key" \
+  -d '{"intent": "参照 Note 资源，新增 Tag 资源并建立多对多关联"}'
 
 # 查询任务状态
-curl http://localhost:8000/api/v1/tasks/{task_id}
+curl http://localhost:8000/api/v1/tasks/{task_id} \
+  -H "X-API-Key: agentforge-local-dev-key"
 
 # SSE 流式监听
-curl http://localhost:8000/api/v1/tasks/{task_id}/stream
+curl http://localhost:8000/api/v1/tasks/{task_id}/stream \
+  -H "X-API-Key: agentforge-local-dev-key"
 ```
 
 ---

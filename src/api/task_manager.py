@@ -1,16 +1,14 @@
-"""Task manager for tracking PGE task execution.
+"""Task manager for tracking task execution.
 
-State lives in memory (with TTL-based cleanup) **and** is dual-written to
-PostgreSQL through the persistence recorder.  The in-memory copy stays the
-source of truth for the running process — the database copy is what survives a
-restart, and it is written non-blockingly: see
-:mod:`src.storage.persistence`.
+Durable rows live in SQLite. The process cache is only for the live SSE queue.
+In-memory TTL cleanup applies when no database is bound.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -18,9 +16,19 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from src.storage.persistence import default_recorder as persistence
-
 logger = logging.getLogger(__name__)
+
+
+class WorkerBusyError(RuntimeError):
+    """Another live process already owns the task database."""
+
+
+class IdempotencyConflictError(RuntimeError):
+    """The idempotency key exists and the request body does not match."""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f"idempotency key already belongs to task {task_id}")
+        self.task_id = task_id
 
 
 class TaskStatus(StrEnum):
@@ -30,6 +38,7 @@ class TaskStatus(StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    INTERRUPTED = "interrupted"
 
 
 class TaskEvent(BaseModel):
@@ -51,7 +60,21 @@ class TaskState(BaseModel):
     completed_at: datetime | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
+    error_code: str | None = None
     events: list[TaskEvent] = Field(default_factory=list)
+    idempotency_key: str | None = None
+    request_hash: str | None = None
+
+
+_TERMINAL = frozenset({
+    TaskStatus.COMPLETED,
+    TaskStatus.FAILED,
+    TaskStatus.INTERRUPTED,
+})
+
+
+def _is_terminal(status: TaskStatus) -> bool:
+    return status in _TERMINAL
 
 
 class TaskManager:
@@ -63,13 +86,97 @@ class TaskManager:
     def __init__(self) -> None:
         self._tasks: dict[uuid.UUID, TaskState] = {}
         self._event_queues: dict[uuid.UUID, asyncio.Queue[TaskEvent]] = {}
+        self._store = None
+        self._started: set[uuid.UUID] = set()
+        self._owner = True
+
+    @property
+    def database_path(self) -> str | None:
+        """Path of the bound task database. Bundles are stored beside this file."""
+        store = self._store
+        if store is None:
+            return None
+        return store.path
+
+    def use_memory(self) -> None:
+        """Drop the persistent store and the in-memory cache. Used by tests."""
+        if self._store is not None:
+            self._store.close()
+            self._store = None
+        self._tasks.clear()
+        self._event_queues.clear()
+        self._started = set()
+        self._owner = True
+
+    def bind(self, path: str, *, owner: bool = True) -> int:
+        """Open the task database.
+
+        The owner is the only process that may execute tasks. It takes an
+        exclusive flock. A dead owner's lock is released by the kernel, so the
+        next owner marks that process's pending and running rows interrupted.
+        A second live process must pass owner=False to read. It does not
+        interrupt anything and it cannot execute.
+        """
+        from src.api.task_store import SqliteTaskStore
+
+        self.use_memory()
+        store = SqliteTaskStore(path)
+        if owner and not store.acquire_owner():
+            store.close()
+            raise WorkerBusyError(path)
+        self._store = store
+        self._owner = owner
+        if not owner:
+            return 0
+        for task in store.load_all():
+            self._tasks[task.task_id] = task
+            self._event_queues[task.task_id] = asyncio.Queue()
+        return self.mark_interrupted()
+
+    def mark_interrupted(self) -> int:
+        """Fail closed on tasks that were still executing when the previous owner stopped."""
+        from src.harness.workspace import published_branch_name
+
+        count = 0
+        for task in list(self._tasks.values()):
+            if task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+                continue
+            expected = published_branch_name(str(task.task_id))
+            recorded_name = str((task.result or {}).get("result_branch") or "").strip()
+            recorded = recorded_name or expected
+            task.status = TaskStatus.INTERRUPTED
+            task.error = (
+                "Process restarted while this task was in progress. "
+                "It was not resumed and did not succeed. "
+                f"Branch {recorded} is not an accepted result."
+            )
+            task.completed_at = datetime.now(UTC)
+            task.events.append(TaskEvent(event="interrupted", data={"status": TaskStatus.INTERRUPTED.value}))
+            self._persist(task)
+            self._settle_intake(task)
+            count += 1
+        return count
+
+    def _require_owner(self) -> None:
+        if self._store is not None and not self._owner:
+            raise WorkerBusyError("this process is not the task database owner")
+
+    def _persist(self, task: TaskState) -> None:
+        if self._store is not None:
+            self._store.upsert(task)
 
     def cleanup_old_tasks(self) -> int:
         """Remove tasks completed more than CLEANUP_THRESHOLD ago.
 
+        Persisted tasks stay until the operator deletes the database file.
+        Evicting them from memory would make GET 404 while a restart loaded
+        the same row again.
+
         Returns:
             Number of tasks removed
         """
+        if self._store is not None:
+            return 0
         now = datetime.now(UTC)
         to_remove = []
 
@@ -87,79 +194,254 @@ class TaskManager:
 
         return len(to_remove)
 
-    async def create_task(self, intent: str, codebase_path: str = "./toy-repo") -> TaskState:
-        """Create a new task and mirror it into the database."""
+    def create_task(
+        self,
+        intent: str,
+        codebase_path: str = "./toy-repo",
+        idempotency_key: str | None = None,
+        request_hash: str | None = None,
+    ) -> TaskState:
+        """Create a task, or return the existing row when the key and body match."""
+        self._require_owner()
+        if idempotency_key and self._store is not None:
+            existing = self._match_idempotency(idempotency_key, request_hash)
+            if existing is not None:
+                return existing
         task_id = uuid.uuid4()
         task = TaskState(
             task_id=task_id,
             intent=intent,
             codebase_path=codebase_path,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
         )
         self._tasks[task_id] = task
         self._event_queues[task_id] = asyncio.Queue()
-        await persistence.task_started(
-            task_id=task_id,
-            intent=intent,
-            codebase_path=codebase_path,
-        )
+        try:
+            self._persist(task)
+        except sqlite3.IntegrityError:
+            self._tasks.pop(task_id, None)
+            self._event_queues.pop(task_id, None)
+            if idempotency_key and self._store is not None:
+                existing = self._match_idempotency(idempotency_key, request_hash)
+                if existing is not None:
+                    return existing
+            raise
         return task
 
+    def _match_idempotency(self, key: str, request_hash: str | None) -> TaskState | None:
+        if self._store is None:
+            return None
+        found = self._store.find_by_idempotency_key(key)
+        if found is None:
+            return None
+        existing_id, existing_hash = found
+        if request_hash != existing_hash:
+            raise IdempotencyConflictError(existing_id)
+        return self._remember(existing_id)
+
+    def _remember(self, task_id: str) -> TaskState | None:
+        parsed = uuid.UUID(task_id)
+        found = self._tasks.get(parsed)
+        if found is not None:
+            return found
+        if self._store is None:
+            return None
+        found = self._store.get(task_id)
+        if found is None:
+            return None
+        self._tasks[found.task_id] = found
+        self._event_queues[found.task_id] = asyncio.Queue()
+        return found
+
+    def claim_execution(self, task_id: uuid.UUID) -> bool:
+        """Return True only for the first owner call that starts this task."""
+        if self._store is not None and not self._owner:
+            return False
+        if task_id in self._started:
+            return False
+        task = self._tasks.get(task_id)
+        if task is None or task.status != TaskStatus.PENDING:
+            return False
+        if self._store is not None and not self._store.try_claim(str(task_id)):
+            task.status = TaskStatus.RUNNING
+            return False
+        self._started.add(task_id)
+        return True
+
     def get_task(self, task_id: uuid.UUID) -> TaskState | None:
-        """Get task by ID."""
+        """Return the task. A bound store is read from SQLite, not a stale cache."""
+        if self._store is not None:
+            fresh = self._store.get(str(task_id))
+            if fresh is None:
+                self._tasks.pop(task_id, None)
+                return None
+            self._tasks[fresh.task_id] = fresh
+            self._event_queues.setdefault(fresh.task_id, asyncio.Queue())
+            return fresh
         return self._tasks.get(task_id)
 
-    async def update_status(self, task_id: uuid.UUID, status: TaskStatus) -> None:
-        """Update task status in memory and in the database."""
-        if task_id not in self._tasks:
-            return
-        task = self._tasks[task_id]
-        task.status = status
-        if status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
-            task.completed_at = datetime.now(UTC)
-        await persistence.task_status_changed(
-            task_id=task_id,
-            status=status.value,
-            completed_at=task.completed_at,
-        )
+    def record_branch(self, task_id: uuid.UUID, branch: str) -> None:
+        """Remember a branch that git already created while the task is still running.
 
-    async def set_result(self, task_id: uuid.UUID, result: dict[str, Any]) -> None:
-        """Set task result."""
-        if task_id not in self._tasks:
+        Status stays running. A later crash must not turn this into success.
+        """
+        self._require_owner()
+        task = self._tasks.get(task_id)
+        if task is None or _is_terminal(task.status):
             return
-        task = self._tasks[task_id]
-        task.result = result
+        payload = dict(task.result or {})
+        payload["result_branch"] = branch
+        payload["acceptance"] = "not_run"
+        payload["demo_completed"] = False
+        task.result = payload
+        self._persist(task)
+
+    def update_status(self, task_id: uuid.UUID, status: TaskStatus) -> None:
+        """Update task status."""
+        self._require_owner()
+        task = self._tasks.get(task_id)
+        if task is None or _is_terminal(task.status):
+            return
+        task.status = status
+        if _is_terminal(status):
+            task.completed_at = datetime.now(UTC)
+        self._persist(task)
+
+    def set_result(self, task_id: uuid.UUID, result: dict[str, Any]) -> None:
+        """Set task result. An interrupted task stays interrupted."""
+        self._require_owner()
+        task = self._tasks.get(task_id)
+        if task is None or _is_terminal(task.status):
+            return
+        from src.llm.redact import sanitize_payload
+
+        task.result = sanitize_payload(result)
         task.status = TaskStatus.COMPLETED
         task.completed_at = datetime.now(UTC)
-        await persistence.task_status_changed(
-            task_id=task_id,
-            status=TaskStatus.COMPLETED.value,
-            completed_at=task.completed_at,
-        )
+        self._persist(task)
+        self._settle_intake(task)
 
-    async def set_error(self, task_id: uuid.UUID, error: str) -> None:
-        """Set task error."""
-        if task_id not in self._tasks:
+    def set_error(
+        self,
+        task_id: uuid.UUID,
+        error: str,
+        *,
+        code: str | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        """Record a failure. An interrupted task stays interrupted."""
+        from src.llm.redact import sanitize, sanitize_payload
+
+        self._require_owner()
+        task = self._tasks.get(task_id)
+        if task is None or _is_terminal(task.status):
             return
-        task = self._tasks[task_id]
-        task.error = error
+        task.error = sanitize(error)
+        task.error_code = code
+        if result is not None:
+            task.result = sanitize_payload(result)
         task.status = TaskStatus.FAILED
         task.completed_at = datetime.now(UTC)
-        await persistence.task_status_changed(
-            task_id=task_id,
-            status=TaskStatus.FAILED.value,
-            completed_at=task.completed_at,
+        self._persist(task)
+        self._settle_intake(task)
+
+    def _settle_intake(self, task: TaskState) -> None:
+        from src.intake_lifecycle import settle_intake
+
+        raw = ""
+        if isinstance(task.result, dict):
+            raw = str(task.result.get("result_branch") or "")
+        settle_intake(
+            task_id=str(task.task_id),
+            status=task.status.value,
+            codebase_path=task.codebase_path,
+            result_branch=raw if raw.strip() else None,
+            database_path=self.database_path or "",
+            record_result_branch=lambda branch: self._record_recovered_branch(task, branch),
         )
+
+    def _record_recovered_branch(self, task: TaskState, branch: str) -> bool:
+        """Write one intake ref onto a failed or interrupted result.
+
+        Status, acceptance, final verdict, error, and error code stay as they
+        are. ``demo_completed`` is not changed.
+        """
+        from src.harness.workspace import published_branch_name
+
+        if task.status not in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+            return False
+        if branch != published_branch_name(str(task.task_id)):
+            return False
+        previous = None if task.result is None else dict(task.result)
+        if previous and str(previous.get("result_branch") or "").strip():
+            return False
+        payload = dict(previous or {})
+        payload["result_branch"] = branch
+        task.result = payload
+        try:
+            self._persist(task)
+        except Exception:
+            logger.warning("Could not record the recovered result branch")
+            task.result = previous
+            return False
+        if not self._recovered_branch_landed(task, branch, previous):
+            task.result = previous
+            try:
+                self._persist(task)
+            except Exception:
+                logger.warning("Could not restore the task result after a failed branch write")
+            return False
+        return True
+
+    def _recovered_branch_landed(self, task: TaskState, branch: str, previous: dict[str, Any] | None) -> bool:
+        if self._store is None:
+            return True
+        fresh = self._store.get(str(task.task_id))
+        if fresh is None or fresh.status != task.status:
+            return False
+        if fresh.error != task.error or fresh.error_code != task.error_code:
+            return False
+        if not isinstance(fresh.result, dict) or fresh.result.get("result_branch") != branch:
+            return False
+        before = previous or {}
+        for key in ("acceptance", "final_verdict", "demo_completed"):
+            if fresh.result.get(key) != before.get(key):
+                return False
+        return True
 
     async def emit_event(self, task_id: uuid.UUID, event: TaskEvent) -> None:
         """Emit an SSE event for a task."""
+        from src.llm.redact import sanitize_payload
+
+        self._require_owner()
+        safe = TaskEvent(
+            event=event.event,
+            data=sanitize_payload(event.data) if isinstance(event.data, dict) else {},
+            timestamp=event.timestamp,
+        )
         if task_id in self._tasks:
-            self._tasks[task_id].events.append(event)
+            self._tasks[task_id].events.append(safe)
+            self._persist(self._tasks[task_id])
         if task_id in self._event_queues:
-            await self._event_queues[task_id].put(event)
+            await self._event_queues[task_id].put(safe)
 
     async def event_stream(self, task_id: uuid.UUID):
         """Yield SSE events for a task."""
-        if task_id not in self._event_queues:
+        task = self._tasks.get(task_id)
+        if task is None:
+            return
+        if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+            yield TaskEvent(
+                event="task_complete",
+                data={
+                    "task_id": str(task_id),
+                    "status": task.status.value,
+                    "result": task.result,
+                    "error": task.error,
+                    "error_code": task.error_code,
+                },
+            )
             return
 
         queue = self._event_queues[task_id]
@@ -173,18 +455,19 @@ class TaskManager:
 
             # Check if task is done
             task = self._tasks.get(task_id)
-            if task and task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+            if task and task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED):
                 # Yield final event
                 yield TaskEvent(
                     event="task_complete",
-                    data={
-                        "task_id": str(task_id),
-                        "status": task.status.value,
-                        "result": task.result,
-                        "error": task.error,
-                    },
-                )
-                break
+                data={
+                    "task_id": str(task_id),
+                    "status": task.status.value,
+                    "result": task.result,
+                    "error": task.error,
+                    "error_code": task.error_code,
+                },
+            )
+            break
 
 
 # Global task manager instance

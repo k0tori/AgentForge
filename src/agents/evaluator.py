@@ -17,9 +17,11 @@ from src.harness.evaluation.fresh_context import (
 )
 from src.harness.evaluation.provenance import attribute_failures, format_for_generator
 from src.harness.evaluation.rubric import compute_verdict
+from src.harness.sandbox.session import sandbox_session
 from src.tools.file_ops import read_file
 from src.tools.test_ops import run_lint, run_tests
 from src.utils.json_extract import extract_json
+from src.workflow.sprints import active_criteria
 from src.workflow.state import AgentState, Criterion
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,41 @@ def _format_sensor_info(sensor_results: dict) -> str:
     return info
 
 
+def assess_sensors(sensor_results: dict) -> tuple[bool, str]:
+    """Return whether pytest and ruff both ran cleanly, plus a short explanation."""
+    if sensor_results.get("error") and "tests" not in sensor_results:
+        return False, f"Sensors failed to run: {sensor_results['error']}"
+
+    notes: list[str] = []
+    ok = True
+
+    tests = sensor_results.get("tests")
+    if not isinstance(tests, dict):
+        ok = False
+        notes.append("Tests did not run.")
+    else:
+        exit_code = tests.get("exit_code", 1)
+        failed = int(tests.get("failed", 0) or 0)
+        if exit_code != 0 or failed:
+            ok = False
+            notes.append(
+                f"Tests failed (exit={exit_code}, passed={tests.get('passed', 0)}, failed={failed})."
+            )
+            output = tests.get("output") or ""
+            if output:
+                notes.append(str(output)[-1500:])
+
+    lint = sensor_results.get("lint")
+    if not isinstance(lint, dict):
+        ok = False
+        notes.append("Lint did not run.")
+    elif lint.get("exit_code", 1) != 0:
+        ok = False
+        notes.append(f"Lint failed (exit={lint.get('exit_code')}, issues={lint.get('issue_count', 0)}).")
+
+    return ok, "\n".join(notes)
+
+
 class EvaluatorAgent(BaseAgent):
     """Evaluator: independently evaluates code against the sprint contract.
 
@@ -92,6 +129,8 @@ class EvaluatorAgent(BaseAgent):
         """Evaluate code against sprint contract with fresh context isolation."""
         code_diff = state.get("code_diff", "")
         contract = state.get("sprint_contract", [])
+        active = active_criteria(state)
+        active_ids = {c.get("id") for c in active}
         codebase_path = state.get("codebase_path", "./toy-repo")
 
         # The Evaluator tests (and now also inspects) the sprint workspace, never
@@ -105,7 +144,9 @@ class EvaluatorAgent(BaseAgent):
             )
 
         # CRITICAL: Build isolated input — only code_diff + sprint_contract
-        eval_input = self.fresh_context.build_eval_input(code_diff, contract)
+        eval_input = self.fresh_context.build_eval_input(code_diff, active)
+        if not self.fresh_context.validate_no_leakage(eval_input, state):
+            raise RuntimeError("Evaluator input includes the generator execution trace")
 
         # Read conventions
         conventions_path = f"{codebase_path}/CONVENTIONS.md"
@@ -146,9 +187,17 @@ class EvaluatorAgent(BaseAgent):
                 "DISABLED in this configuration — no independent test or lint run "
                 "was performed. Judge only from the diff and the current files."
             )
+            # Nothing was measured, so nothing can gate on it.  Leaving this False
+            # would make an unmeasured arm fail the sensor gate by construction.
+            sensors_passed, sensor_detail = True, ""
         else:
-            sensor_results = await self._run_sensors(sprint_workspace)
+            task_id = str(state.get("task_id") or "task")
+            with sandbox_session(sprint_workspace, task_id=task_id, role="evaluate"):
+                sensor_results = await self._run_sensors(sprint_workspace)
+            sensors_passed, sensor_detail = assess_sensors(sensor_results)
             user += _format_sensor_info(sensor_results)
+            if not sensors_passed and sensor_detail:
+                user += f"\n\n## Sensor Gate\n{sensor_detail}"
         messages = self._build_messages(system, user)
 
         # Call LLM for reasoning sensors (regular chat + JSON parsing)
@@ -159,10 +208,14 @@ class EvaluatorAgent(BaseAgent):
         # Update contract statuses
         updated_contract = []
         for criterion in contract:
+            if criterion.get("id") not in active_ids:
+                updated_contract.append(criterion)
+                continue
             c = Criterion(**criterion)
             for eval_criterion in result.get("criteria_results", []):
                 if eval_criterion.get("id") == c.id:
-                    c.status = eval_criterion.get("status", "FAIL")
+                    raw_status = eval_criterion.get("status", "FAIL")
+                    c.status = raw_status if raw_status in ("PASS", "FAIL") else "FAIL"
                     c.evidence = eval_criterion.get("evidence", "")
                     break
             updated_contract.append(c.model_dump())
@@ -192,7 +245,9 @@ class EvaluatorAgent(BaseAgent):
         blocking = result.get("blocking_issues", [])
         feedback = result.get("feedback", "")
         eval_feedback = None
-        has_fail = any(c["status"] == "FAIL" for c in updated_contract)
+        has_fail = any(
+            c["status"] == "FAIL" for c in updated_contract if c.get("id") in active_ids
+        ) or not sensors_passed
         if has_fail:
             passed = [c for c in updated_contract if c["status"] == "PASS"]
             parts = []
@@ -206,6 +261,8 @@ class EvaluatorAgent(BaseAgent):
                 parts.append("Already passing (DO NOT break these):\n" + json.dumps(passed, indent=2))
             parts.append("Issues found:\n" + json.dumps(blocking, indent=2))
             parts.append("Feedback:\n" + feedback)
+            if not sensors_passed:
+                parts.append("Computational sensors failed:\n" + sensor_detail)
             eval_feedback = "\n\n".join(parts)
 
         # Compute sprint-level verdict (for report only, not routing)
@@ -236,6 +293,8 @@ class EvaluatorAgent(BaseAgent):
             # Where the failing tests came from — for the report, and for the
             # Generator via eval_feedback.
             "failure_attribution": failure_attribution.as_dict(),
+            "sensors_passed": sensors_passed,
+            "error": None,
         }
 
     async def _run_sensors(self, sprint_workspace: str) -> dict:

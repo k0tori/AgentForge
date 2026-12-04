@@ -58,11 +58,15 @@ def _as_int(value: object) -> int | None:
         return None
 
 
-def _parse_criteria(raw: object, limit: int) -> list[Criterion]:
+def _parse_criteria(raw: object, limit: int, sprint_id: int = 1) -> list[Criterion]:
     """Parse a criteria list defensively, forcing Default-FAIL on every entry.
 
     A malformed entry must not kill the whole plan — it is dropped instead.
     Default-FAIL is applied here rather than trusted from the LLM's output.
+
+    ``sprint_id`` is stamped here rather than trusted from the model: the harness
+    filters the active contract by ``sprint_id == current_sprint``, so a criterion
+    that carries the wrong (or default) sprint would silently stop being judged.
     """
     if not isinstance(raw, list):
         return []
@@ -73,7 +77,11 @@ def _parse_criteria(raw: object, limit: int) -> list[Criterion]:
         if not item.get("id") or not item.get("description"):
             continue
         try:
-            out.append(Criterion(id=str(item["id"]), description=str(item["description"])))
+            out.append(Criterion(
+                id=str(item["id"]),
+                description=str(item["description"]),
+                sprint_id=sprint_id,
+            ))
         except ValueError:
             continue
     return out[:limit]
@@ -133,7 +141,6 @@ class PlannerAgent(BaseAgent):
 
         # Extract JSON from response
         result = extract_json(content)
-
         plan = self._build_plan(result)
 
         return {
@@ -142,6 +149,7 @@ class PlannerAgent(BaseAgent):
             "sprint_contract": [dict(c) for c in plan[0]["criteria"]],
             "current_sprint": 1,
             "total_sprints": len(plan),
+            "error": None,
         }
 
     def _build_plan(self, result: dict) -> list[dict]:
@@ -168,7 +176,7 @@ class PlannerAgent(BaseAgent):
                 id=new_id,
                 description=str(raw.get("description") or f"Sprint {new_id}"),
                 dependencies=[d for d in (raw.get("dependencies") or []) if isinstance(d, int)],
-                criteria=_parse_criteria(raw.get("criteria"), self.max_criteria),
+                criteria=_parse_criteria(raw.get("criteria"), self.max_criteria, new_id),
             ))
 
         # Remap dependencies through the id normalisation so they stay meaningful.
@@ -187,7 +195,8 @@ class PlannerAgent(BaseAgent):
         # sprints for leaving the project mid-flight, which is legitimate.
         final = steps[-1]
         final.criteria = _dedupe(final.criteria + [
-            Criterion(id=m["id"], description=m["description"]) for m in MANDATORY_CRITERIA
+            Criterion(id=m["id"], description=m["description"], sprint_id=final.id)
+            for m in MANDATORY_CRITERIA
         ])
 
         return [step.model_dump() for step in steps]
@@ -203,9 +212,15 @@ class PlannerAgent(BaseAgent):
             merged.extend(step.criteria)
         merged.extend(top_level)
         description = "; ".join(s.description for s in steps) or "Complete the request"
+        # Everything now belongs to sprint 1, so re-stamp the ids: a criterion
+        # still tagged with its old sprint would be filtered out of the active
+        # contract and never judged.
+        restamped = [
+            Criterion(id=c.id, description=c.description, sprint_id=1) for c in _dedupe(merged)
+        ]
         return Step(
             id=1,
             description=description[:500],
             dependencies=[],
-            criteria=_dedupe(merged)[: self.max_criteria],
+            criteria=restamped[: self.max_criteria],
         )

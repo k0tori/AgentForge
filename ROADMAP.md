@@ -1,0 +1,165 @@
+# AgentForge 路线
+
+## 目标用户
+
+要在自己的仓库里把一个功能需求变成可审查 diff 的开发者。他们用 CLI 或 HTTP API，不先要聊天界面。
+
+## 核心用例
+
+1. 提交一个代码任务，指定本地仓库路径。
+2. 查询任务是在跑、失败、被中断，还是完成。
+3. 完成后在独立 git 分支上看 diff，当前工作区不被覆盖。
+4. 进程重启后仍能查到已完成的结果；当时还在跑的任务被标成中断，而不是一直 running。
+
+## 非目标
+
+- 多角色编排、RAGAS、回放、校准套件
+- Web UI
+- 用真实大模型分数证明生成质量
+
+## Backlog
+
+### P0
+
+- [x] 任务记录落在 SQLite，重启可查
+- [x] 前一个执行进程退出后，在途任务标为 `interrupted`；活着的执行进程不会被第二个进程回收
+- [x] 确定性演示默认关闭：打开后只写 `.agentforge/` 下的副本，并提交到分支
+- [x] 相同幂等键和相同请求复用任务；请求不同则 409。工作区不被覆盖
+
+### P1
+
+- [ ] 真实模型 smoke 只在已有凭据时跑，并单独报告，不与确定性闭环混为一谈
+- [x] API 进程不再直接持有 Docker socket（M3，`03e02cbc65f52ade5acd85c0d06a54d9be6cca5e`）
+- [x] 沙箱镜像随默认 Compose 构建发布，并在进程内固定本地 image ID（M4，`2308ac5921ed261da028744ecd8c7eb6773490fa`）
+
+## 本轮（M1）完成标准
+
+- 文档里的确定性请求能在 `.agentforge/` 下的 toy-repo 副本上产生分支和 diff
+- 演示结果的 `acceptance` 是 `not_run`，`final_verdict` 不是 PASS
+- 持锁进程退出后，`GET` 返回完成结果或 `interrupted`
+- 第二个进程不能把活着的任务收成 interrupted，并且 GET 读到的是 SQLite 里的当前状态
+- `pytest tests/integration/test_task_lifecycle.py tests/integration/test_task_processes.py` 在 CI 的 test job 里跑
+- `SANDBOX_MODE=docker pytest tests/sandbox -m sandbox` 在 CI 的 sandbox job 里跑
+- 沙箱默认仍是 docker，不可用时不退回宿主执行
+
+## M1 已验收
+
+验收范围只有三件事：单写进程、SQLite 持久任务记录、确定性演示闭环。
+
+这不包括真实 PGE 模型质量，也不包括多 worker 执行。
+
+- head：`1c82cdd8b8b484e826019a85e7eede77d46fff83`
+- CI：push [45155636618](https://github.com/k0tori/AgentForge/actions/runs/45155636618) 与 pull_request [45155642750](https://github.com/k0tori/AgentForge/actions/runs/45155642750)，test 与 sandbox 都成功
+- 双进程证据：`tests/integration/test_task_processes.py`（活进程不被回收、退出后才 interrupted、publish 跨进程锁）
+
+## M2
+
+默认 PGE 路径遇到缺密钥、Docker 不可用、镜像不在本地、模型超时或失败时，任务在有限时间内变成 `failed`，`final_verdict` 不是 PASS，错误可在重启后查询。检索依赖不可用时任务可以继续，结果里带 `retrieval_unavailable`。
+
+故障注入在 `tests/unit/test_failure_reporting.py` 和 `tests/integration/test_pge_failures.py`。它们不调用付费模型，也不代替 `tests/sandbox` 的真实容器证据。
+
+超时的边界：截止时间会取消正在 `await` 的协程，并让本次沙箱子进程在轮询中被杀掉、容器被删除。已经进入 `subprocess` 的 git 命令会跑完这一条，但不会再开始下一条，也不会把任务收成 PASS。它不会把任意后台线程停掉。
+
+M1 与 M2 已按限定范围在 PR #2 验收并冻结，head 是 `0f4cad76861032b3d6666eff94256340271f440a`。这不包括真实模型质量，也不包括多 worker。
+
+## M3 已验收
+
+PR #3，head `03e02cbc65f52ade5acd85c0d06a54d9be6cca5e`。API 不持有 Docker socket；执行端通过 Unix socket 只跑 pytest/ruff。重启只回收本安装标识下的容器。
+
+## M4 已验收
+
+PR #4，head `2308ac5921ed261da028744ecd8c7eb6773490fa`。默认 `docker compose up -d --build` 构建沙箱镜像，不再依赖单独的 sandbox profile。执行端在进程内固定 `docker image inspect` 的本地 image ID，`docker run` 使用这个 ID，`--pull never`。这不是 registry digest，重启会重新解析当前标签。镜像不在本地或已固定的 ID 被删除时失败，不拉取，不在宿主执行。
+
+未做：真实模型 smoke、git 发布进沙箱、多 worker、UI、POSIX ACL、容器逃逸证明、向外部仓库推镜像。
+
+## M5 已验收
+
+PR #5，head `b31a501b2631c0efa39c3faee6e81bcb4913bdf9`。不带服务名的 `docker compose up -d --build` 拉起 API、Postgres、Redis、executor 和一次性 sandbox。确定性演示、缺密钥的 PGE 失败，以及重建 API 后的任务记录都走真实 HTTP。这不包括把宿主机上的任意仓库直接交给 CLI。
+
+## M6 已验收
+
+PR #6，head `72f2f7d09aa63e87dac5ceb5a2dd9a593a8888fa`。`API_KEY` 缺失或为空时，受保护路由返回 401。健康检查不鉴权，也不返回密钥。镜像里没有默认密钥。Compose 只在本地注入 `agentforge-local-dev-key`。
+
+## M7
+
+`agentforge` CLI 是这条本地整栈的 HTTP 客户端。开发者把宿主机上已经有 HEAD 的一个 Git 仓库交给它。CLI 只上传这个仓库的副本，API 把副本放在自己的 `.agentforge/intake/` 里再发布到独立分支。原来的工作树不被覆盖。Compose 不挂 `$HOME`。CLI 不在本进程调用 `run_task`。
+
+验收路径是确定性演示。没有模型密钥时不会改成宿主执行，也不会把 Docker socket 交给 API。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 push 到远端、清理 intake 副本。本地结果分支的写回在 M8。
+
+## M8
+
+任务成功后，CLI 从 API 取回这条结果分支的 git bundle，并把它写成 `--codebase` 里的 `refs/heads/agentforge/<task-id>`。不 checkout，不改工作树，不移动 HEAD，不自动 push。同名本地引用如果不是同一提交且不能快进，就拒绝，不覆盖。空密钥或错密钥不写任何新引用。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、清理 intake、把结果 checkout 到工作树。显式 `--push` 在 M9。
+
+## M9
+
+`--push` 默认关闭。加上之后，只在本地结果分支写成功时，把 `refs/heads/agentforge/<task-id>` 以非强制快进推到 `origin`（或 `--remote`）。不推当前分支，不 force-push，不 checkout，不改工作树，不移动 HEAD。远端不能快进时拒绝，本地和远端的结果引用都不被改写。空密钥、错密钥或本地冲突都不会 push。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树。intake 副本的清理在 M10。
+
+## M10
+
+任务进入终态后，API 只删除这个任务自己的 `.agentforge/intake/<token>/`。正在跑的任务保留自己的副本。别的 token、宿主机仓库、工作树和 HEAD 都不碰。已完成任务在删除前把 `refs/heads/agentforge/<task-id>` 存成 `.agentforge/results/<task-id>.bundle`，所以 `GET /api/v1/tasks/{id}/bundle` 在副本消失后仍导出同一条分支。失败、中断和被拒的任务也删掉自己的 intake。导入失败时的回滚保持原样。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树。
+
+## M11
+
+已完成任务的结果 bundle 和任务库写在同一目录。`TASK_DB_PATH` 是 `/var/lib/agentforge/tasks.sqlite` 时，文件在 `/var/lib/agentforge/results/<task-id>.bundle`，跟着 `agentforge-tasks` 卷走。本地默认 `.agentforge/tasks.sqlite` 仍把 bundle 放在 `.agentforge/results/`。API 容器重建之后，先前 completed 的任务还能查到，`GET /api/v1/tasks/{id}/bundle` 仍只导出 `refs/heads/agentforge/<task-id>`。CLI `--import-task` 仍把这条分支写进开发者仓库：不 checkout，不改工作树，不移动 HEAD。
+
+终态仍只删自己的 `.agentforge/intake/<token>/`。completed 且有结果分支时，先成功保存 bundle 再删 intake；保存失败则留下 intake。失败、中断和被拒不存结果 bundle。不靠留下 intake 副本扛过重建。Compose 仍不挂 `$HOME`，API 仍不持有 Docker socket。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树。
+
+## M12
+
+执行端把本地沙箱 image ID 的钉写进自己的卷 `executor-image-pins`，路径是 `/var/lib/agentforge/image-pins/<SANDBOX_EXECUTOR_ID>`。进程重启和容器重建后仍读这个钉。已有有效钉、且该 ID 还在本地时，不再 `docker image inspect` 当前 `SANDBOX_IMAGE` 标签，即使标签已经指向别的本地镜像。没有钉的第一次启动才解析当前标签并写入。钉上的 ID 不在本地，或钉文件不可用时，走 `image_missing` / `sandbox_image_missing`，不拉取，不在宿主执行，也不改用当前标签。`docker run` 仍使用这个本地 ID 和 `--pull never`。这不是 registry digest，也不向外部仓库推镜像。
+
+这个卷只挂在执行端上，不挂到 API，也不是任务库卷。Compose 不挂 `$HOME`。卷名带 Compose 项目前缀，钉文件再按 `SANDBOX_EXECUTOR_ID` 分开，两个 Compose 项目不能共用一个钉。API 仍不持有 Docker socket。
+
+显式刷新才改用新的本地 ID：删掉该标识的钉文件后重启执行端，或只对一次进程设置 `SANDBOX_IMAGE_PIN_REFRESH=1`。不要把这个变量写进 Compose 服务环境。普通重启和普通 `up -d` 不刷新。刷新时如果当前标签不在本地，旧钉保持原样。
+
+M3–M11 的行为保留：重启只回收本安装标识下的容器；CLI 仍是 HTTP 客户端，`--push` 默认关，不 force-push，不 checkout，不改开发者 HEAD 或工作树；intake 终态清理和结果 bundle 持久化不变。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明。
+
+## M13
+
+终态是 `failed` 或 `interrupted`（含发布被拒后记成 failed）时，如果任务结果里已经有 `result_branch`，并且这条分支就在该任务自己的 intake 副本上，先按 completed 的同一套规则把 bundle 写到任务库旁边的 `results/<task-id>.bundle`，成功后再删这份 intake。Compose 下仍是 `/var/lib/agentforge/results/`。导出或保存失败则留下这份 intake。没有记下 `result_branch`，或记下的名字在 intake 上并不存在时，不写 bundle，只删这份 intake。不会因为 `published_branch_name()` 的期望名去导出或编造分支。缺密钥的 PGE 失败仍然没有 bundle，`GET /bundle` 仍是 404。
+
+状态保持 `failed` / `interrupted`。不改成 completed，不改 `acceptance` / `final_verdict`，也不把这条分支当成验收通过。中断错误里“该分支不是已接受的结果”仍然成立。
+
+`GET /api/v1/tasks/{id}/bundle` 对已经存了 bundle 的 failed/interrupted 任务返回同一份只含 `refs/heads/agentforge/<task-id>` 的 bundle；没有 bundle 时仍 404。鉴权与 completed 相同。API 容器重建后，同一 `GET` 的正文不变。
+
+普通跑任务仍只在 `status == completed` 时自动把分支写进开发者仓库。`--import-task` 可以给“已有 `result_branch` 且 bundle 可取”的 failed/interrupted 任务写入该引用：不 checkout，不改工作树，不移动 HEAD。成功写入后，打印的 summary 仍是原来的 failed/interrupted 状态和错误，进程以非 0 退出。`--push` 仍只在 summary status 为 completed 时推送。
+
+M7–M12 保留：执行端镜像钉仍跨重启持久化；completed 的 bundle 路径和重建后可取行为不变；终态仍只删自己的 intake；API 不持有 Docker socket；Compose 不挂 `$HOME`；`--push` 默认关，不 force-push，不 checkout。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明。
+
+## M14
+
+终态是 `failed` 或 `interrupted` 时，先走 M13。结果里已经有 `result_branch`，并且这个名字就在该任务自己的 intake 上，先把 bundle 写到任务库旁边的 `results/<task-id>.bundle`，成功后再删这份 intake。Compose 下仍是 `/var/lib/agentforge/results/`。导出或保存失败则留下这份 intake。已经记下的名字在 intake 上并不存在时，不用 `published_branch_name()` 顶替，不写 bundle，只删这份 intake。
+
+只有 `result_branch` 缺失或为空时，才检查这份 intake 上是否已经有 `refs/heads/agentforge/<task-id>`。不扫别的 token，也不从错误正文里解析或编造分支名。引用不存在就只删这份 intake，不写 bundle，也不补写 `result_branch`。引用存在时，按 completed 的同一套规则导出只含这一条引用的 bundle。成功后把 `result_branch` 写进这条任务已有的 result。status、acceptance、final_verdict、error / error_code 保持 failed 或 interrupted，不改成 completed，不把 `demo_completed` 变成 true，也不把这条分支当成验收通过。然后再删这份 intake。导出、保存，或写回 `result_branch` 失败时，留下这份 intake。
+
+`GET /api/v1/tasks/{id}/bundle` 对这样补记下的任务返回同一份单引用 bundle。API 容器重建后正文不变。没有这条引用的失败（例如缺密钥的 PGE）仍是 404。鉴权与 completed 相同。
+
+普通跑任务仍只在 `status == completed` 时自动把分支写进开发者仓库。`--import-task` 可以写入这次补记下的 failed / interrupted 引用：不 checkout，不改工作树，不移动 HEAD。成功写入后，summary 仍是原来的 failed / interrupted 状态和错误，进程以非 0 退出。`--push` 仍只在 summary status 为 completed 时推送。
+
+M7–M13 保留：执行端镜像钉仍跨重启持久化；completed 的 bundle 路径和重建后可取行为不变；终态仍只删自己的 intake；API 不持有 Docker socket；Compose 不挂 `$HOME`；`--push` 默认关，不 force-push，不 checkout。
+
+未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、取消/重试/列表任务、扩大 CLI 范围。
+
+## 已知风险
+
+- 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
+- 确定性路径是演示。`completed` 只表示分支写完，不表示 PGE 验收通过。
+- 发布用跨进程文件锁。锁在临时目录，按仓库路径分开。
+- 进程在 git 提交或写出结果分支之后、把分支名写进 `result_branch` 之前退出时，任务是 `interrupted`（或已经收成 `failed` 但没记下分支）。如果这份 intake 上已经有 `refs/heads/agentforge/<task-id>`，结算会导出这一条并补记 `result_branch`，状态仍是 failed 或 interrupted，不能当成成功。只写在错误说明里、intake 上没有的名字不会被导出。已经记下但并不存在的名字不会改用期望名顶替。
+- `executor` 持有 Docker socket。`api` 不挂 socket、不以 root 运行、镜像里没有 docker CLI。沙箱容器不挂 socket、不带宿主环境、无网络。执行端被攻破仍然等于宿主 Docker 权限；容器逃逸不在这条边界里被证明不可能。
+- 沙箱钉是执行端卷上的本地 image ID，不是 registry digest。普通重启不会跟着 `SANDBOX_IMAGE` 标签走。有意重建镜像后要按 `docs/sandbox.md` 显式刷新，否则仍用旧 ID；旧 ID 被删掉时运行失败，不会悄悄改用新标签。
+- 没有配置 `DEEPSEEK_API_KEY`。真实模型 smoke 未跑。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。

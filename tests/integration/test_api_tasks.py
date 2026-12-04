@@ -10,21 +10,22 @@ from fastapi.testclient import TestClient
 from src.api.task_manager import TaskStatus, task_manager
 from src.main import app
 
+_TEST_API_KEY = "test-api-key"
+
 
 @pytest.fixture
-def client():
-    """Create test client."""
-    return TestClient(app)
+def client(monkeypatch: pytest.MonkeyPatch):
+    """Create test client with the key the process is configured to require."""
+    monkeypatch.setattr("src.config.settings.API_KEY", _TEST_API_KEY)
+    return TestClient(app, headers={"X-API-Key": _TEST_API_KEY})
 
 
 @pytest.fixture(autouse=True)
 def clear_task_manager():
     """Clear task manager between tests."""
-    task_manager._tasks.clear()
-    task_manager._event_queues.clear()
+    task_manager.use_memory()
     yield
-    task_manager._tasks.clear()
-    task_manager._event_queues.clear()
+    task_manager.use_memory()
 
 
 class TestCreateTask:
@@ -93,15 +94,15 @@ class TestGetTask:
 class TestTaskManager:
     """Test TaskManager directly.
 
-    The mutating methods are ``async`` because they dual-write to the database
-    (design doc 12.1 / batch 2.3).  Persistence is disabled for the whole
-    integration suite by the autouse fixture in ``conftest.py``.
+    The mutating methods are synchronous: durable rows live in SQLite and the
+    process cache only holds the live SSE queue.  Persistence to PostgreSQL is a
+    separate side channel owned by the PGE run itself.
     """
 
     async def test_create_task(self):
         """Should create a task with correct fields."""
         manager = task_manager
-        task = await manager.create_task("test intent", "./toy-repo")
+        task = manager.create_task("test intent", "./toy-repo")
         assert task.intent == "test intent"
         assert task.codebase_path == "./toy-repo"
         assert task.status == TaskStatus.PENDING
@@ -109,7 +110,7 @@ class TestTaskManager:
     async def test_get_task(self):
         """Should retrieve task by ID."""
         manager = task_manager
-        task = await manager.create_task("test")
+        task = manager.create_task("test")
         retrieved = manager.get_task(task.task_id)
         assert retrieved is not None
         assert retrieved.task_id == task.task_id
@@ -117,16 +118,16 @@ class TestTaskManager:
     async def test_update_status(self):
         """Should update task status."""
         manager = task_manager
-        task = await manager.create_task("test")
-        await manager.update_status(task.task_id, TaskStatus.RUNNING)
+        task = manager.create_task("test")
+        manager.update_status(task.task_id, TaskStatus.RUNNING)
         assert manager.get_task(task.task_id).status == TaskStatus.RUNNING
 
     async def test_set_result(self):
         """Should set result and mark as completed."""
         manager = task_manager
-        task = await manager.create_task("test")
+        task = manager.create_task("test")
         result = {"verdict": "PASS"}
-        await manager.set_result(task.task_id, result)
+        manager.set_result(task.task_id, result)
         updated = manager.get_task(task.task_id)
         assert updated.status == TaskStatus.COMPLETED
         assert updated.result == result
@@ -134,8 +135,8 @@ class TestTaskManager:
     async def test_set_error(self):
         """Should set error and mark as failed."""
         manager = task_manager
-        task = await manager.create_task("test")
-        await manager.set_error(task.task_id, "Something went wrong")
+        task = manager.create_task("test")
+        manager.set_error(task.task_id, "Something went wrong")
         updated = manager.get_task(task.task_id)
         assert updated.status == TaskStatus.FAILED
         assert updated.error == "Something went wrong"

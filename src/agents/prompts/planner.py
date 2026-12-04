@@ -8,6 +8,7 @@ Your job is to analyze the user's request and the existing codebase, then produc
 - Do NOT write implementation details — only high-level steps
 - Maximum 5 sprints, maximum 10 criteria PER SPRINT
 - Each criterion must be specific and verifiable
+- Tag every criterion with sprint_id matching the plan step that must satisfy it
 - Focus on "what" needs to be done, not "how"
 - A Sprint's criteria must be satisfiable by that Sprint alone. Do NOT put a
   later Sprint's requirement into an earlier Sprint's list — the Generator

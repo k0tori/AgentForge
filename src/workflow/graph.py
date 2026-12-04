@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import time
+from pathlib import Path
 
 from langgraph.graph import END, StateGraph
 
@@ -13,6 +16,7 @@ from langgraph.graph import END, StateGraph
 # available when the LLM requests tool schemas.
 import src.tools.code_ops  # noqa: F401
 import src.tools.file_ops  # noqa: F401
+import src.tools.retrieval_ops  # noqa: F401
 import src.tools.test_ops  # noqa: F401
 from src.agents.evaluator import EvaluatorAgent
 from src.agents.generator import GeneratorAgent
@@ -21,18 +25,51 @@ from src.harness.ablation.profiles import FULL, AblationProfile, resolve_profile
 from src.harness.evaluation.rubric import weighted_score
 from src.harness.observability.cost import CostTracker  # noqa: I001
 from src.harness.observability.trace import ToolCallRecord, TraceCollector, TraceSummary
+from src.harness.safety.rule_of_two import enforce_tool_set
 from src.harness.workspace import SprintWorkspace
 from src.llm.client import LLMClient
+from src.retrieval.context import project_path_var
 from src.storage.persistence import default_recorder as persistence
+from src.tools.registry import registry
 from src.workflow.edges import (
     handle_escalation,
     handle_next_sprint,
     handle_replan,
     route_after_evaluate,
 )
+from src.workflow.sprints import next_sprint_id
 from src.workflow.state import AgentState
 
 logger = logging.getLogger(__name__)
+
+
+def _discard_workspace(state: AgentState) -> None:
+    """Drop a sprint workspace when the run stops without a passing merge."""
+    sprint_workspace = state.get("sprint_workspace") or ""
+    if not sprint_workspace:
+        return
+    workspace = SprintWorkspace(
+        state.get("codebase_path", ""),
+        state.get("task_id", "default"),
+        state.get("current_sprint", 1),
+    )
+    workspace.path = type(workspace.path)(sprint_workspace)
+    workspace.discard()
+
+
+def _route_after_plan(state: AgentState) -> str:
+    """Stop the graph when planning fails. There is no workspace to merge yet."""
+    if state.get("error"):
+        return "end"
+    return "generate"
+
+
+def _route_after_generate(state: AgentState) -> str:
+    """Stop without merging when generation fails after a workspace was created."""
+    if state.get("error"):
+        _discard_workspace(state)
+        return "end"
+    return "evaluate"
 
 
 def _route_and_cleanup(state: AgentState) -> str:
@@ -64,29 +101,26 @@ def _route_and_cleanup(state: AgentState) -> str:
         codebase_path = state.get("codebase_path", "")
         task_id = state.get("task_id", "default")
         sprint = state.get("current_sprint", 1)
+        workspace = SprintWorkspace(codebase_path, task_id, sprint)
+        workspace.path = type(workspace.path)(sprint_workspace)
 
-        if route == "end":
-            # Final sprint PASSED: merge workspace back to codebase
-            workspace = SprintWorkspace(codebase_path, task_id, sprint)
-            workspace.path = type(workspace.path)(sprint_workspace)
-            workspace.merge()
-            logger.info("Sprint %d PASSED — workspace merged", sprint)
-        elif route == "next_sprint":
-            # Intermediate sprint PASSED: merge as a checkpoint so the next sprint
-            # seeds from a codebase that already contains this sprint's work.
-            workspace = SprintWorkspace(codebase_path, task_id, sprint)
-            workspace.path = type(workspace.path)(sprint_workspace)
+        if route == "next_sprint" and next_sprint_id(state) is None:
+            # Per-step plan: this sprint PASSED, so merge it as a checkpoint and
+            # let the next sprint seed from a codebase that already contains the
+            # work.  A flat contract keeps its workspace instead — see
+            # ``handle_next_sprint``.
             workspace.merge()
             logger.info("Sprint %d PASSED — merged, advancing to next sprint", sprint)
         elif route in ("escalate", "replan"):
             # escalate: retries exhausted — give up.
             # replan:  the approach was wrong, so the partial code is worthless;
             #          start the next attempt from a clean seed.
-            workspace = SprintWorkspace(codebase_path, task_id, sprint)
-            workspace.path = type(workspace.path)(sprint_workspace)
             workspace.discard()
             logger.info("Sprint %d %s — workspace discarded", sprint, route.upper())
-        # route == "generate": keep workspace for next iteration
+        # route == "end": the publish node owns the workspace and turns it into a
+        #   result branch.  Merging here would edit the working tree, which the
+        #   accepted-result contract forbids.
+        # route == "generate": keep the workspace for the next iteration.
 
     return route
 
@@ -196,6 +230,67 @@ def _traced(node_name: str, node, hook=None):
     return wrapped
 
 
+def publish_branch(state: AgentState) -> AgentState:
+    """Commit a passing workspace onto its own branch and drop the temp dir."""
+    sprint_workspace = state.get("sprint_workspace") or ""
+    if not sprint_workspace:
+        return {**state, "result_branch": "", "error": "No sprint workspace to publish", "final_verdict": "FAIL"}
+    workspace = SprintWorkspace(
+        state.get("codebase_path", ""),
+        state.get("task_id", "default"),
+        int(state.get("current_sprint") or 1),
+    )
+    workspace.path = Path(sprint_workspace)
+    from src.harness.deadline import DeadlineExceededError, deadline_exceeded
+    from src.llm.errors import MESSAGES
+
+    if deadline_exceeded():
+        return {
+            **state,
+            "error": MESSAGES["execution_timeout"],
+            "error_code": "execution_timeout",
+            "final_verdict": "FAIL",
+            "result_branch": "",
+        }
+    try:
+        branch = workspace.publish()
+    except DeadlineExceededError as exc:
+        logger.error("Refusing to accept a branch after the PGE deadline")
+        branch = exc.branch or ""
+        message = MESSAGES["execution_timeout"]
+        if branch:
+            message += f" Branch {branch} was left for inspection and is not an accepted result."
+        return {
+            **state,
+            "error": message,
+            "error_code": "execution_timeout",
+            "final_verdict": "FAIL",
+            "result_branch": branch,
+            "residual_branch": branch,
+        }
+    except Exception:
+        logger.error("Failed to publish sprint workspace")
+        return {**state, "error": "Failed to publish branch", "final_verdict": "FAIL"}
+    finally:
+        workspace.discard()
+    if deadline_exceeded():
+        logger.error("Publish finished after the PGE deadline and was not accepted")
+        message = (
+            f"{MESSAGES['execution_timeout']} Branch {branch} was left for inspection "
+            "and is not an accepted result."
+        )
+        return {
+            **state,
+            "error": message,
+            "error_code": "execution_timeout",
+            "final_verdict": "FAIL",
+            "result_branch": branch,
+            "residual_branch": branch,
+        }
+    logger.info("Published passing run to %s", branch)
+    return {**state, "result_branch": branch, "error": None}
+
+
 def build_graph(profile: AblationProfile | None = None) -> StateGraph:
     """Build the LangGraph StateGraph for the PGE loop.
 
@@ -210,6 +305,8 @@ def build_graph(profile: AblationProfile | None = None) -> StateGraph:
     time — ``replan`` had an edge to a ``plan`` node that did not exist.
     """
     profile = profile or FULL
+    enforce_tool_set(registry.get_tool_names())
+
     llm = LLMClient()
     planner = PlannerAgent(llm)
     generator = GeneratorAgent(llm)
@@ -228,11 +325,14 @@ def build_graph(profile: AblationProfile | None = None) -> StateGraph:
         "evaluate", _traced("evaluate", evaluator.safe_execute, persistence.evaluation_recorded)
     )
     graph.add_node("escalate", handle_escalation)
+    # A passing run is not merged into the working tree: it is published onto its
+    # own result branch and the temp workspace is dropped.
+    graph.add_node("publish", publish_branch)
 
     #: Which routes this arm can actually take.  Only reachable nodes are added
     #: and only reachable routes are wired.
     routes: dict[str, str] = {
-        "end": END,
+        "end": "publish",
         "generate": "generate",
         "escalate": "escalate",
     }
@@ -255,15 +355,24 @@ def build_graph(profile: AblationProfile | None = None) -> StateGraph:
     # Add edges
     if profile.planner:
         graph.set_entry_point("plan")
-        graph.add_edge("plan", "generate")
+        graph.add_conditional_edges(
+            "plan",
+            _route_after_plan,
+            {"generate": "generate", "end": END},
+        )
     else:
         # 消融 arm「裸 LLM」：没有 Planner，也就没有合同。
         graph.set_entry_point("generate")
-    graph.add_edge("generate", "evaluate")
+    graph.add_conditional_edges(
+        "generate",
+        _route_after_generate,
+        {"evaluate": "evaluate", "end": END},
+    )
 
     # Conditional routing after evaluation (with workspace cleanup)
     graph.add_conditional_edges("evaluate", _route_and_cleanup, routes)
 
+    graph.add_edge("publish", END)
     graph.add_edge("escalate", END)
 
     return graph
@@ -329,15 +438,31 @@ async def run_task(
 
     This is the main entry point for task execution.  ``ablation`` selects an
     ablation arm by name (批次 6.1); the default is the full harness.
+
+    Required configuration and the sandbox are checked before any model call.
+    Retrieval failure is recorded and does not by itself fail the task.
     """
     import uuid
+
+    from src.config import settings
+    from src.harness.deadline import DeadlineExceededError, bind_deadline, deadline_exceeded, reset_deadline
+    from src.workflow.failures import TaskFailureError, failed_state
+    from src.workflow.preflight import assess_retrieval, require_pge_ready
 
     if not task_id:
         task_id = str(uuid.uuid4())
 
     profile = resolve_profile(ablation)
     logger.info("Starting task %s (ablation=%s: %s)", task_id, profile.name, profile.describes())
+    try:
+        require_pge_ready()
+    except TaskFailureError as exc:
+        logger.error("Task %s failed with %s", task_id, exc.code)
+        return failed_state(task_id=task_id, codebase_path=codebase_path, code=exc.code, message=str(exc))
 
+    degradations = await assess_retrieval(codebase_path)
+    deadline_token = bind_deadline(settings.TIMEOUT_SECONDS)
+    project_token = project_path_var.set(os.path.abspath(codebase_path))
     cost_tracker = CostTracker()
     started_at = time.monotonic()
     trace_collector = TraceCollector()
@@ -359,7 +484,10 @@ async def run_task(
         "sprint_workspace": "",
         "current_sprint": 1,
         "total_sprints": 1,
+        "preserve_workspace": False,
+        "result_branch": "",
         "final_verdict": None,
+        "sensors_passed": True,
         "dimension_scores": {},
         "blocking_issues": [],
         "loop_stop_reason": "",
@@ -369,14 +497,42 @@ async def run_task(
         "replan_reason": None,
         "codebase_rolled_back": False,
         "error": None,
+        "degradations": degradations,
         "cost_tracker": cost_tracker,
         "trace_collector": trace_collector,
         "structured_trace": {},
         "ablation_profile": profile,
     }
+    try:
+        # No ablation arm means the default graph; the zero-argument call is also
+        # what the fault-injection tests patch.
+        graph = get_compiled_graph() if ablation is None else get_compiled_graph(profile)
+        try:
+            final_state = await asyncio.wait_for(graph.ainvoke(initial_state), timeout=settings.TIMEOUT_SECONDS)
+        except (TimeoutError, DeadlineExceededError) as exc:
+            logger.error("Task %s failed with execution_timeout", task_id)
+            return failed_state(
+                task_id=task_id,
+                codebase_path=codebase_path,
+                code="execution_timeout",
+                degradations=degradations,
+                result_branch=getattr(exc, "branch", None),
+            )
+        if deadline_exceeded() or final_state.get("error_code") == "execution_timeout":
+            logger.error("Task %s finished after the deadline and was not accepted", task_id)
+            return failed_state(
+                task_id=task_id,
+                codebase_path=codebase_path,
+                code="execution_timeout",
+                degradations=degradations,
+                result_branch=final_state.get("result_branch") or final_state.get("residual_branch"),
+            )
+    finally:
+        project_path_var.reset(project_token)
+        reset_deadline(deadline_token)
 
-    graph = get_compiled_graph(profile)
-    final_state = await graph.ainvoke(initial_state)
+    final_state["degradations"] = degradations
+    final_state = _settle_outcome(final_state)
     final_state["cost_breakdown"] = cost_tracker.get_breakdown()
 
     duration_ms = int((time.monotonic() - started_at) * 1000)
@@ -395,8 +551,39 @@ async def run_task(
     await persistence.task_finished(final_state, duration_ms=duration_ms)
 
     if final_state.get("error"):
-        logger.error("Task %s failed: %s", task_id, final_state["error"])
+        final_state["trace"] = None
+        logger.error("Task %s failed with %s", task_id, final_state.get("error_code"))
     else:
+        final_state["trace"] = trace_collector.to_dict()
         logger.info("Task %s completed with verdict: %s", task_id, final_state.get("final_verdict"))
-
+    final_state.pop("trace_collector", None)
+    final_state.pop("request", None)
     return final_state
+
+
+def _settle_outcome(state: AgentState) -> AgentState:
+    """Keep a failure from being reported as PASS, and drop raw exception text."""
+    from src.llm.errors import MESSAGES
+
+    code = state.get("error_code")
+    error = state.get("error")
+    if error and not code:
+        from src.workflow.failures import classify_text
+
+        code, error = classify_text(str(error))
+        state["error_code"] = code
+        state["error"] = error
+    if error or code:
+        verdict = state.get("final_verdict") or ""
+        if not verdict or verdict.startswith("PASS"):
+            state["final_verdict"] = "FAIL"
+        state["acceptance"] = "failed"
+        state["note"] = state.get("error") or MESSAGES["task_failed"]
+        state["trace"] = None
+    elif state.get("final_verdict") == "FAIL":
+        state["error_code"] = "evaluation_failed"
+        state["error"] = MESSAGES["evaluation_failed"]
+        state["acceptance"] = "failed"
+        state["note"] = MESSAGES["evaluation_failed"]
+        state["trace"] = None
+    return state

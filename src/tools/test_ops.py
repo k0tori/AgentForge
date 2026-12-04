@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
 
+from src.config import settings
 from src.harness.safety.hooks import is_within_workspace
+from src.harness.sandbox import runtime as sandbox_runtime
+from src.harness.sandbox.client import run as run_in_executor
+from src.harness.sandbox.errors import SandboxUnavailableError
+from src.harness.sandbox.protocol import NAME_RE
 from src.tools.registry import registry
 
 # Truncation limits for tool output
@@ -23,23 +29,79 @@ def _validate_path(path: str, allowed_workspace: str | None) -> None:
         )
 
 
+def _container_target(path: Path, workspace: Path) -> str:
+    """Workspace-relative path used inside the container. Host absolute paths stay on the host."""
+    relative = path.resolve().relative_to(workspace.resolve())
+    return relative.as_posix() or "."
+
+
+def _attempt_name(workspace: Path) -> str:
+    root = Path(settings.SANDBOX_WORKSPACE_ROOT).resolve()
+    if workspace.resolve().parent != root or NAME_RE.fullmatch(workspace.name) is None:
+        raise SandboxUnavailableError(
+            "Refusing to run outside an executor workspace. Nothing ran on the host."
+        )
+    return workspace.name
+
+
+def _invoke(kind: str, workspace: Path, timeout: int, target: str = "") -> object:
+    """Run pytest or ruff in the executor, or on the host only when SANDBOX_MODE=host."""
+    mode = settings.SANDBOX_MODE.strip().lower()
+    if mode == "host":
+        sandbox_runtime.warn_host_mode_once()
+        if kind == "pytest":
+            host_argv = [sys.executable, "-m", "pytest", "-v", "--tb=short"]
+            if target:
+                host_argv.append(str(workspace / target))
+        else:
+            # --no-cache: run_lint is annotated readOnlyHint, and ruff would
+            # otherwise write .ruff_cache into the workspace it inspects.
+            host_argv = [
+                sys.executable, "-m", "ruff", "check", "--no-cache", "--output-format=concise", "."
+            ]
+        return subprocess.run(
+            host_argv,
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    if mode != "docker":
+        raise SandboxUnavailableError(
+            f"Unknown SANDBOX_MODE={settings.SANDBOX_MODE!r}. Use 'docker' or the explicit 'host' opt-in."
+        )
+    if not sandbox_runtime.docker_ready():
+        raise SandboxUnavailableError(
+            sandbox_runtime.last_sandbox_block_reason
+            or "Sandbox executor is not reachable. Nothing ran on the host."
+        )
+    return run_in_executor(_attempt_name(workspace), kind, timeout, target)
+
+
 def run_tests(path: str, test_file: str | None = None, allowed_workspace: str | None = None) -> dict:
     """Execute pytest in the given directory. Returns pass/fail counts and output."""
     _validate_path(path, allowed_workspace)
     p = Path(path)
 
-    cmd = ["python", "-m", "pytest", "-v", "--tb=short"]
+    target = ""
     if test_file:
-        cmd.append(test_file)
+        if str(test_file).startswith("-"):
+            return {
+                "passed": 0,
+                "failed": 0,
+                "exit_code": 2,
+                "output": "Refusing pytest option passed as test_file",
+            }
+        candidate = Path(test_file)
+        if not candidate.is_absolute():
+            candidate = p / candidate
+        if allowed_workspace and not is_within_workspace(str(candidate), allowed_workspace):
+            raise PermissionError(f"test_file '{test_file}' is outside allowed workspace")
+        target = _container_target(candidate, p)
 
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(p),
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        result = _invoke("pytest", p, timeout=120, target=target)
         output = result.stdout + result.stderr
 
         # Parse pytest summary line (more robust than counting occurrences)
@@ -104,13 +166,7 @@ def run_lint(path: str, allowed_workspace: str | None = None) -> dict:
     p = Path(path)
 
     try:
-        result = subprocess.run(
-            ["python", "-m", "ruff", "check", "--output-format=text", "."],
-            cwd=str(p),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        result = _invoke("ruff", p, timeout=30)
         issues = [line for line in result.stdout.splitlines() if line.strip()]
         return {
             "issues": issues[:MAX_LINT_ISSUES],

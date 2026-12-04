@@ -29,6 +29,7 @@ class Criterion(BaseModel):
 
     id: str
     description: str
+    sprint_id: int = 1
     status: Literal["FAIL", "PASS"] = "FAIL"
     evidence: str = ""
     verification: dict | None = None
@@ -76,7 +77,10 @@ class AgentState(TypedDict, total=False):
     sprint_workspace: str  # 本轮 Sprint 的隔离工作目录路径
     current_sprint: int  # Current sprint number (advances on each sprint PASS)
     total_sprints: int  # Number of sprints in the plan (set by the Planner)
+    preserve_workspace: bool  # Keep the workspace when advancing to the next sprint
+    result_branch: str  # Git branch that received a passing run
     final_verdict: str | None  # Sprint-level verdict (report only, not routing)
+    sensors_passed: bool  # pytest and ruff both exited 0; required to end the loop
     sensor_target: str  # Path sensors actually tested (auditable evidence)
     dimension_scores: dict  # Evaluator's per-dimension scores (feeds the report, not routing)
     blocking_issues: list  # Evaluator's blocking issues (persisted to evaluations)
@@ -88,9 +92,12 @@ class AgentState(TypedDict, total=False):
     replan_count: int  # How many times the task was sent back to the Planner
     replan_reason: str | None  # Why the Planner was asked to re-plan
     codebase_rolled_back: bool  # Whether replan succeeded in restoring the task origin
-    error: str | None  # Error message if task failed
+    error: str | None  # Safe error message if the task failed
+    error_code: str | None  # Stable failure code, safe to store and stream
+    degradations: list  # Optional subsystems that were skipped, such as retrieval
     cost_tracker: object  # CostTracker instance (typed as object to avoid circular import)
     cost_breakdown: dict  # Serialized per-role cost breakdown for API response
-    trace_collector: object  # TraceCollector for the current run (section 6.1)
+    trace_collector: object  # Live TraceCollector for the current run (section 6.1)
     structured_trace: dict  # Finalized TraceCollector.to_dict() — what gets persisted
+    trace: dict  # Serialized execution trace returned to API clients
     ablation_profile: object  # AblationProfile for this run (None/unset = full harness)

@@ -16,10 +16,12 @@ from src.agents.prompts.generator import (
 )
 from src.harness.evaluation.fresh_context import build_diff_text
 from src.harness.loop.controller import LoopController
-from src.harness.safety.hooks import pre_write_hook
+from src.harness.safety.hooks import guard_tool_call
+from src.harness.sandbox.session import sandbox_session
 from src.harness.workspace import SprintWorkspace, remap_into_sprint
 from src.tools.file_ops import read_file
 from src.tools.registry import registry
+from src.workflow.sprints import active_criteria
 from src.workflow.state import AgentState
 
 
@@ -36,7 +38,13 @@ class GeneratorAgent(BaseAgent):
     async def execute(self, state: AgentState) -> AgentState:
         """Implement code to satisfy the sprint contract."""
         sprint_workspace = self._create_sprint_workspace(state)
-        contract = state.get("sprint_contract", [])
+        task_id = str(state.get("task_id") or "task")
+        with sandbox_session(sprint_workspace, task_id=task_id, role="generate"):
+            return await self._generate(state, sprint_workspace)
+
+    async def _generate(self, state: AgentState, sprint_workspace: str) -> AgentState:
+        """Tool loop for one sprint. pytest and ruff run in the active sandbox."""
+        contract = active_criteria(state)
         plan = state.get("plan", [])
         current_sprint = state.get("current_sprint", 1)
         eval_feedback = state.get("eval_feedback")
@@ -146,17 +154,21 @@ class GeneratorAgent(BaseAgent):
                 # read/write in the right directory.
                 self._resolve_tool_paths(tool_args, sprint_workspace, codebase_path)
 
-                # Check for repeated actions
+                # Check for repeated actions, then confine every path-bearing tool
+                # to the codebase or the sprint workspace.
                 action_hash = LoopController.hash_action(tool_name, tool_args)
                 if self.loop_controller.should_force_strategy_change(action_hash, tool_name):
                     result_str = self._blocked_message(tool_name, tool_args)
                     blocked = True
-                elif tool_name == "write_file":
-                    # Safety check for write_file
-                    hook_result = pre_write_hook(
-                        tool_args.get("path", ""),
-                        tool_args.get("content", ""),
-                        sprint_workspace,
+                else:
+                    # One guard for every tool: writes go through pre_write_hook,
+                    # reads are confined to the workspace or the source codebase,
+                    # and test/lint runs must stay inside the workspace.
+                    hook_result = guard_tool_call(
+                        tool_name,
+                        tool_args,
+                        sprint_workspace=sprint_workspace,
+                        codebase_path=codebase_path,
                     )
                     if hook_result.exit_code != 0:
                         result_str = f"BLOCKED: {hook_result.reason}"
@@ -164,10 +176,8 @@ class GeneratorAgent(BaseAgent):
                     else:
                         self.loop_controller.record_action(action_hash)
                         result_str = await self._execute_tool(tool_name, tool_args)
-                        self.loop_controller.register_write()
-                else:
-                    self.loop_controller.record_action(action_hash)
-                    result_str = await self._execute_tool(tool_name, tool_args)
+                        if tool_name == "write_file":
+                            self.loop_controller.register_write()
 
                 if blocked:
                     self.loop_controller.register_block()
@@ -222,6 +232,7 @@ class GeneratorAgent(BaseAgent):
             # 0 writes means this attempt changed nothing at all, so retrying the
             # same way cannot help.  Mechanism signal, not a quality score.
             "generator_stuck": writes_completed == 0,
+            "error": None,
         }
 
     def _blocked_message(self, tool_name: str, tool_args: dict) -> str:
@@ -253,11 +264,15 @@ class GeneratorAgent(BaseAgent):
         task_id = state.get("task_id", "default")
         sprint = state.get("current_sprint", 1)
         retry_count = state.get("retry_count", 0)
+        existing = state.get("sprint_workspace") or ""
         workspace = SprintWorkspace(codebase_path, task_id, sprint)
         # Snapshot the task's starting state before anything merges, so a later
         # replan can roll the codebase back instead of re-running Sprint 1 against
         # an already-completed codebase (缺陷 16).  Idempotent.
         workspace.ensure_origin_snapshot()
+        if state.get("preserve_workspace") and existing:
+            workspace.path = Path(existing)
+            return workspace.create(force_reseed=False)
         return workspace.create(force_reseed=(retry_count == 0))
 
     @staticmethod
@@ -303,47 +318,71 @@ class GeneratorAgent(BaseAgent):
 
         Emits a manifest of every changed file followed by the unified diff, so the
         Evaluator can tell "this file did not change" apart from "this file was
-        cut off" (缺陷 12).
+        cut off" (缺陷 12).  Includes modifications, additions and deletions: new
+        files use ``--- /dev/null`` and removed files use ``+++ /dev/null``.
         """
         entries: list[tuple[str, str, str]] = []
-        for root, dirs, files in os.walk(sprint_workspace):
-            dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", "node_modules", ".pytest_cache")]
-            for fname in files:
-                fpath = os.path.join(root, fname)
-                rel_path = os.path.relpath(fpath, sprint_workspace)
-                original_path = os.path.join(codebase_path, rel_path)
+        workspace_files = _iter_text_files(sprint_workspace)
+        codebase_files = _iter_text_files(codebase_path) if os.path.isdir(codebase_path) else {}
 
-                try:
-                    with open(fpath, encoding="utf-8") as f:
-                        new_content = f.read()
-                except (UnicodeDecodeError, PermissionError):
-                    continue
+        for rel_path, new_content in workspace_files.items():
+            old_content = codebase_files.get(rel_path)
+            if old_content is None:
+                status = "A"
+                diff_lines = difflib.unified_diff(
+                    [],
+                    new_content.splitlines(keepends=True),
+                    fromfile="/dev/null",
+                    tofile=f"b/{rel_path}",
+                )
+            elif old_content == new_content:
+                continue
+            else:
+                status = "M"
+                diff_lines = difflib.unified_diff(
+                    old_content.splitlines(keepends=True),
+                    new_content.splitlines(keepends=True),
+                    fromfile=f"a/{rel_path}",
+                    tofile=f"b/{rel_path}",
+                )
+            diff_str = "".join(diff_lines)
+            if diff_str:
+                entries.append((status, rel_path, diff_str))
 
-                if os.path.isfile(original_path):
-                    try:
-                        with open(original_path, encoding="utf-8") as f:
-                            old_content = f.read()
-                    except (UnicodeDecodeError, PermissionError):
-                        old_content = ""
-
-                    if old_content == new_content:
-                        continue
-
-                    diff_lines = difflib.unified_diff(
-                        old_content.splitlines(keepends=True),
-                        new_content.splitlines(keepends=True),
-                        fromfile=f"a/{rel_path}",
-                        tofile=f"b/{rel_path}",
-                    )
-                    diff_str = "".join(diff_lines)
-                    if diff_str:
-                        entries.append(("M", rel_path, diff_str))
-                else:
-                    entries.append((
-                        "A",
-                        rel_path,
-                        f"--- /dev/null\n+++ b/{rel_path}\n{new_content}",
-                    ))
+        for rel_path, old_content in codebase_files.items():
+            if rel_path in workspace_files:
+                continue
+            diff_lines = difflib.unified_diff(
+                old_content.splitlines(keepends=True),
+                [],
+                fromfile=f"a/{rel_path}",
+                tofile="/dev/null",
+            )
+            diff_str = "".join(diff_lines)
+            if diff_str:
+                entries.append(("D", rel_path, diff_str))
 
         entries.sort(key=lambda e: e[1])
         return build_diff_text(entries)
+
+
+_DIFF_SKIP_DIRS = frozenset({
+    "__pycache__", ".git", "node_modules", ".pytest_cache", ".venv", "venv", "dist", "build",
+})
+
+
+def _iter_text_files(root: str) -> dict[str, str]:
+    """Map relative path to UTF-8 text for files under root."""
+    found: dict[str, str] = {}
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _DIFF_SKIP_DIRS and not d.startswith(".")]
+        for fname in files:
+            if fname.endswith(".pyc"):
+                continue
+            full = os.path.join(dirpath, fname)
+            try:
+                with open(full, encoding="utf-8") as handle:
+                    found[os.path.relpath(full, root)] = handle.read()
+            except (UnicodeDecodeError, PermissionError, OSError):
+                continue
+    return found

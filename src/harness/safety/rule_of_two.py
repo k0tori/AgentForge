@@ -82,3 +82,11 @@ def audit_tool_names(tool_names: list[str]) -> list[str]:
         for name in tool_names
         if any(hint in name.lower() for hint in _NETWORK_NAME_HINTS)
     ]
+
+
+def enforce_tool_set(tool_names: list[str]) -> None:
+    """Raise when the registered tool set violates Rule of Two."""
+    violations = validate_tool_set(tool_names)
+    if violations:
+        joined = "\n".join(violations)
+        raise RuntimeError(f"Tool set violates Rule of Two:\n{joined}")

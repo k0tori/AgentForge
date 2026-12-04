@@ -53,3 +53,4 @@ Thumbs.db
 
 # AI 会话工作区数据（含本地记忆），非项目产物
 .workbuddy-ai/
+.agentforge/

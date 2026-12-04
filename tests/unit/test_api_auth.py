@@ -1,0 +1,66 @@
+"""Protected HTTP routes fail closed when API_KEY is missing or blank."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.config import Settings
+from src.main import app
+
+ROOT = Path(__file__).resolve().parents[2]
+_TASK = {"intent": "Add a tag", "codebase": {"type": "local_path", "path": "./toy-repo"}}
+
+
+def _client() -> TestClient:
+    return TestClient(app)
+
+
+def test_code_default_is_blank_and_the_image_does_not_carry_a_key():
+    assert Settings.model_fields["API_KEY"].default == ""
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "API_KEY" not in dockerfile
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "API_KEY: ${API_KEY:-agentforge-local-dev-key}" in compose
+
+
+@pytest.mark.parametrize("configured", ["", "   ", "\n"])
+def test_missing_or_blank_key_rejects_protected_routes(monkeypatch: pytest.MonkeyPatch, configured: str):
+    monkeypatch.setattr("src.config.settings.API_KEY", configured)
+    client = _client()
+    denied = client.post("/api/v1/tasks/", json=_TASK, headers={"X-API-Key": "agentforge-local-dev-key"})
+    assert denied.status_code == 401
+    assert "agentforge-local-dev-key" not in denied.text
+    missing = client.get("/api/v1/tasks/00000000-0000-0000-0000-000000000000")
+    assert missing.status_code == 401
+    assert client.get("/openapi.json").status_code == 401
+    health = client.get("/api/v1/health")
+    assert health.status_code == 200
+    assert "API_KEY" not in health.text
+    assert set(health.json()) == {"status", "postgres", "redis", "retrieval"}
+
+
+def test_configured_key_rejects_a_missing_or_wrong_header(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("src.config.settings.API_KEY", "test-api-key")
+    client = _client()
+    missing = client.post("/api/v1/tasks/", json=_TASK)
+    wrong = client.post("/api/v1/tasks/", json=_TASK, headers={"X-API-Key": "other-key"})
+    assert missing.status_code == 401
+    assert wrong.status_code == 401
+    assert "test-api-key" not in missing.text
+    assert "other-key" not in wrong.text
+    health = client.get("/api/v1/health")
+    assert health.status_code == 200
+    assert "test-api-key" not in health.text
+
+
+def test_configured_key_opens_the_existing_task_route(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("src.config.settings.API_KEY", "test-api-key")
+    client = _client()
+    created = client.post("/api/v1/tasks/", json=_TASK, headers={"X-API-Key": "test-api-key"})
+    assert created.status_code == 202
+    task_id = created.json()["task_id"]
+    fetched = client.get(f"/api/v1/tasks/{task_id}", headers={"X-API-Key": "test-api-key"})
+    assert fetched.status_code == 200
+    assert fetched.json()["task_id"] == task_id

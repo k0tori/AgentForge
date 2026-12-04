@@ -36,6 +36,8 @@ class TaskStatusResponse(BaseModel):
     task_id: uuid.UUID
     status: str
     result: dict[str, Any] | None = None
+    error: str | None = None
+    error_code: str | None = None
 
 
 class TaskTraceResponse(BaseModel):
