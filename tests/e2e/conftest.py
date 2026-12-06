@@ -1,0 +1,36 @@
+"""真实模型 smoke 的凭据闸门。
+
+`tests/e2e` 里的每个测试都会真实调用 DeepSeek API 并消耗 token。它只在环境里
+**已经**有 `DEEPSEEK_API_KEY` 时才运行；没有凭据时整目录跳过。
+
+它不向用户要密钥，不写 `.env`，也不改用别的模型。缺凭据不是失败，也不是
+"确定性闭环跑通了"的证据 —— 它只是"这次没有真实模型证据"。
+
+确定性闭环（`executor="deterministic"`、`acceptance="not_run"`）与这条真实模型
+路径是两件事，报告时不要混在一起：见 `docs/real-model-smoke.md`。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from src.config import has_model_credential
+
+SKIP_REASON = "real-model smoke not run: no DEEPSEEK_API_KEY is present"
+
+
+def smoke_skip_reason() -> str | None:
+    """`None` when the smoke may run, otherwise the reason it must not."""
+    if has_model_credential():
+        return None
+    return SKIP_REASON
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skip the whole directory when no credential is already present."""
+    reason = smoke_skip_reason()
+    if reason is None:
+        return
+    skip = pytest.mark.skip(reason=reason)
+    for item in items:
+        item.add_marker(skip)

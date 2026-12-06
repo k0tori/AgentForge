@@ -43,6 +43,7 @@ markers = [
     "integration: marks tests as integration tests (deselect with '-m \"not integration\"')",
     "sandbox: real Docker sandbox tests; they fail instead of skipping when Docker is unavailable",
     "stack: documented full compose stack; it fails instead of skipping when Docker is unavailable",
+    "real_model: real DeepSeek API smoke; skipped unless a credential is already present, and reported separately from the deterministic closed loop",
 ]
 
 [tool.ruff]

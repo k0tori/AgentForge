@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
-from src.config import settings
+from src.config import has_model_credential, settings
 from src.harness.sandbox import runtime as sandbox_runtime
 from src.llm.errors import MESSAGES
 from src.retrieval.indexer import index_all, storage_available
@@ -16,7 +16,7 @@ def require_pge_ready() -> None:
     Host mode is the explicit opt-in that skips the Docker checks.
     Retrieval is not checked here.
     """
-    if not settings.DEEPSEEK_API_KEY.strip():
+    if not has_model_credential():
         raise TaskFailureError("missing_model_config")
     mode = settings.SANDBOX_MODE.strip().lower()
     if mode == "host":

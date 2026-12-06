@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
-from src.config import settings
+from src.config import has_model_credential, settings
 from src.llm.errors import MESSAGES, ModelCallError
 from src.llm.redact import sanitize
 
@@ -77,7 +77,7 @@ class LLMClient:
         tool_choice: str | None = None,
     ) -> AIMessage:
         """Send messages to the LLM and return the response with retry."""
-        if not settings.DEEPSEEK_API_KEY.strip():
+        if not has_model_credential():
             raise ModelCallError("missing_model_config", MESSAGES["missing_model_config"])
         kwargs: dict = {}
         if tools:

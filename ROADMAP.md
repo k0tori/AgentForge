@@ -28,7 +28,7 @@
 
 ### P1
 
-- [ ] 真实模型 smoke 只在已有凭据时跑，并单独报告，不与确定性闭环混为一谈
+- [x] 真实模型 smoke 只在已有凭据时跑，并单独报告，不与确定性闭环混为一谈（M15）
 - [x] API 进程不再直接持有 Docker socket（M3，`03e02cbc65f52ade5acd85c0d06a54d9be6cca5e`）
 - [x] 沙箱镜像随默认 Compose 构建发布，并在进程内固定本地 image ID（M4，`2308ac5921ed261da028744ecd8c7eb6773490fa`）
 
@@ -154,6 +154,16 @@ M7–M13 保留：执行端镜像钉仍跨重启持久化；completed 的 bundle
 
 未做：真实模型 smoke、多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、取消/重试/列表任务、扩大 CLI 范围。
 
+## M15
+
+真实模型 smoke 只在 `DEEPSEEK_API_KEY` 已经存在时运行，并单独报告。闸门在 `tests/e2e/conftest.py`，判断只有 `src/config.py::has_model_credential()` 一处，`require_pge_ready()` 用的是同一个函数。没有凭据时整个 `tests/e2e` 目录 skip，不向用户要密钥，不写 `.env`，不改用别的模型。
+
+smoke 测试同时带 `integration` 和新的 `real_model` 标记，所以 `pytest -m "not integration"` 不会收集到付费调用。CI 里是独立 job `real-model-smoke`：没有 secret 时这个 job 不算通过，只在 step summary 里写"not run"。它不与确定性闭环共用报告。
+
+缺凭据时普通任务仍然失败（`missing_model_config`），smoke 的 skip 不改变这一点。规则见 `docs/real-model-smoke.md`。
+
+未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、取消/重试/列表任务、扩大 CLI 范围。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
@@ -162,4 +172,4 @@ M7–M13 保留：执行端镜像钉仍跨重启持久化；completed 的 bundle
 - 进程在 git 提交或写出结果分支之后、把分支名写进 `result_branch` 之前退出时，任务是 `interrupted`（或已经收成 `failed` 但没记下分支）。如果这份 intake 上已经有 `refs/heads/agentforge/<task-id>`，结算会导出这一条并补记 `result_branch`，状态仍是 failed 或 interrupted，不能当成成功。只写在错误说明里、intake 上没有的名字不会被导出。已经记下但并不存在的名字不会改用期望名顶替。
 - `executor` 持有 Docker socket。`api` 不挂 socket、不以 root 运行、镜像里没有 docker CLI。沙箱容器不挂 socket、不带宿主环境、无网络。执行端被攻破仍然等于宿主 Docker 权限；容器逃逸不在这条边界里被证明不可能。
 - 沙箱钉是执行端卷上的本地 image ID，不是 registry digest。普通重启不会跟着 `SANDBOX_IMAGE` 标签走。有意重建镜像后要按 `docs/sandbox.md` 显式刷新，否则仍用旧 ID；旧 ID 被删掉时运行失败，不会悄悄改用新标签。
-- 没有配置 `DEEPSEEK_API_KEY`。真实模型 smoke 未跑。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。
+- 没有配置 `DEEPSEEK_API_KEY` 时真实模型 smoke 不会跑，job 报 "not run" 而不是通过。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。

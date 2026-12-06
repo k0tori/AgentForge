@@ -5,12 +5,17 @@ against the live DeepSeek API.  Every LLM call, every tool execution, every
 pytest/ruff run is real.
 
 Requirements:
-- DEEPSEEK_API_KEY must be set in .env (or environment)
+- DEEPSEEK_API_KEY must already be present (environment or .env)
 - Internet connectivity to api.deepseek.com
 - pytest, ruff available on PATH
 
+The whole directory is **skipped** when no credential is already present — see
+`tests/e2e/conftest.py`.  Nothing here asks for a key, writes one, or falls back
+to another model.  This is the real-model smoke; it is reported separately from
+the deterministic closed loop and must not be read as evidence for it.
+
 Run with:
-    pytest tests/e2e/ -v -m integration --timeout=300
+    pytest tests/e2e/ -v -m real_model --timeout=300
 """
 
 from __future__ import annotations
@@ -26,7 +31,9 @@ from src.llm.client import LLMClient
 from src.workflow.graph import build_graph, run_task
 from src.workflow.state import AgentState
 
-pytestmark = pytest.mark.integration
+# `integration` keeps this out of `pytest -m "not integration"`.
+# `real_model` is what the smoke job selects and reports on.
+pytestmark = [pytest.mark.integration, pytest.mark.real_model]
 
 # Timeout for the full PGE loop (seconds).  Override via env var.
 E2E_TIMEOUT = int(os.environ.get("E2E_TIMEOUT", "300"))

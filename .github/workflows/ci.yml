@@ -54,3 +54,32 @@ jobs:
         run: pip install pytest
       - name: Documented compose stack
         run: pytest tests/sandbox/test_compose_stack.py -m stack -s
+
+  # Real-model smoke is its own job on purpose: it must never be read as part of
+  # the deterministic closed loop, and it must not run at all without a
+  # credential that is already present. It never asks for a key.
+  real-model-smoke:
+    runs-on: ubuntu-latest
+    env:
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Report that the smoke did not run
+        if: env.DEEPSEEK_API_KEY == ''
+        run: |
+          echo "real-model smoke: not run (no DEEPSEEK_API_KEY secret present)" >> "$GITHUB_STEP_SUMMARY"
+          echo "This is not a pass. The deterministic jobs say nothing about model quality." >> "$GITHUB_STEP_SUMMARY"
+      - name: Install CPU torch and project
+        if: env.DEEPSEEK_API_KEY != ''
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]"
+          pip install email-validator
+      - name: Real DeepSeek smoke
+        if: env.DEEPSEEK_API_KEY != ''
+        run: pytest tests/e2e -m real_model -v --timeout=600

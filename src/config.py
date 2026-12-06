@@ -84,3 +84,14 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def has_model_credential() -> bool:
+    """True when a DeepSeek credential is **already** present.
+
+    This only reads what is already configured. It never prompts, never writes
+    a key anywhere, and never falls back to a different model. The real-model
+    smoke gate and `require_pge_ready()` both use it so "there is no key" has
+    exactly one definition.
+    """
+    return bool(settings.DEEPSEEK_API_KEY.strip())
