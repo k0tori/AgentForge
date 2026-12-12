@@ -238,6 +238,10 @@ class FreshContextEvaluator:
             # same reason.
             "trace_collector",
             "structured_trace",
+            # Calibration drift report: it describes the Evaluator's own
+            # scoring behaviour on other samples, so it must never bias a
+            # later evaluation of this task.
+            "calibration_report",
         }
         input_dict = eval_input.__dict__
         if any(key in input_dict for key in forbidden_keys):
