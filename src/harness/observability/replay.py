@@ -151,6 +151,15 @@ class ReplayEngine:
         if not self.workspace_root:
             return resolved
 
+        # A multi-root `allowed_workspace` is harness-injected by the
+        # Generator loop (缺陷 20), not part of the model's recorded intent,
+        # and its roots point at the sprint workspace that no longer exists.
+        # Replaying with those stale roots would fail every read, so drop it
+        # and let the rebased `path` speak for itself; secret/system
+        # rejection in the tools still applies.
+        if isinstance(resolved.get("allowed_workspace"), (list, tuple)):
+            resolved.pop("allowed_workspace")
+
         for name in _PATH_ARG_NAMES:
             value = resolved.get(name)
             if not isinstance(value, str):

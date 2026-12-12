@@ -16,7 +16,7 @@ from src.agents.prompts.generator import (
 )
 from src.harness.evaluation.fresh_context import build_diff_text
 from src.harness.loop.controller import LoopController
-from src.harness.safety.hooks import guard_tool_call
+from src.harness.safety.hooks import READ_TOOLS, guard_tool_call
 from src.harness.sandbox.session import sandbox_session
 from src.harness.workspace import SprintWorkspace, remap_into_sprint
 from src.tools.file_ops import read_file
@@ -66,7 +66,7 @@ class GeneratorAgent(BaseAgent):
         else:
             conventions_path = f"{codebase_path}/CONVENTIONS.md"
             try:
-                conventions = read_file(conventions_path)
+                conventions = read_file(conventions_path, allowed_workspace=codebase_path)
             except FileNotFoundError:
                 conventions = "No conventions found."
 
@@ -175,6 +175,9 @@ class GeneratorAgent(BaseAgent):
                         blocked = True
                     else:
                         self.loop_controller.record_action(action_hash)
+                        self._confine_tool_args(
+                            tool_name, tool_args, sprint_workspace, codebase_path
+                        )
                         result_str = await self._execute_tool(tool_name, tool_args)
                         if tool_name == "write_file":
                             self.loop_controller.register_write()
@@ -274,6 +277,27 @@ class GeneratorAgent(BaseAgent):
             workspace.path = Path(existing)
             return workspace.create(force_reseed=False)
         return workspace.create(force_reseed=(retry_count == 0))
+
+    @staticmethod
+    def _confine_tool_args(
+        tool_name: str,
+        tool_args: dict,
+        sprint_workspace: str,
+        codebase_path: str,
+    ) -> None:
+        """Inject the read boundary into read-tool arguments (缺陷 20).
+
+        `guard_tool_call` already rejects out-of-boundary reads before
+        execution, but the read tools themselves had no `allowed_workspace`
+        parameter, so the boundary existed only at this one call site. The
+        tools now enforce the same roots themselves, and the roots are
+        overwritten here — never taken from the model — so a model-supplied
+        `allowed_workspace` cannot widen its own boundary. Both roots are
+        injected because the guard legitimately allows reads from the
+        original codebase as well as the sprint workspace.
+        """
+        if tool_name in READ_TOOLS:
+            tool_args["allowed_workspace"] = (sprint_workspace, codebase_path)
 
     @staticmethod
     def _resolve_tool_paths(tool_args: dict, sprint_workspace: str, codebase_path: str = "") -> None:

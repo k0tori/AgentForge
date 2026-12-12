@@ -119,7 +119,7 @@ class PlannerAgent(BaseAgent):
         # Read conventions
         conventions_path = f"{codebase_path}/CONVENTIONS.md"
         try:
-            conventions = read_file(conventions_path)
+            conventions = read_file(conventions_path, allowed_workspace=codebase_path)
         except FileNotFoundError:
             conventions = "No CONVENTIONS.md found."
 
