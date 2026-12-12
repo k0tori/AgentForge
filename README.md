@@ -56,11 +56,14 @@ AgentForge 实现了 **Planner-Generator-Evaluator (PGE)** 多 Agent 架构。�
         └──────────────────────────────────────────────────────────┘
 ```
 
-> **图上两处需说明**（2026-10-04 审计后订正）：
-> - Generator 一侧**不再标"RAG 检索"**。`src/retrieval/` 管线代码完整，但 v1 主链路的
->   Generator 工具清单里没有 `retrieval_search`，实际从不触发 —— 详见下方「已就绪但未启用」。
-> - 基础设施里的 **PostgreSQL 当前是空壳**：没有任何 SQLModel 表模型，
->   `init_db()` 实际建 0 张表，任务状态只活在内存里。这不是"用了一点"，是"完全没用上"。
+> **图上两处需说明**（2026-10-04 审计后订正，2026-12-12 复核更新）：
+> - RAG 检索已进入主链路：`graph.py` 导入 `retrieval_ops` 后，
+>   `retrieval_search` 出现在 Generator 的工具清单中；检索索引不可用时
+>   preflight 降级继续并在结果里记录 `retrieval_unavailable`，不中断任务。
+>   图中不单列这一侧的标注，是因为它只是工具之一，不是独立流程层。
+> - PostgreSQL 持久化已补齐 6 张表模型与仓储层，但它是**旁路门面**：
+>   任务/执行轨迹写入失败只记日志、不拖垮任务，任务主记录仍是 SQLite
+>   单写进程。图中的 PostgreSQL + pgvector 主要服务于向量检索与旁路留痕。
 
 ---
 
@@ -388,22 +391,24 @@ python -m pytest -q  →  45 passed   (基线 15，新增 30 个测试)
 
 ## 可观测性
 
-> **诚实声明（2026-10-04）**：本节此前把"执行轨迹记录 + 按步骤查询的调试回放能力"
-> 写成了已具备的能力，但回放其实是 stub（`replay()` 直接抛 `NotImplementedError`），
-> trace 也从未结构化落盘。下面是订正后的分档说明。
+> **诚实声明（2026-10-04 首发，2026-12-12 复核更新）**：本节的上一版把
+> "结构化 trace 落盘 / 按 trace 重放 / 三个查询端点"写作已具备的能力，
+> 实际当时均未落地。下面是复核代码后的分档说明；与代码的对应由
+> `tests/unit/test_docs_consistency.py` 守护，含包级子模块可达性检查。
 
 **已落地：**
 
 - **每个 Sprint 的 Token 用量** — 内置成本意识（基于 DeepSeek 定价的 CNY 估算），按 Planner / Generator / Evaluator 分角色拆分
 - **验收标准通过率** — 衡量约束系统有效性
 - **工具调用记录** — Generator 的工具调用以 raw dict 形式记在 state 里，供调试查看
+- **结构化 trace 落盘（旁路）** — 设计文档第 6 节的 6 张 PostgreSQL 表模型与仓储层已补齐（`src/storage/models.py` 等），PGE 主链路经旁路门面写入任务/执行轨迹；DB 故障只记日志，不拖垮任务，任务主记录仍是 SQLite 单写进程
+- **查询与重放端点** — `GET /tasks/{id}/trace`、`GET /tasks/{id}/eval`、`POST /tasks/{id}/replay` 均已实现；replay 是"只读工具按记录参数重跑 + 结构对比"，不是把 LLM 重新跑一遍（设计即如此，见 `src/harness/observability/replay.py`）
+- **重复检测的强制力** — 相同动作哈希 ≥3 次不只返回文本：Generator 收到带明确出路的 `BLOCKED` 消息，连续卡死则早停并触发 replan（缺陷 2/14 已修）
 
-**未落地（推进计划见 [`docs/gap-closure-plan-2026-10-04.md`](docs/gap-closure-plan-2026-10-04.md)）：**
+**未落地：**
 
-- **结构化 trace 落盘** — 设计文档第 6 节承诺的 6 张 PostgreSQL 表均不存在，`init_db()` 实际建 0 张表（缺陷 9）
-- **按 `trace_id` 重放执行** — `ReplayEngine.replay()` 是 stub（缺陷 5）
-- **`GET /tasks/{id}/trace`、`/eval`、`/replay` 三个端点** — 均未实现
-- **重试模式触发后的强制力** — 相同动作哈希 ≥3 次能检测到，但只返回 `BLOCKED` 文本，没有机制强制换策略（缺陷 2）
+- **Redis 缓存** — `src/storage/cache.py` 有连接管理，但尚无 key 设计落地（见下方「已就绪但未启用」末尾注）
+- **RAGAS 检索忠实度与 LLM-as-judge 校准** — 仍是框架/stub，未接入主链路，详见下方表格
 
 ---
 
@@ -415,7 +420,6 @@ portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —
 
 | 能力 | 落点 | 状态 |
 |---|---|---|
-| RAG 检索管线 | `src/retrieval/`（AST 切分 + 嵌入 + pgvector + 检索） | 代码完整，但 `retrieval_search` 不在 Generator 的工具清单里，从不触发 |
 | 检索忠实度 Sensor（RAGAS） | `harness/evaluation/ragas.py` | 4 个方法全部 `raise NotImplementedError` |
 | LLM-as-judge 校准 | `harness/evaluation/calibration.py` | 框架完整，零引用，从未接入任何流程 |
 
@@ -426,7 +430,9 @@ portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —
 >
 > 已经移出本表的（现已接入主链路）：
 > **PostgreSQL 持久化**（批次 2）、**执行重放**（批次 3.3/3.4，`POST /{id}/replay`）、
-> **Rule of Two 校验**（批次 4.5，`ToolRegistry.register()` 现在会拒绝违规工具）。
+> **Rule of Two 校验**（批次 4.5，`ToolRegistry.register()` 现在会拒绝违规工具）、
+> **RAG 检索管线**（`graph.py` 导入 `retrieval_ops` 后 `retrieval_search` 进入
+> Generator 工具清单；检索不可用时 preflight 降级并记录 `retrieval_unavailable`）。
 > Redis 缓存（`src/storage/cache.py`）仍在范围内但尚无 key 设计落地。
 
 设计文档第 10 节已明确把 Auto-compaction、Context Anxiety、Sub-agent Isolation、
