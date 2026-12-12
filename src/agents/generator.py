@@ -16,9 +16,9 @@ from src.agents.prompts.generator import (
 )
 from src.harness.evaluation.fresh_context import build_diff_text
 from src.harness.loop.controller import LoopController
-from src.harness.safety.hooks import READ_TOOLS, guard_tool_call
+from src.harness.safety.hooks import READ_TOOLS, guard_tool_call, is_secret_file
 from src.harness.sandbox.session import sandbox_session
-from src.harness.workspace import SprintWorkspace, remap_into_sprint
+from src.harness.workspace import IGNORED_NAMES, SprintWorkspace, remap_into_sprint
 from src.tools.file_ops import read_file
 from src.tools.registry import registry
 from src.workflow.sprints import active_criteria
@@ -30,6 +30,13 @@ class GeneratorAgent(BaseAgent):
 
     MAX_RESULT_CHARS: int = 2000  # Max characters kept from a tool result
     MAX_SUMMARY_CHARS: int = 500  # Max characters kept from final response summary
+    # Workspace manifest budgets (paths only, no contents). The manifest
+    # exists so the model does not spend tool calls discovering files it
+    # could simply be told about — the 2026-10-04 runs read 27 files for
+    # 7 writes, much of it directory listing and re-reads.
+    MANIFEST_MAX_ENTRIES: int = 200
+    MANIFEST_MAX_CHARS: int = 4000
+    MANIFEST_COUNT_CAP: int = 5000  # stop counting past this; exactness stops mattering
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -98,9 +105,26 @@ class GeneratorAgent(BaseAgent):
             sprint_workspace=sprint_workspace,
         )
 
+        # Workspace manifest: the file list is harness-known context, not
+        # something the model should burn tool calls discovering. It is part
+        # of the guides layer, so the ablation's no-guides arm omits it —
+        # otherwise "bare" would silently include a guide.
+        if profile is None or profile.guides:
+            user += (
+                "\n\n## Workspace files (already known — read only the files you need)\n"
+                + self._workspace_manifest(sprint_workspace)
+                + "\nDo not spend tool calls listing directories shown above, and "
+                "re-reading the same file does not produce new information."
+            )
+
         # Tool-calling loop
         messages = self._build_messages(system, user)
         tool_calls_log: list[dict] = []
+        # Per-attempt read-result reuse: an identical read of an unchanged
+        # file returns the earlier result instead of re-executing the tool.
+        # Any successful write clears the cache, so a re-read after writing
+        # always sees fresh content. Errors are never cached.
+        read_cache: dict[tuple, str] = {}
         iteration = 0
 
         # Reset ALL per-attempt state: budgets, repeat counts and the timeout clock
@@ -178,7 +202,18 @@ class GeneratorAgent(BaseAgent):
                         self._confine_tool_args(
                             tool_name, tool_args, sprint_workspace, codebase_path
                         )
-                        result_str = await self._execute_tool(tool_name, tool_args)
+                        cache_key = self._read_cache_key(tool_name, tool_args)
+                        if cache_key is not None and cache_key in read_cache:
+                            result_str = read_cache[cache_key]
+                        else:
+                            result_str = await self._execute_tool(tool_name, tool_args)
+                            if not result_str.startswith("Error:"):
+                                if cache_key is not None:
+                                    read_cache[cache_key] = result_str
+                                elif tool_name == "write_file":
+                                    # A successful write can change anything
+                                    # a later read would return: start clean.
+                                    read_cache.clear()
                         if tool_name == "write_file":
                             self.loop_controller.register_write()
 
@@ -277,6 +312,78 @@ class GeneratorAgent(BaseAgent):
             workspace.path = Path(existing)
             return workspace.create(force_reseed=False)
         return workspace.create(force_reseed=(retry_count == 0))
+
+    @staticmethod
+    def _read_cache_key(tool_name: str, tool_args: dict) -> tuple | None:
+        """Identity of a cacheable read, or None for non-read tools.
+
+        Only the arguments that determine the result participate (the
+        injected `allowed_workspace` roots are constant within an attempt).
+        Values are stringified so a model-supplied ``"2"`` and an integer
+        ``2`` for `max_depth` share one entry.
+        """
+        if tool_name == "read_file":
+            return (tool_name, str(tool_args.get("path", "")))
+        if tool_name == "list_directory":
+            return (tool_name, str(tool_args.get("path", "")), str(tool_args.get("max_depth", 3)))
+        if tool_name == "search_code":
+            return (
+                tool_name,
+                str(tool_args.get("path", "")),
+                str(tool_args.get("pattern", "")),
+                str(tool_args.get("file_glob", "*.py")),
+            )
+        return None
+
+    @classmethod
+    def _workspace_manifest(cls, sprint_workspace: str) -> str:
+        """Relative paths of the workspace files, sorted, secrets excluded.
+
+        Cheaper than a `list_directory` round-trip and already known to the
+        harness. Caches and hidden entries are skipped with the same rules
+        the workspace seeding uses, plus secret-named files (a manifest
+        must not advertise credentials), and the listing is capped so a
+        huge tree cannot blow the prompt budget.
+        """
+        root = Path(sprint_workspace)
+        if not root.is_dir():
+            return "(workspace not found)"
+        entries: list[str] = []
+        total = 0
+        chars = 0
+        exhausted = False
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in IGNORED_NAMES and not d.startswith(".")
+            )
+            for name in sorted(filenames):
+                if name.startswith(".") or is_secret_file(name):
+                    continue
+                rel = (Path(dirpath) / name).relative_to(root).as_posix()
+                total += 1
+                if (
+                    len(entries) < cls.MANIFEST_MAX_ENTRIES
+                    and chars + len(rel) + 1 <= cls.MANIFEST_MAX_CHARS
+                ):
+                    entries.append(rel)
+                    chars += len(rel) + 1
+                if total >= cls.MANIFEST_COUNT_CAP:
+                    exhausted = True
+                    break
+            if exhausted:
+                break
+        if not entries:
+            return "(empty workspace)"
+        text = "\n".join(entries)
+        omitted = total - len(entries)
+        if omitted > 0:
+            suffix = (
+                f"\n... ({omitted} more files not shown)"
+                if not exhausted
+                else "\n... (more files not shown)"
+            )
+            text += suffix
+        return text
 
     @staticmethod
     def _confine_tool_args(
