@@ -407,7 +407,7 @@ python -m pytest -q  →  45 passed   (基线 15，新增 30 个测试)
 
 **未落地：**
 
-- **Redis 缓存** — `src/storage/cache.py` 有连接管理，但尚无 key 设计落地（见下方「已就绪但未启用」末尾注）
+- **Redis 缓存** — key 设计已落地（`agentforge:v1:` 命名空间+版本、任务状态 24h / 检索结果 30min 的 TTL、全部 key 强制带 TTL、Compose 侧 `allkeys-lru` 淘汰、Redis 不可用时缓存层内部降级为未命中）；任务 context / session history 两个预留模式尚无调用方，见 `src/storage/cache.py` 模块文档
 - **RAGAS 检索忠实度** — 已实现为确定性词元指标（RAGAS 风格近似，非 ragas 库 LLM 指标）：Generator 检索内容经持久化旁路计算后写入 `agent_eval_scores` 行；LLM-as-judge 校准已接入但默认关闭（配置 `CALIBRATION_SAMPLES_PATH` 才运行，见 `src/config.py`）
 
 ---
@@ -438,7 +438,7 @@ python -m pytest -q  →  45 passed   (基线 15，新增 30 个测试)
 > **RAGAS 风格检索指标**（确定性词元重叠实现，见 `src/harness/evaluation/ragas.py`；
 > Generator 把检索内容存入 harness 自有状态 `retrieval_contexts`，持久化旁路在
 > 每次评估后计算并写入 `agent_eval_scores`；Evaluator 不接触这些内容）。
-> Redis 缓存（`src/storage/cache.py`）仍在范围内但尚无 key 设计落地。
+> Redis 缓存的 key 设计已落地（命名空间+版本、TTL 强制、失效降级都在 `src/storage/cache.py` 内）；设计文档 12.3 的 `task:{id}:context` 与 `session:{id}:history` 是预留模式，尚无调用方。
 
 设计文档第 10 节已明确把 Auto-compaction、Context Anxiety、Sub-agent Isolation、
 多语言多框架支持、Session Orchestrator 移出范围 —— **实现了也验证不了，属于过早泛化的反面案例**，

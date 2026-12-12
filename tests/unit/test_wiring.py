@@ -56,7 +56,8 @@ def test_cli_parses_request_and_codebase():
 
 @pytest.mark.asyncio
 async def test_search_uses_cache_without_embedding(monkeypatch):
-    async def cached(_key: str):
+    async def cached(query: str, *, top_k: int, project_path):
+        assert query == "where is the user model"
         return [{"id": "1", "content": "cached chunk", "similarity": 0.9}]
 
     def explode(_text: str):
