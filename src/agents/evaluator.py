@@ -5,6 +5,8 @@ import logging
 
 from src.agents.base import BaseAgent
 from src.agents.prompts.evaluator import EVALUATOR_SYSTEM_PROMPT, EVALUATOR_USER_PROMPT
+from src.config import settings
+from src.harness.evaluation.calibration import CalibrationSuite
 from src.harness.evaluation.evidence import (
     CONTRADICTION,
     EvidenceIssue,
@@ -16,7 +18,7 @@ from src.harness.evaluation.fresh_context import (
     truncate_diff,
 )
 from src.harness.evaluation.provenance import attribute_failures, format_for_generator
-from src.harness.evaluation.rubric import compute_verdict
+from src.harness.evaluation.rubric import compute_verdict, weighted_score
 from src.harness.sandbox.session import sandbox_session
 from src.tools.file_ops import read_file
 from src.tools.test_ops import run_lint, run_tests
@@ -269,6 +271,28 @@ class EvaluatorAgent(BaseAgent):
         dimension_scores = result.get("dimension_scores", {})
         sprint_verdict = compute_verdict(dimension_scores)
 
+        # LLM-as-judge calibration (section 5.6): opt-in via
+        # CALIBRATION_SAMPLES_PATH, because every sample costs an extra
+        # evaluator LLM call. Report-only like the verdict above — a drifting
+        # judge is surfaced in state, never silently routed on. A broken
+        # samples file must not fail a task that already evaluated fine, so
+        # failures are recorded in the report instead of raised.
+        calibration_report: dict | None = None
+        if settings.CALIBRATION_SAMPLES_PATH:
+            try:
+                calibration_report = await self.run_calibration_check(state)
+                if calibration_report.get("needs_recalibration"):
+                    logger.warning(
+                        "Evaluator calibration drift %.1f exceeds threshold %.1f "
+                        "(%s samples)",
+                        calibration_report.get("average_drift", 0.0),
+                        calibration_report.get("drift_threshold", 0.0),
+                        calibration_report.get("n_samples", 0),
+                    )
+            except Exception as exc:
+                logger.warning("Calibration check failed, evaluation unaffected: %s", exc)
+                calibration_report = {"error": str(exc)}
+
         # Increment retry_count if any criteria failed
         retry_count = state.get("retry_count", 0)
         if has_fail:
@@ -293,9 +317,80 @@ class EvaluatorAgent(BaseAgent):
             # Where the failing tests came from — for the report, and for the
             # Generator via eval_feedback.
             "failure_attribution": failure_attribution.as_dict(),
+            "calibration_report": calibration_report,
             "sensors_passed": sensors_passed,
             "error": None,
         }
+
+    async def score_diff(
+        self,
+        code_diff: str,
+        contract: list[dict],
+        state: AgentState | None = None,
+    ) -> dict:
+        """Score one recorded diff against a contract (reasoning sensor only).
+
+        This is the calibration adapter: the same fresh-context prompt the
+        real evaluation uses (`build_eval_input` trims to diff + contract,
+        so no execution trace can leak in), but with NO computational
+        sensors — calibration samples are recorded diffs with no workspace
+        to test in. That limitation is stated in the prompt rather than
+        letting the model assume tests ran.
+
+        Returns the weighted rubric score on the 0-100 scale the human
+        ratings use: ``{"score": float, "dimension_scores": {...}}``.
+        """
+        eval_input = self.fresh_context.build_eval_input(code_diff, contract)
+        system = EVALUATOR_SYSTEM_PROMPT.format(
+            conventions="No project conventions are provided for calibration scoring."
+        )
+        user = EVALUATOR_USER_PROMPT.format(
+            sprint_info=(
+                "Calibration scoring: no computational sensors were run for "
+                "calibration samples. Judge only from the diff against the "
+                "contract below, and still return dimension_scores."
+            ),
+            code_diff=truncate_diff(eval_input.code_diff, self.MAX_DIFF_CHARS),
+            current_state="",
+            sprint_contract=json.dumps(eval_input.sprint_contract, indent=2),
+        )
+        messages = self._build_messages(system, user)
+        response = await self.record_cost(messages, state or {}, role="evaluator")
+        content = response.content if isinstance(response.content, str) else str(response.content)
+        result = extract_json(content)
+        dimension_scores = result.get("dimension_scores", {}) if isinstance(result, dict) else {}
+        if not isinstance(dimension_scores, dict):
+            dimension_scores = {}
+        return {
+            "score": weighted_score(dimension_scores),
+            "dimension_scores": dimension_scores,
+            "criteria_results": result.get("criteria_results", []) if isinstance(result, dict) else [],
+        }
+
+    def make_calibration_evaluator_fn(self, state: AgentState | None = None):
+        """Adapt this agent to the `CalibrationSuite` evaluator_fn shape."""
+
+        async def _evaluator_fn(code_diff: str, contract: list[dict]) -> dict:
+            return await self.score_diff(code_diff, contract, state)
+
+        return _evaluator_fn
+
+    async def run_calibration_check(
+        self,
+        state: AgentState | None = None,
+        samples_path: str | None = None,
+    ) -> dict:
+        """Load calibration samples and measure this judge's drift on them.
+
+        `samples_path` defaults to `settings.CALIBRATION_SAMPLES_PATH`.
+        Raises FileNotFoundError/ValueError for a missing or malformed file;
+        the `execute()` hook converts that into a report error.
+        """
+        path = samples_path if samples_path is not None else settings.CALIBRATION_SAMPLES_PATH
+        suite = CalibrationSuite.from_jsonl(
+            path, drift_threshold=settings.CALIBRATION_DRIFT_THRESHOLD
+        )
+        return await suite.run_calibration(self.make_calibration_evaluator_fn(state))
 
     async def _run_sensors(self, sprint_workspace: str) -> dict:
         """Run computational sensors (tests + lint) independently.

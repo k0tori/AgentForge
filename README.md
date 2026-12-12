@@ -408,7 +408,7 @@ python -m pytest -q  →  45 passed   (基线 15，新增 30 个测试)
 **未落地：**
 
 - **Redis 缓存** — `src/storage/cache.py` 有连接管理，但尚无 key 设计落地（见下方「已就绪但未启用」末尾注）
-- **RAGAS 检索忠实度与 LLM-as-judge 校准** — 仍是框架/stub，未接入主链路，详见下方表格
+- **RAGAS 检索忠实度** — 仍是 stub（4 个方法抛 `NotImplementedError`），详见下方表格；LLM-as-judge 校准已接入但默认关闭（配置 `CALIBRATION_SAMPLES_PATH` 才运行，见 `src/config.py`）
 
 ---
 
@@ -421,7 +421,6 @@ portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —
 | 能力 | 落点 | 状态 |
 |---|---|---|
 | 检索忠实度 Sensor（RAGAS） | `harness/evaluation/ragas.py` | 4 个方法全部 `raise NotImplementedError` |
-| LLM-as-judge 校准 | `harness/evaluation/calibration.py` | 框架完整，零引用，从未接入任何流程 |
 
 > **这张表有可执行守护**：`tests/unit/test_docs_consistency.py` 检查
 > ① 引用的路径真实存在；② 列出的模块**不可**从 `src/main.py` 到达 ——
@@ -432,7 +431,10 @@ portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —
 > **PostgreSQL 持久化**（批次 2）、**执行重放**（批次 3.3/3.4，`POST /{id}/replay`）、
 > **Rule of Two 校验**（批次 4.5，`ToolRegistry.register()` 现在会拒绝违规工具）、
 > **RAG 检索管线**（`graph.py` 导入 `retrieval_ops` 后 `retrieval_search` 进入
-> Generator 工具清单；检索不可用时 preflight 降级并记录 `retrieval_unavailable`）。
+> Generator 工具清单；检索不可用时 preflight 降级并记录 `retrieval_unavailable`）、
+> **LLM-as-judge 校准**（`CalibrationSuite` JSONL 加载 + `EvaluatorAgent.score_diff`
+> 适配，默认关闭：配置 `CALIBRATION_SAMPLES_PATH` 后每次评估额外重评分样本并把
+> 漂移报告写进 state，只报告不驱动路由；见 `tests/unit/test_calibration.py`）。
 > Redis 缓存（`src/storage/cache.py`）仍在范围内但尚无 key 设计落地。
 
 设计文档第 10 节已明确把 Auto-compaction、Context Anxiety、Sub-agent Isolation、

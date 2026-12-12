@@ -154,13 +154,16 @@ def _reachable_from_main() -> set[str]:
 def test_the_table_is_actually_parseable():
     """A guard that silently parses zero rows guards nothing.
 
-    The threshold is 2, not the original 3: rows leave the table as
-    capabilities get wired into the main chain (RAG did on 2026-11-16), and
-    a threshold that cannot shrink would pressure keeping a false row —
-    exactly the drift this guard exists to catch.
+    The threshold is 1 plus the RAGAS row itself, not the original 3: rows
+    leave the table as capabilities get wired into the main chain (RAG on
+    2026-11-16, calibration on 2026-12-12), and a threshold that cannot
+    shrink would pressure keeping a false row — exactly the drift this
+    guard exists to catch. Naming the surviving stub keeps the parse
+    honest even as the table shrinks toward empty.
     """
     rows = _not_enabled_rows()
-    assert len(rows) >= 2, f"expected at least the stub rows, parsed {rows}"
+    assert len(rows) >= 1, f"expected at least one row, parsed {rows}"
+    assert any("RAGAS" in capability for capability, _, _ in rows), rows
 
 
 def test_every_referenced_path_exists():
