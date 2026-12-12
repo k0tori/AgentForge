@@ -15,6 +15,7 @@ from src.agents.prompts.generator import (
     GENERATOR_USER_PROMPT,
 )
 from src.harness.evaluation.fresh_context import build_diff_text
+from src.harness.evaluation.ragas import contexts_from_hits
 from src.harness.loop.controller import LoopController
 from src.harness.safety.hooks import READ_TOOLS, guard_tool_call, is_secret_file
 from src.harness.sandbox.session import sandbox_session
@@ -125,6 +126,12 @@ class GeneratorAgent(BaseAgent):
         # Any successful write clears the cache, so a re-read after writing
         # always sees fresh content. Errors are never cached.
         read_cache: dict[tuple, str] = {}
+        # Contents retrieved via retrieval_search in this attempt, stashed
+        # for the persistence side channel's RAGAS-style metrics. The
+        # structured hits would otherwise be lost: the trace only keeps the
+        # stringified, truncated tool result. Harness-owned state — the
+        # Evaluator never receives it (fresh_context forbids the key).
+        retrieval_contexts_new: list[str] = []
         iteration = 0
 
         # Reset ALL per-attempt state: budgets, repeat counts and the timeout clock
@@ -206,7 +213,14 @@ class GeneratorAgent(BaseAgent):
                         if cache_key is not None and cache_key in read_cache:
                             result_str = read_cache[cache_key]
                         else:
-                            result_str = await self._execute_tool(tool_name, tool_args)
+                            raw_result = None
+                            try:
+                                raw_result = await self._execute_tool_raw(tool_name, tool_args)
+                                result_str = str(raw_result)[: self.MAX_RESULT_CHARS]
+                            except Exception as e:
+                                result_str = f"Error: {e}"
+                            if tool_name == "retrieval_search" and raw_result is not None:
+                                retrieval_contexts_new.extend(contexts_from_hits(raw_result))
                             if not result_str.startswith("Error:"):
                                 if cache_key is not None:
                                     read_cache[cache_key] = result_str
@@ -265,6 +279,13 @@ class GeneratorAgent(BaseAgent):
             # only the last one survived, which made retries impossible to
             # diagnose (缺陷 13).  The Evaluator never sees this field.
             "execution_trace": list(state.get("execution_trace") or []) + tool_calls_log,
+            # Retrieved contents accumulated across attempts (deduplicated,
+            # order-preserving) for the persistence side channel's metrics.
+            "retrieval_contexts": list(
+                dict.fromkeys(
+                    list(state.get("retrieval_contexts") or []) + retrieval_contexts_new
+                )
+            ),
             "loop_stop_reason": stop_reason,
             "writes_completed": writes_completed,
             # 0 writes means this attempt changed nothing at all, so retrying the
@@ -436,10 +457,14 @@ class GeneratorAgent(BaseAgent):
         if remapped is not None:
             tool_args["path"] = remapped
 
+    async def _execute_tool_raw(self, tool_name: str, tool_args: dict):
+        """Execute a tool and return its raw result (no stringification)."""
+        return await registry.execute(tool_name, **tool_args)
+
     async def _execute_tool(self, tool_name: str, tool_args: dict) -> str:
         """Execute a tool and return the result string."""
         try:
-            result = await registry.execute(tool_name, **tool_args)
+            result = await self._execute_tool_raw(tool_name, tool_args)
             return str(result)[:self.MAX_RESULT_CHARS]
         except Exception as e:
             return f"Error: {e}"

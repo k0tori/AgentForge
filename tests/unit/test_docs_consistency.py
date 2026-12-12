@@ -154,16 +154,21 @@ def _reachable_from_main() -> set[str]:
 def test_the_table_is_actually_parseable():
     """A guard that silently parses zero rows guards nothing.
 
-    The threshold is 1 plus the RAGAS row itself, not the original 3: rows
-    leave the table as capabilities get wired into the main chain (RAG on
-    2026-11-16, calibration on 2026-12-12), and a threshold that cannot
-    shrink would pressure keeping a false row — exactly the drift this
-    guard exists to catch. Naming the surviving stub keeps the parse
-    honest even as the table shrinks toward empty.
+    Rows leave the table as capabilities get wired into the main chain
+    (RAG on 2026-11-16, calibration and RAGAS on 2026-12-12), and a row
+    count threshold that cannot shrink would pressure keeping a false
+    row — exactly the drift this guard exists to catch. So instead of a
+    count, pin the *structure*: the section and table header must be
+    present for the row parser to be meaningful at all. An empty table
+    with its header intact is a parsed table; a missing header is a
+    guard that has stopped guarding anything.
     """
-    rows = _not_enabled_rows()
-    assert len(rows) >= 1, f"expected at least one row, parsed {rows}"
-    assert any("RAGAS" in capability for capability, _, _ in rows), rows
+    text = _read("README.md")
+    assert "## 已就绪但未启用" in text
+    section = text.split("## 已就绪但未启用", 1)[1].split("\n---", 1)[0]
+    assert "| 能力 | 落点 | 状态 |" in section
+    # Returns a list (possibly empty now); the checks below iterate it.
+    assert isinstance(_not_enabled_rows(), list)
 
 
 def test_every_referenced_path_exists():

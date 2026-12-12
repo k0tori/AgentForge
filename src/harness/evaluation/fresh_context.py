@@ -242,6 +242,10 @@ class FreshContextEvaluator:
             # scoring behaviour on other samples, so it must never bias a
             # later evaluation of this task.
             "calibration_report",
+            # Retrieved contents: what the Generator chose to look up is
+            # part of how it worked, and persistence computes retrieval
+            # metrics from it outside the Evaluator entirely.
+            "retrieval_contexts",
         }
         input_dict = eval_input.__dict__
         if any(key in input_dict for key in forbidden_keys):
