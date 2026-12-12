@@ -218,6 +218,6 @@ def measure_baseline(codebase_path: str) -> dict:
     return measure_codebase(codebase_path)
 
 
-def search_marker(codebase_path: str, pattern: str) -> list[str]:
+def search_marker(codebase_path: str, pattern: str) -> str:
     """Convenience passthrough for ad-hoc checks during analysis."""
     return search_code(codebase_path, pattern, allowed_workspace=codebase_path)

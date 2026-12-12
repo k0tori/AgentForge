@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +18,12 @@ SYSTEM_PATHS = ("/etc", "/usr", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys
 
 # File patterns that contain secrets
 SECRET_PATTERNS = (".env", ".env.", ".key", ".pem", ".p12", ".pfx", "id_rsa", "id_ed25519")
+
+
+#: Tools whose only job is reading. `guard_tool_call` confines them, and the
+#: Generator injects the confinement roots into their `allowed_workspace`
+#: argument so the tools enforce the same boundary themselves (缺陷 20).
+READ_TOOLS = frozenset({"read_file", "list_directory", "search_code"})
 
 
 def is_system_file(file_path: str) -> bool:
@@ -51,6 +58,32 @@ def is_within_workspace(file_path: str, workspace: str) -> bool:
         return False
 
 
+def _normalize_roots(
+    allowed_workspace: str | Iterable[str] | None,
+) -> tuple[str, ...]:
+    """Normalise a workspace argument to a tuple of non-empty roots.
+
+    Tool functions declare ``str | tuple[str, ...] | None`` because the
+    Generator injects several roots (sprint workspace + source codebase)
+    while direct callers pass one. A list (e.g. a replayed trace argument
+    that round-tripped through JSON) is accepted too.
+    """
+    if allowed_workspace is None:
+        return ()
+    if isinstance(allowed_workspace, str):
+        return (allowed_workspace,) if allowed_workspace else ()
+    return tuple(str(root) for root in allowed_workspace if root)
+
+
+def is_within_any_workspace(
+    file_path: str, allowed_workspace: str | Iterable[str] | None
+) -> bool:
+    """True when ``file_path`` resolves inside at least one allowed root."""
+    return any(
+        is_within_workspace(file_path, root) for root in _normalize_roots(allowed_workspace)
+    )
+
+
 def pre_write_hook(file_path: str, content: str, sprint_workspace: str) -> HookResult:
     """Pre-write safety hook. Checks file path against security constraints.
 
@@ -80,6 +113,44 @@ def pre_write_hook(file_path: str, content: str, sprint_workspace: str) -> HookR
     return HookResult(exit_code=0)
 
 
+def pre_read_hook(
+    file_path: str,
+    allowed_workspace: str | Iterable[str] | None = None,
+) -> HookResult:
+    """Pre-read safety hook — the read-side mirror of `pre_write_hook`.
+
+    Until 缺陷 20 this hook did not exist: writes were confined to the sprint
+    workspace, but `read_file` / `list_directory` / `search_code` would read
+    anywhere on the filesystem. The Generator loop already rejected
+    out-of-workspace reads via `guard_tool_call`, but the tools themselves had
+    no boundary, so any other caller (or a future agent) inherited none.
+
+    Two layers, deliberately asymmetric:
+
+    * secret/system rejection applies **always**, even when no workspace is
+      given — a credential file is not a legitimate read target for any
+      caller, and `guard_tool_call` already promised "secret files are
+      rejected for every operation";
+    * the workspace confinement applies only when roots are given, because
+      trusted internal callers (reading `CONVENTIONS.md` from the codebase,
+      replaying a recorded trace) pass their root explicitly, while legacy
+      direct calls keep working. Path resolution follows symlinks, so a
+      symlink inside the workspace pointing outside resolves outside and is
+      rejected.
+    """
+    if is_system_file(file_path):
+        return HookResult(exit_code=2, reason="Cannot access system files")
+    if is_secret_file(file_path):
+        return HookResult(exit_code=2, reason="Cannot access secret/credential files")
+    roots = _normalize_roots(allowed_workspace)
+    if roots and not is_within_any_workspace(file_path, roots):
+        return HookResult(
+            exit_code=2,
+            reason=f"Path is outside the allowed workspace(s): {', '.join(roots)}",
+        )
+    return HookResult(exit_code=0)
+
+
 def guard_tool_call(
     tool_name: str,
     tool_args: dict,
@@ -92,14 +163,13 @@ def guard_tool_call(
     Writes and test/lint runs stay inside the sprint workspace. Reads may also
     use the original codebase. Secret files are rejected for every operation.
     """
-    read_tools = {"read_file", "list_directory", "search_code"}
     exec_tools = {"run_tests", "run_lint"}
     path = str(tool_args.get("path", ""))
 
     if tool_name == "write_file":
         return pre_write_hook(path, str(tool_args.get("content", "")), sprint_workspace)
 
-    if tool_name not in read_tools and tool_name not in exec_tools:
+    if tool_name not in READ_TOOLS and tool_name not in exec_tools:
         return HookResult(exit_code=0)
 
     if not path:
@@ -121,6 +191,6 @@ def guard_tool_call(
                 return HookResult(exit_code=2, reason="test_file must stay inside the sprint workspace")
         return HookResult(exit_code=0)
 
-    if is_within_workspace(path, sprint_workspace) or is_within_workspace(path, codebase_path):
-        return HookResult(exit_code=0)
-    return HookResult(exit_code=2, reason="Path is outside the codebase and sprint workspace")
+    # Reads go through the same hook the read tools enforce themselves, so
+    # the agent-level guard and the tool-level boundary cannot drift apart.
+    return pre_read_hook(path, (sprint_workspace, codebase_path))

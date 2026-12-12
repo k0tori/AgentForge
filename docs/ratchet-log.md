@@ -58,6 +58,7 @@
 | 2026-10-05 | **缺陷 5（结构性）：`TraceCollector` 从未被实例化** —— 类与 `to_dict()` 都在，但没有任何代码构造它；落库的是 Generator 的原始 per-call 日志，里面没有"哪个 agent 在哪个 Sprint 做了什么" | **Guide** | `_traced()` 包装三个节点产出结构化步骤；`generate` 步骤只取**本次尝试**的工具调用（原始 trace 是累积的）；`TraceStep` 补上 `verdict`/`score`（批次 3.2，score 取加权和） | `docs/validation/trace-and-replay.md` |
 | 2026-10-05 | **"没检查成"与"检查通过了"长得一样** —— replay 若把不可执行的步骤静默跳过，报告会读成"一致" | **Guide** | replay 的每次工具调用都必须带状态；产物已不在记为 `unavailable`，只读工具重跑并比对记为 `replayed/matched`，写工具记为 `skipped_side_effect`。判定分 `CONSISTENT` / `CONSISTENT_PARTIAL` / `DIVERGED` / `STRUCTURAL_ONLY` —— 一个都没重跑时**不叫通过** | `tests/unit/test_replay.py` |
 | 2026-10-05 | **状态型文档会随代码漂移** —— README 的「已就绪但未启用」表在批次 2 落地持久化后仍写着"无表模型"，无人发现（**是我上一批自己引入的**） | **Sensor** | 新增 `tests/unit/test_docs_consistency.py`（离线静态）：① 引用路径必须存在；② 表里列出的模块**不可**从 `src/main.py` 到达 —— **这一条正是能抓住上面那次漂移的**；③ `NotImplementedError` 声明属实；④ 文档里的仓库路径不得指向已删除的文件。做过反证实验确认不是空转 | `tests/unit/test_docs_consistency.py` |
+| 2026-12-12 | **缺陷 20：读操作没有任何边界** —— 写有 `pre_write_hook` 管住，但 `read_file` / `list_directory` / `search_code` 没有 `allowed_workspace` 参数，可以读文件系统任意位置；`guard_tool_call` 的拒绝只存在于 Generator 这一个调用点，工具本身零边界（且 `ablation/measure.py` 的 `search_marker` 早已按 `allowed_workspace=` 调用 `search_code`，运行时必崩，无人调用也无人发现） | **Hook** | 新增 `pre_read_hook`（secret/system 恒拒、workspace 按根拒绝、解析符号链接防逃逸），`guard_tool_call` 的读分支改走同一 Hook；三个读工具新增 `allowed_workspace` 参数并在遍历时跳过越界/秘密文件；Generator 循环用 `_confine_tool_args` 注入 `(sprint_workspace, codebase_path)` 双根并覆盖模型自填值；内部直调方（CONVENTIONS 读取、ProgressiveDisclosure、search_marker）显式传根；replay 剥离已失效的注入根 | `tests/unit/test_read_boundary.py` |
 
 ---
 
@@ -89,7 +90,7 @@
 | **缺陷 17：schema 生成器读不到真实类型** —— 工具模块都带 `from __future__ import annotations`，`inspect.signature` 返回字符串注解，于是 `type_map.get(...)` 把**每个参数都声明成 string**；模型传 `"3"` 给 `max_depth`，工具抛 `TypeError`。两次真实运行都为此浪费了 Generator 迭代 | **已修**（批次 3 验证时发现） | — |
 | **缺陷 18：Generator 自写测试的断言错误成为终点线上的绑定约束** —— 连续两次真实运行的最终 FAIL 都源于此（2026-10-04：4 个断言有 bug；2026-10-05：`isinstance(column.type, String)` 对 `AutoString` 永远为 False，而实现完全正确） | **已修**（2026-10-05） | — |
 | **缺陷 19：harness 自己指示 Generator 去读原始 codebase** —— user prompt 里写着 `read_file("{codebase_path}/src/models/note.py")` 这样的具体示例。实测两次真实运行，**61% 的路径调用读的是原始 codebase**（187/305、156/262），读的是它改不动、且不含本次改动的副本 | **已修**（2026-10-05） | — |
-| **缺陷 20：读操作没有任何边界** —— `pre_write_hook` 管住了写，但 `read_file` / `list_directory` / `search_code` 可以读文件系统任意位置（无 `allowed_workspace` 参数）。写有边界而读没有，这条不对称目前没有测试守护 | 未修 | 待定（需要一次真实运行验证不会误伤） |
+| **缺陷 20：读操作没有任何边界** —— `pre_write_hook` 管住了写，但 `read_file` / `list_directory` / `search_code` 可以读文件系统任意位置（无 `allowed_workspace` 参数）。写有边界而读没有，这条不对称目前没有测试守护 | **已修** | — |
 
 ---
 
