@@ -15,8 +15,9 @@ What gets written, and when:
 ``task_started``        task row created (idempotent — the API and
                         ``run_task`` can both call it)
 ``plan_recorded``       one ``sprints`` row per planned Sprint
-``evaluation_recorded`` the Sprint's status, its ``contracts`` rows, and an
-                        ``evaluations`` row
+``evaluation_recorded`` the Sprint's status, its ``contracts`` rows, an
+                        ``evaluations`` row, and — when the attempt retrieved
+                        contexts — an ``agent_eval_scores`` row
 ``task_finished``       final task status + the whole ``traces`` row
 ======================  ==================================================
 """
@@ -31,6 +32,7 @@ from datetime import UTC, datetime
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.config import settings
+from src.harness.evaluation.ragas import RAGASEvaluator
 from src.storage import repositories as repo
 from src.storage.database import async_session_factory
 
@@ -234,6 +236,21 @@ class PersistenceRecorder:
         dimensions = _json_safe(dict(state.get("dimension_scores") or {}))
         blocking = _json_safe(list(state.get("blocking_issues") or []))
 
+        # RAGAS-style retrieval metrics, computed here in the side channel —
+        # never in the Evaluator, which must not see retrieval contexts
+        # (fresh-context isolation). No contexts -> no row: a missing metric
+        # stays distinguishable from a zero score.
+        contexts = [
+            str(c) for c in (state.get("retrieval_contexts") or []) if str(c).strip()
+        ]
+        ragas_metrics: dict[str, float] | None = None
+        if contexts:
+            ragas_metrics = RAGASEvaluator().evaluate_all(
+                question=goal,
+                answer=str(state.get("code_diff") or ""),
+                contexts=contexts,
+            )
+
         async def work(session: AsyncSession) -> None:
             sprint = await repo.save_sprint(
                 session,
@@ -255,6 +272,13 @@ class PersistenceRecorder:
                 # distinguish them yet, and inventing an empty list would read
                 # as "checked, none found".
             )
+            if ragas_metrics is not None:
+                await repo.save_agent_eval_scores(
+                    session,
+                    task_id=tid,
+                    sprint_id=sprint.id,
+                    **ragas_metrics,
+                )
 
         return await self._record("evaluation_recorded", work)
 

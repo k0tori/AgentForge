@@ -408,19 +408,19 @@ python -m pytest -q  →  45 passed   (基线 15，新增 30 个测试)
 **未落地：**
 
 - **Redis 缓存** — `src/storage/cache.py` 有连接管理，但尚无 key 设计落地（见下方「已就绪但未启用」末尾注）
-- **RAGAS 检索忠实度** — 仍是 stub（4 个方法抛 `NotImplementedError`），详见下方表格；LLM-as-judge 校准已接入但默认关闭（配置 `CALIBRATION_SAMPLES_PATH` 才运行，见 `src/config.py`）
+- **RAGAS 检索忠实度** — 已实现为确定性词元指标（RAGAS 风格近似，非 ragas 库 LLM 指标）：Generator 检索内容经持久化旁路计算后写入 `agent_eval_scores` 行；LLM-as-judge 校准已接入但默认关闭（配置 `CALIBRATION_SAMPLES_PATH` 才运行，见 `src/config.py`）
 
 ---
 
 ## 已就绪但未启用
 
-以下能力**代码已完整实现**，但在 v1 主链路中**没有被调用**。之所以单独列出，是因为
-portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —— 这些不是半成品，
-是刻意留在 v1 范围之外的东西。
+历史上本表列出「代码已完整实现、但不在 v1 主链路中被调用」的能力——
+「说清楚我没做」比「看起来做了」更安全。截至 2026-12-12，表中的能力
+已全部接入主链路（见下方移出记录），故当前表为空；守护测试会阻止把
+已接入的能力重新写进来，也会阻止把未接入的模块误标为已接入。
 
 | 能力 | 落点 | 状态 |
 |---|---|---|
-| 检索忠实度 Sensor（RAGAS） | `harness/evaluation/ragas.py` | 4 个方法全部 `raise NotImplementedError` |
 
 > **这张表有可执行守护**：`tests/unit/test_docs_consistency.py` 检查
 > ① 引用的路径真实存在；② 列出的模块**不可**从 `src/main.py` 到达 ——
@@ -434,7 +434,10 @@ portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —
 > Generator 工具清单；检索不可用时 preflight 降级并记录 `retrieval_unavailable`）、
 > **LLM-as-judge 校准**（`CalibrationSuite` JSONL 加载 + `EvaluatorAgent.score_diff`
 > 适配，默认关闭：配置 `CALIBRATION_SAMPLES_PATH` 后每次评估额外重评分样本并把
-> 漂移报告写进 state，只报告不驱动路由；见 `tests/unit/test_calibration.py`）。
+> 漂移报告写进 state，只报告不驱动路由；见 `tests/unit/test_calibration.py`）、
+> **RAGAS 风格检索指标**（确定性词元重叠实现，见 `src/harness/evaluation/ragas.py`；
+> Generator 把检索内容存入 harness 自有状态 `retrieval_contexts`，持久化旁路在
+> 每次评估后计算并写入 `agent_eval_scores`；Evaluator 不接触这些内容）。
 > Redis 缓存（`src/storage/cache.py`）仍在范围内但尚无 key 设计落地。
 
 设计文档第 10 节已明确把 Auto-compaction、Context Anxiety、Sub-agent Isolation、

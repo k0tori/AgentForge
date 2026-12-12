@@ -87,6 +87,7 @@ class AgentState(TypedDict, total=False):
     evidence_issues: list  # Broken links in the criterion↔measurement chain (批次 6.3)
     failure_attribution: dict  # Where the failing tests came from (缺陷 18)
     calibration_report: dict | None  # Judge-drift report when calibration is enabled (report only, not routing)
+    retrieval_contexts: list  # Retrieved contents for persistence-side metrics (Evaluator must never see)
     loop_stop_reason: str  # Why the Generator's tool loop ended (diagnostic, not routing)
     writes_completed: int  # Successful write_file calls in the last attempt
     generator_stuck: bool  # True when the last attempt produced 0 file writes
