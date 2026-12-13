@@ -65,6 +65,38 @@ class TaskListResponse(BaseModel):
     offset: int = 0
 
 
+class BatchDeleteRequest(BaseModel):
+    """Request body for ``POST /tasks/batch-delete``.
+
+    Duplicate ids are processed once (first occurrence wins); the list
+    must hold 1-100 ids.
+    """
+
+    task_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=100)
+
+
+class TaskDeleteFailure(BaseModel):
+    """One id a batch delete refused, with the same code the single
+    ``DELETE /tasks/{id}`` would have answered."""
+
+    task_id: uuid.UUID
+    error_code: str
+    detail: str
+
+
+class BatchDeleteResponse(BaseModel):
+    """Per-id outcome of a batch delete, in (de-duplicated) request order.
+
+    There is no cross-id transaction: each id is deleted with the single
+    delete semantics, successes stay deleted, and failures are listed
+    here instead of aborting the batch.
+    """
+
+    deleted: list[uuid.UUID] = Field(default_factory=list)
+    failed: list[TaskDeleteFailure] = Field(default_factory=list)
+    total: int = 0
+
+
 class TaskTraceResponse(BaseModel):
     """Response for ``GET /tasks/{id}/trace`` (design doc 12.1, ``traces``).
 

@@ -13,10 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
 from src.api.schemas.task import (
+    BatchDeleteRequest,
+    BatchDeleteResponse,
     EvaluationRecord,
     ReplayRequest,
     TaskCreateRequest,
     TaskCreateResponse,
+    TaskDeleteFailure,
     TaskEvaluationsResponse,
     TaskListItem,
     TaskListResponse,
@@ -498,6 +501,63 @@ async def retry_task(task_id: uuid.UUID) -> TaskCreateResponse:
     )
 
 
+async def _delete_one_task(task_id: uuid.UUID, session: AsyncSession) -> tuple[str, str]:
+    """Delete one task with the single-delete semantics, without raising.
+
+    Returns ``(outcome_code, detail)`` where the code is one of
+    ``deleted``, ``not_found``, ``not_terminal``,
+    ``persistence_unavailable``, ``worker_busy`` or ``artifact_failed``.
+    The single endpoint maps these to HTTP statuses; the batch endpoint
+    reports them per id. Transaction boundary is per task: the Postgres
+    step commits on its own, then the local artifacts and row go — a
+    failure never rolls back an earlier id in a batch.
+    """
+    task = task_manager.get_task(task_id)
+    if not task:
+        return "not_found", "Task not found"
+    if task.status not in _TERMINAL_STATUSES:
+        return (
+            "not_terminal",
+            f"task is {task.status.value}; only terminal tasks can be deleted",
+        )
+    try:
+        task_manager.require_owner()
+    except WorkerBusyError as exc:
+        return "worker_busy", str(exc)
+
+    if persistence.enabled:
+        try:
+            await repo.delete_task_records(session, task_id)
+            await session.commit()
+        except Exception:
+            try:
+                await session.rollback()
+            except Exception:
+                pass
+            return "persistence_unavailable", "Persistence layer unavailable; task was kept"
+
+    try:
+        deleted = task_manager.delete_task(task_id)
+    except WorkerBusyError as exc:
+        return "worker_busy", str(exc)
+    except TaskNotDeletableError as exc:
+        return "not_terminal", str(exc)
+    except TaskDeletionError:
+        return "artifact_failed", "task artifacts could not be removed; task was kept"
+    if not deleted:
+        return "not_found", "Task not found"
+    return "deleted", ""
+
+
+_DELETE_HTTP_STATUS = {
+    "not_found": 404,
+    "not_terminal": 409,
+    "persistence_unavailable": 503,
+    "worker_busy": 503,
+    "artifact_failed": 500,
+}
+
+
 @router.delete("/{task_id}", status_code=204)
 async def delete_task(
     task_id: uuid.UUID,
@@ -516,46 +576,45 @@ async def delete_task(
     finally the SQLite task row. A failure in that local phase answers
     500 with the row kept, so the delete can be retried.
     """
-    task = task_manager.get_task(task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
-    if task.status not in _TERMINAL_STATUSES:
-        raise HTTPException(
-            status_code=409,
-            detail=f"task is {task.status.value}; only terminal tasks can be deleted",
-        )
-    try:
-        task_manager.require_owner()
-    except WorkerBusyError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
+    outcome, detail = await _delete_one_task(task_id, session)
+    if outcome == "deleted":
+        return Response(status_code=204)
+    raise HTTPException(status_code=_DELETE_HTTP_STATUS[outcome], detail=detail)
 
-    if persistence.enabled:
-        try:
-            await repo.delete_task_records(session, task_id)
-            await session.commit()
-        except Exception:
-            try:
-                await session.rollback()
-            except Exception:
-                pass
-            raise HTTPException(
-                status_code=503, detail="Persistence layer unavailable; task was kept"
-            ) from None
 
-    try:
-        deleted = task_manager.delete_task(task_id)
-    except WorkerBusyError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
-    except TaskNotDeletableError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from None
-    except TaskDeletionError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail="task artifacts could not be removed; task was kept",
-        ) from exc
-    if not deleted:
-        raise HTTPException(status_code=404, detail="Task not found")
-    return Response(status_code=204)
+@router.post("/batch-delete", response_model=BatchDeleteResponse)
+async def batch_delete_tasks(
+    request: BatchDeleteRequest,
+    session: AsyncSession = Depends(get_db),
+) -> BatchDeleteResponse:
+    """Delete many terminal tasks, reporting the outcome per id.
+
+    Best-effort by design: there is no cross-id transaction. Ids are
+    processed once, in request order, each with the full single-delete
+    semantics (Postgres transaction per id, then local artifacts and
+    row). A refused id — unknown, not terminal, persistence unavailable,
+    artifacts stuck — lands in ``failed`` with the same error code the
+    single delete would have answered, and the batch continues;
+    already-deleted ids stay deleted. The response is therefore 200
+    even when every id failed; only a malformed request (empty list,
+    over 100 ids, bad uuid) is a 422.
+    """
+    seen: set[uuid.UUID] = set()
+    unique_ids: list[uuid.UUID] = []
+    for task_id in request.task_ids:
+        if task_id not in seen:
+            seen.add(task_id)
+            unique_ids.append(task_id)
+
+    deleted: list[uuid.UUID] = []
+    failed: list[TaskDeleteFailure] = []
+    for task_id in unique_ids:
+        outcome, detail = await _delete_one_task(task_id, session)
+        if outcome == "deleted":
+            deleted.append(task_id)
+        else:
+            failed.append(TaskDeleteFailure(task_id=task_id, error_code=outcome, detail=detail))
+    return BatchDeleteResponse(deleted=deleted, failed=failed, total=len(unique_ids))
 
 
 @router.get("/{task_id}/bundle")

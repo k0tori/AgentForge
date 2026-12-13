@@ -429,6 +429,133 @@ def test_http_delete_removes_bundles_beside_the_bound_database(
 
 
 # ---------------------------------------------------------------------------
+# Batch delete (M24): per-id outcomes, no cross-id transaction
+# ---------------------------------------------------------------------------
+
+
+def test_http_batch_delete_mixed_outcomes_in_request_order(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("src.config.settings.ENABLE_PERSISTENCE", False)
+    done = _task("done")
+    task_manager.set_result(done, {"final_verdict": "PASS"})
+    pending = _task("pending")
+    running = _task("running")
+    task_manager.update_status(running, TaskStatus.RUNNING)
+    cancelled = _task("cancelled")
+    task_manager.set_cancelled(cancelled)
+    unknown = uuid.uuid4()
+
+    response = client.post(
+        "/api/v1/tasks/batch-delete",
+        json={"task_ids": [str(done), str(pending), str(unknown), str(cancelled), str(running), str(done)]},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    # The duplicate id is processed once; totals count de-duplicated ids.
+    assert body["total"] == 5
+    assert body["deleted"] == [str(done), str(cancelled)]
+    failed = {entry["task_id"]: entry["error_code"] for entry in body["failed"]}
+    assert failed == {
+        str(pending): "not_terminal",
+        str(unknown): "not_found",
+        str(running): "not_terminal",
+    }
+    # Partial success is durable: deleted stay deleted, refused stay kept.
+    assert task_manager.get_task(done) is None
+    assert task_manager.get_task(cancelled) is None
+    assert task_manager.get_task(pending) is not None
+    assert task_manager.get_task(running).status == TaskStatus.RUNNING
+
+
+def test_http_batch_delete_all_failed_is_still_a_200_summary(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("src.config.settings.ENABLE_PERSISTENCE", False)
+    unknown = uuid.uuid4()
+    response = client.post("/api/v1/tasks/batch-delete", json={"task_ids": [str(unknown)]})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["deleted"] == []
+    assert body["failed"][0]["error_code"] == "not_found"
+    assert body["total"] == 1
+
+
+def test_http_batch_delete_rejects_malformed_requests(client: TestClient):
+    assert client.post("/api/v1/tasks/batch-delete", json={"task_ids": []}).status_code == 422
+    too_many = {"task_ids": [str(uuid.uuid4()) for _ in range(101)]}
+    assert client.post("/api/v1/tasks/batch-delete", json=too_many).status_code == 422
+    assert client.post(
+        "/api/v1/tasks/batch-delete", json={"task_ids": ["not-a-uuid"]}
+    ).status_code == 422
+
+
+def test_http_batch_delete_requires_the_api_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("src.config.settings.API_KEY", _API_KEY)
+    response = TestClient(app).post(
+        "/api/v1/tasks/batch-delete", json={"task_ids": [str(uuid.uuid4())]}
+    )
+    assert response.status_code == 401
+
+
+def test_http_batch_delete_persistence_failure_is_per_id(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    bad = _task("pg will fail")
+    task_manager.set_result(bad, {"final_verdict": "PASS"})
+    good = _task("pg fine")
+    task_manager.set_result(good, {"final_verdict": "PASS"})
+    async def flaky_delete(session, task_id):
+        if task_id == bad:
+            raise RuntimeError("database is down")
+        return True
+
+    monkeypatch.setattr(tasks_route.repo, "delete_task_records", flaky_delete)
+    response = client.post(
+        "/api/v1/tasks/batch-delete", json={"task_ids": [str(bad), str(good)]}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["deleted"] == [str(good)]
+    assert body["failed"] == [
+        {"task_id": str(bad), "error_code": "persistence_unavailable",
+         "detail": "Persistence layer unavailable; task was kept"}
+    ]
+    assert task_manager.get_task(bad) is not None
+    assert task_manager.get_task(good) is None
+
+
+def test_http_batch_delete_artifact_failure_is_per_id(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    from src.api.task_manager import TaskDeletionError
+
+    monkeypatch.setattr("src.config.settings.ENABLE_PERSISTENCE", False)
+    bad = _task("artifacts stuck")
+    task_manager.set_result(bad, {"final_verdict": "PASS"})
+    good = _task("artifacts fine")
+    task_manager.set_result(good, {"final_verdict": "PASS"})
+    real_delete = task_manager.delete_task
+
+    def flaky_delete(task_id):
+        if task_id == bad:
+            raise TaskDeletionError("cannot remove artifacts")
+        return real_delete(task_id)
+
+    monkeypatch.setattr(task_manager, "delete_task", flaky_delete)
+    response = client.post(
+        "/api/v1/tasks/batch-delete", json={"task_ids": [str(bad), str(good)]}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["deleted"] == [str(good)]
+    assert body["failed"][0]["task_id"] == str(bad)
+    assert body["failed"][0]["error_code"] == "artifact_failed"
+    assert task_manager.get_task(bad) is not None
+    assert task_manager.get_task(good) is None
+
+
+# ---------------------------------------------------------------------------
 # Bundle retention sweep (M19)
 # ---------------------------------------------------------------------------
 

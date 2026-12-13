@@ -249,6 +249,14 @@ PostgreSQL 侧通道记录（trace/evaluations/sprints/contracts/scores 加 PG �
 
 未做：同上清单。
 
+## M24
+
+批量删除落地在 `POST /api/v1/tasks/batch-delete`，与 M18 单任务删除共用同一条实现路径（单个端点内部抽成 `_delete_one_task`，批量只是逐个调用）：请求是 1–100 个 task_id 的列表，重复 id 只处理一次，处理顺序即请求顺序。响应恒为 200 的逐项结果：删掉的进 `deleted`，被拒的进 `failed` 并带与单删一致的 error_code（`not_found`/`not_terminal`/`persistence_unavailable`/`worker_busy`/`artifact_failed`），`total` 是去重后的条数。空列表、超 100 个、非法 uuid 才是 422。
+
+事务边界说清楚：没有跨条目原子性。每条按单删顺序自成一个事务（PG 一事务先行提交，本地 artifacts 与行随后），前一条的失败不回滚、也不阻断后面——某条 PG 不可用或 artifacts 卡住只记它自己的失败行。所以批量删除适合当清理工具用：结果里剩下的就是需要逐个人工处置的那批（多半是先取消再删，或删不掉的残留）。单删的 204/404/409/500/503 映射跟批量共用同一份 outcome 码表，不会出现两个端点语义漂移。CLI 没有加批量入口，单任务 `--delete-task` 仍在，批量精确控制走 API。
+
+未做：同上清单。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。

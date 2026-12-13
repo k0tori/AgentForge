@@ -288,6 +288,12 @@ curl -X POST http://localhost:8000/api/v1/tasks/{task_id}/retry \
 curl -X DELETE http://localhost:8000/api/v1/tasks/{task_id} \
   -H "X-API-Key: agentforge-local-dev-key"
 
+# 批量删除（1-100 个 id，逐项成败、部分成功不回滚；失败清单见响应 failed）
+curl -X POST http://localhost:8000/api/v1/tasks/batch-delete \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: agentforge-local-dev-key" \
+  -d '{"task_ids": ["<task_id_1>", "<task_id_2>"]}'
+
 # SSE 流式监听
 curl http://localhost:8000/api/v1/tasks/{task_id}/stream \
   -H "X-API-Key: agentforge-local-dev-key"
