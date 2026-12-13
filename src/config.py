@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     # are evicted oldest-terminal-first (both bundles together); bundles of
     # pending/running tasks are never evicted.
     RESULT_BUNDLE_MAX_TOTAL_BYTES: int = 0
+    # Per-file cap for a single result/origin bundle. 0 disables it (the
+    # hard 32 MiB export ceiling in result_branch still applies). Over-cap
+    # payloads are refused at storage time; already-stored over-cap files
+    # of terminal tasks are swept.
+    RESULT_BUNDLE_MAX_FILE_BYTES: int = 0
     # Demo writer. Off unless a developer opts in. It is not the PGE path.
     DETERMINISTIC_EXECUTOR: bool = False
 

@@ -27,6 +27,7 @@ from src.api.task_store import SqliteTaskStore
 from src.config import Settings
 from src.intake_lifecycle import (
     _remove_token,
+    _store_bundle_file,
     delete_task_artifacts,
     materialize_origin_snapshot,
     save_origin_snapshot,
@@ -450,11 +451,12 @@ def _write_bundles(results: Path, task_id: uuid.UUID) -> list[Path]:
 def test_bundle_retention_default_is_disabled():
     assert Settings.model_fields["RESULT_BUNDLE_RETENTION_DAYS"].default == 0
     assert Settings.model_fields["RESULT_BUNDLE_MAX_TOTAL_BYTES"].default == 0
+    assert Settings.model_fields["RESULT_BUNDLE_MAX_FILE_BYTES"].default == 0
 
 
 def test_bundle_sweep_is_a_noop_without_a_bound_store():
     assert task_manager.cleanup_expired_bundles() == {
-        "expired": 0, "orphans": 0, "kept": 0, "quota": 0, "failed": 0
+        "expired": 0, "orphans": 0, "oversized": 0, "kept": 0, "quota": 0, "failed": 0
     }
 
 
@@ -494,7 +496,7 @@ def test_bundle_sweep_expires_old_terminal_and_orphans_only(tmp_path: Path):
 
     stats = task_manager.cleanup_expired_bundles(now=now, retention_days=30)
 
-    assert stats == {"expired": 4, "orphans": 2, "kept": 6, "quota": 0, "failed": 0}
+    assert stats == {"expired": 4, "orphans": 2, "oversized": 0, "kept": 6, "quota": 0, "failed": 0}
     for label in ("old_done", "old_failed"):
         assert all(not path.exists() for path in watched[label]), label
     assert all(not path.exists() for path in orphan_files)
@@ -505,7 +507,7 @@ def test_bundle_sweep_expires_old_terminal_and_orphans_only(tmp_path: Path):
     # Retention disabled: nothing terminal expires, and no orphans remain.
     _backdate(recent, now - timedelta(days=365))
     assert task_manager.cleanup_expired_bundles(now=now, retention_days=0) == {
-        "expired": 0, "orphans": 0, "kept": 6, "quota": 0, "failed": 0
+        "expired": 0, "orphans": 0, "oversized": 0, "kept": 6, "quota": 0, "failed": 0
     }
     assert all(path.exists() for path in watched["recent"])
 
@@ -658,6 +660,50 @@ def test_expired_terminal_task_ids_noop_in_memory_mode():
 
 def test_persistence_retention_default_is_disabled():
     assert Settings.model_fields["PERSISTENCE_RETENTION_DAYS"].default == 0
+
+
+def test_store_bundle_file_refuses_payloads_over_the_per_file_cap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    destination = tmp_path / "results" / "x.bundle"
+    monkeypatch.setattr("src.config.settings.RESULT_BUNDLE_MAX_FILE_BYTES", 5)
+    assert _store_bundle_file(destination, b"123456") is False
+    assert not destination.exists()
+    # Exactly at the cap is stored; the cap is a strict greater-than.
+    assert _store_bundle_file(destination, b"12345") is True
+    assert destination.read_bytes() == b"12345"
+    # Disabled cap stores anything the export ceiling already allowed.
+    monkeypatch.setattr("src.config.settings.RESULT_BUNDLE_MAX_FILE_BYTES", 0)
+    assert _store_bundle_file(tmp_path / "results" / "y.bundle", b"123456") is True
+
+
+def test_bundle_sweep_evicts_oversized_terminal_files_only(tmp_path: Path):
+    task_manager.bind(str(tmp_path / "tasks.sqlite"))
+    done = _task("oversized done")
+    task_manager.set_result(done, {"final_verdict": "PASS"})
+    running = _task("oversized running")
+    task_manager.update_status(running, TaskStatus.RUNNING)
+    results = tmp_path / "results"
+    results.mkdir()
+    big_result = results / f"{done}.bundle"
+    big_result.write_bytes(b"x" * 300)
+    small_origin = results / f"{done}.origin.bundle"
+    small_origin.write_bytes(b"x" * 100)
+    running_origin = results / f"{running}.origin.bundle"
+    running_origin.write_bytes(b"x" * 300)
+
+    stats = task_manager.cleanup_expired_bundles(retention_days=0, max_file_bytes=200)
+    assert stats["oversized"] == 1
+    assert stats["kept"] == 2
+    # Per-file cap: only the oversized file goes, its small sibling stays.
+    assert not big_result.exists()
+    assert small_origin.exists()
+    # A running task's oversized origin is exempt until it terminates.
+    assert running_origin.exists()
+
+    # Cap disabled: nothing is oversized.
+    assert task_manager.cleanup_expired_bundles(retention_days=0, max_file_bytes=0)["oversized"] == 0
+    assert small_origin.exists()
 
 
 def test_create_task_route_sweeps_expired_bundles(

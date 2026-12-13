@@ -230,6 +230,7 @@ class TaskManager:
         now: datetime | None = None,
         retention_days: float | None = None,
         max_total_bytes: int | None = None,
+        max_file_bytes: int | None = None,
     ) -> dict[str, int]:
         """Sweep result/origin bundles that are expired, unreachable, or over quota.
 
@@ -242,6 +243,13 @@ class TaskManager:
           older than the retention window, and retention is enabled
           (``RESULT_BUNDLE_RETENTION_DAYS`` > 0; 0 keeps terminal bundles
           indefinitely, since a bundle may be the only copy of a result);
+        * **oversized** — a single file larger than
+          ``RESULT_BUNDLE_MAX_FILE_BYTES`` (> 0) belonging to a terminal
+          task. This one is per *file*, unlike quota's per-task eviction:
+          the cap is a bound on one file, so only that file goes (a large
+          result bundle falls, a small origin bundle of the same task
+          stays). Pending/running files are exempt — a snapshot taken
+          before the cap was lowered is not yanked mid-run;
         * **quota** — after the first two passes, if the remaining bundle
           files still exceed ``RESULT_BUNDLE_MAX_TOTAL_BYTES`` (> 0), whole
           tasks are evicted oldest-terminal-first until the total fits.
@@ -262,7 +270,7 @@ class TaskManager:
         """
         from src.intake_lifecycle import results_directory
 
-        stats = {"expired": 0, "orphans": 0, "kept": 0, "quota": 0, "failed": 0}
+        stats = {"expired": 0, "orphans": 0, "oversized": 0, "kept": 0, "quota": 0, "failed": 0}
         if self._store is None or not self._owner:
             return stats
         if retention_days is None:
@@ -271,6 +279,9 @@ class TaskManager:
         if max_total_bytes is None:
             max_total_bytes = int(settings.RESULT_BUNDLE_MAX_TOTAL_BYTES or 0)
         quota_cap = max(0, int(max_total_bytes))
+        if max_file_bytes is None:
+            max_file_bytes = int(settings.RESULT_BUNDLE_MAX_FILE_BYTES or 0)
+        file_cap = max(0, int(max_file_bytes))
         moment = now or datetime.now(UTC)
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
@@ -295,6 +306,10 @@ class TaskManager:
             task_id = match.group(1)
             if task_id not in lifecycle:
                 lifecycle[task_id] = self._store.task_lifecycle(task_id)
+            try:
+                size = entry.stat().st_size
+            except OSError:
+                size = 0
             row = lifecycle[task_id]
             if row is None:
                 verdict = "orphans"
@@ -312,12 +327,10 @@ class TaskManager:
                         finished = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
                 if retention and finished is not None and moment - finished > retention:
                     verdict = "expired"
+                elif file_cap and status in terminal_values and size > file_cap:
+                    verdict = "oversized"
             if verdict == "kept":
                 stats["kept"] += 1
-                try:
-                    size = entry.stat().st_size
-                except OSError:
-                    size = 0
                 kept_files.append((task_id, finished, entry, size))
                 continue
             try:
@@ -355,7 +368,7 @@ class TaskManager:
                         "pending/running tasks and are never evicted",
                         quota_cap, total,
                     )
-        if stats["expired"] or stats["orphans"] or stats["quota"] or stats["failed"]:
+        if stats["expired"] or stats["orphans"] or stats["oversized"] or stats["quota"] or stats["failed"]:
             logger.info("Bundle sweep: %s", stats)
         return stats
 

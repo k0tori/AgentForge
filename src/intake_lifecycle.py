@@ -40,6 +40,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
+from src.config import settings
 from src.result_branch import (
     MAX_BUNDLE,
     BundleRejectedError,
@@ -385,6 +386,18 @@ def _store_bundle(task_id: str, payload: bytes, *, database_path: str | None) ->
 
 def _store_bundle_file(destination: Path, payload: bytes) -> bool:
     if not payload:
+        return False
+    cap = int(settings.RESULT_BUNDLE_MAX_FILE_BYTES or 0)
+    if cap > 0 and len(payload) > cap:
+        # Refused at the single storage choke point used by both result
+        # bundles (settlement) and origin snapshots (creation). Callers
+        # treat False as "not stored": settlement keeps the intake copy
+        # on disk for inspection, and a missing origin snapshot simply
+        # makes a later retry fall back to 409.
+        logger.warning(
+            "Bundle %s is %d bytes, over the %d-byte per-file cap; not stored",
+            destination.name, len(payload), cap,
+        )
         return False
     results = destination.parent
     temporary = results / f"{destination.name}.tmp"

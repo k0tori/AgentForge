@@ -240,6 +240,15 @@ PostgreSQL 侧通道记录（trace/evaluations/sprints/contracts/scores 加 PG �
 
 未做：同上清单，单任务 bundle 单文件上限。
 
+## M23
+
+单文件上限补上最后一块拼图：`RESULT_BUNDLE_MAX_FILE_BYTES`（默认 0 = 不限，写死在导出层的 32 MiB 硬顶仍然有效）。语义分两层，且与总量配额刻意不同层——配额按任务成组淘汰，这个按**文件**：
+
+- **落库时拒绝**：result bundle 与 origin 快照共用同一个存储咽喉点，超限 payload 不落盘。结果包被拒绝时任务照常终态、但 bundle 不可用，intake 原样留在盘上（结算既有失败路径）等运维处置；origin 被拒绝时 retry 回落到既有 409。恰好等于上限可存（严格大于才拒）。
+- **清理时淘汰**：扫描把终态任务的已存超限文件删掉（统计新增 `oversized`），哪怕它还没到保留期、配额也没超——单文件上限就是要保证任何单个文件不长期躺在盘上；同任务的小文件不受牵连。`pending`/`running` 文件豁免：上限在任务运行中被调小时，不抽走它创建期存下的快照。
+
+未做：同上清单。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
@@ -249,7 +258,7 @@ PostgreSQL 侧通道记录（trace/evaluations/sprints/contracts/scores 加 PG �
 - `executor` 持有 Docker socket。`api` 不挂 socket、不以 root 运行、镜像里没有 docker CLI。沙箱容器不挂 socket、不带宿主环境、无网络。执行端被攻破仍然等于宿主 Docker 权限；容器逃逸不在这条边界里被证明不可能。
 - 沙箱钉是执行端卷上的本地 image ID，不是 registry digest。普通重启不会跟着 `SANDBOX_IMAGE` 标签走。有意重建镜像后要按 `docs/sandbox.md` 显式刷新，否则仍用旧 ID；旧 ID 被删掉时运行失败，不会悄悄改用新标签。
 - 没有配置 `DEEPSEEK_API_KEY` 时真实模型 smoke 不会跑，job 报 "not run" 而不是通过。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。
-- 重试时原 `codebase_path` 已不存在的任务靠创建期的 origin 快照重建（M17）；没有快照（非 intake 路径已删、创建期快照失败、快照损坏）时仍 409，不假装能重建。bundle 留存现在受保留期与配额扫描约束（M19/M21）：默认都不限，设置 `RESULT_BUNDLE_RETENTION_DAYS` 或 `RESULT_BUNDLE_MAX_TOTAL_BYTES` 后，终态超过保留期或被按总量淘汰（最旧任务优先、整组删）的 bundle 会在启动/建任务扫描时被删——设太激进会让老任务的 `--import-task` 与重试失去数据；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
+- 重试时原 `codebase_path` 已不存在的任务靠创建期的 origin 快照重建（M17）；没有快照（非 intake 路径已删、创建期快照失败、快照损坏）时仍 409，不假装能重建。bundle 留存现在受保留期、配额与单文件上限约束（M19/M21/M23）：默认都不限，设置 `RESULT_BUNDLE_RETENTION_DAYS`、`RESULT_BUNDLE_MAX_TOTAL_BYTES` 或 `RESULT_BUNDLE_MAX_FILE_BYTES` 后，过期的、被配额淘汰（最旧任务优先、整组删）的或超单文件上限的 bundle 会被删/拒存——设太激进会让老任务的 `--import-task` 与重试失去数据（超限结果包被拒存时 intake 原样保留在盘上，靠运维处置而非自动恢复）；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
 - Windows 无 symlink 权限（WinError 1314）时相关安全用例在本地机 skip，Linux CI 照常执行；这不改变产品代码对 symlink 的拒绝逻辑。
 - 删除任务跨 Postgres、本地文件、SQLite 三处不是一个原子事务：顺序是 Postgres 先删、本地留存次之、任务行最后。本地步骤失败时任务行还在、可重试删除，但此后 trace 端点会 404（记录已删）而任务本身还在，直到重试删完。
 - 侧通道保留期（M22）到期后，trace/eval 端点对该任务分别返回 404/空列表，即使 SQLite 任务行与 bundle 还在——排查老任务时先确认保留期配置，别把"记录已按期清理"误读成任务丢失。
