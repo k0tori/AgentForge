@@ -390,3 +390,59 @@ async def test_task_finished_serialises_an_awkward_trace_instead_of_losing_it(re
         trace = await repo.get_latest_trace(session, task_id)
         assert trace is not None
         assert trace.trace_data["timeline"][0]["args"] == "opaque-arg"
+
+
+# ---------------------------------------------------------------------------
+# expired side-channel record cleanup (M22)
+# ---------------------------------------------------------------------------
+
+
+async def _seed_side_channel(factory, task_id: uuid.UUID) -> None:
+    async with factory() as session:
+        await repo.ensure_task(session, task_id=task_id, user_intent="x")
+        sprint = await repo.save_sprint(session, task_id=task_id, sprint_number=1, goal="g")
+        await repo.save_evaluation(session, task_id=task_id, verdict="PASS", sprint_id=sprint.id)
+        await repo.save_trace(session, task_id=task_id, trace_data={"summary": {}}, total_tokens=7)
+        await session.commit()
+
+
+async def test_cleanup_expired_records_deletes_only_the_given_tasks(recorder, factory):
+    expired_id = uuid.uuid4()
+    kept_id = uuid.uuid4()
+    await _seed_side_channel(factory, expired_id)
+    await _seed_side_channel(factory, kept_id)
+
+    removed = await recorder.cleanup_expired_records([expired_id, uuid.uuid4()])
+    assert removed == 1
+
+    async with factory() as session:
+        assert await repo.get_task(session, expired_id) is None
+        assert await repo.list_sprints(session, expired_id) == []
+        assert await repo.list_evaluations(session, expired_id) == []
+        assert await repo.get_latest_trace(session, expired_id) is None
+        assert await repo.get_task(session, kept_id) is not None
+        assert await repo.get_latest_trace(session, kept_id) is not None
+
+    # Idempotent: the rows are already gone, so nothing more is removed.
+    assert await recorder.cleanup_expired_records([expired_id]) == 0
+
+
+async def test_cleanup_expired_records_disabled_keeps_everything(factory):
+    recorder = PersistenceRecorder(enabled=False, session_factory=factory)
+    task_id = uuid.uuid4()
+    await _seed_side_channel(factory, task_id)
+
+    assert await recorder.cleanup_expired_records([task_id]) == 0
+    async with factory() as session:
+        assert await repo.get_task(session, task_id) is not None
+
+
+async def test_cleanup_expired_records_swallows_database_failure():
+    """A dead database must not propagate — expiry is housekeeping, not work."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    recorder = PersistenceRecorder(enabled=True, session_factory=factory)
+    try:
+        assert await recorder.cleanup_expired_records([uuid.uuid4()]) == 0
+    finally:
+        await engine.dispose()

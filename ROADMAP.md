@@ -232,6 +232,14 @@ M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.age
 
 未做：同上清单，以及 PostgreSQL 侧通道记录的独立过期策略、按量给单个任务 bundle 设单文件上限。
 
+## M22
+
+PostgreSQL 侧通道记录（trace/evaluations/sprints/contracts/scores 加 PG 任务行）有了独立过期清理：`PERSISTENCE_RETENTION_DAYS`（默认 0 = 永不删）设定后，终态超过保留期的任务记录被整组删除（复用任务删除的同序删除，一个事务）。到期判定看 **SQLite 任务行**的终态时间，不用 PG 行的时间戳——recorder 只在图正常结束时写 completed/failed，中断与取消的任务在 PG 里永远停在 pending，按 PG 时间判定会让它们的记录永不过期。SQLite 行本身与 bundle 不受此清理影响（归 M19 管），过期后任务查询照常、只是 trace 端点 404、eval 返回空。
+
+触发点：启动时（PG 初始化成功后、与 bundle 扫描并列）与每次创建任务时；内存模式与非 owner 进程算不出到期名单、直接跳过；数据库不可达只记警告、记录留待下轮，绝不阻断启动或建任务（recorder 的既有原则）。默认关着时行为与从前完全一样。
+
+未做：同上清单，单任务 bundle 单文件上限。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
@@ -244,3 +252,4 @@ M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.age
 - 重试时原 `codebase_path` 已不存在的任务靠创建期的 origin 快照重建（M17）；没有快照（非 intake 路径已删、创建期快照失败、快照损坏）时仍 409，不假装能重建。bundle 留存现在受保留期与配额扫描约束（M19/M21）：默认都不限，设置 `RESULT_BUNDLE_RETENTION_DAYS` 或 `RESULT_BUNDLE_MAX_TOTAL_BYTES` 后，终态超过保留期或被按总量淘汰（最旧任务优先、整组删）的 bundle 会在启动/建任务扫描时被删——设太激进会让老任务的 `--import-task` 与重试失去数据；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
 - Windows 无 symlink 权限（WinError 1314）时相关安全用例在本地机 skip，Linux CI 照常执行；这不改变产品代码对 symlink 的拒绝逻辑。
 - 删除任务跨 Postgres、本地文件、SQLite 三处不是一个原子事务：顺序是 Postgres 先删、本地留存次之、任务行最后。本地步骤失败时任务行还在、可重试删除，但此后 trace 端点会 404（记录已删）而任务本身还在，直到重试删完。
+- 侧通道保留期（M22）到期后，trace/eval 端点对该任务分别返回 404/空列表，即使 SQLite 任务行与 bundle 还在——排查老任务时先确认保留期配置，别把"记录已按期清理"误读成任务丢失。

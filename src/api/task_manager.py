@@ -359,6 +359,34 @@ class TaskManager:
             logger.info("Bundle sweep: %s", stats)
         return stats
 
+    def expired_terminal_task_ids(
+        self,
+        *,
+        now: datetime | None = None,
+        retention_days: float | None = None,
+    ) -> list[uuid.UUID]:
+        """Terminal tasks whose retention window has passed, by SQLite time.
+
+        The SQLite row is the authoritative lifecycle: the PostgreSQL side
+        channel only learns about completed/failed finishes, so judging
+        expiry from its own rows would leak every interrupted/cancelled
+        task's records forever. Retention disabled (0, the default) and
+        memory/non-owner mode both yield no ids.
+        """
+        if self._store is None or not self._owner:
+            return []
+        if retention_days is None:
+            retention_days = float(settings.PERSISTENCE_RETENTION_DAYS or 0)
+        retention = timedelta(days=max(0.0, float(retention_days)))
+        if not retention:
+            return []
+        moment = now or datetime.now(UTC)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        cutoff = (moment - retention).isoformat()
+        statuses = tuple(status.value for status in sorted(_TERMINAL, key=lambda s: s.value))
+        return [uuid.UUID(row_id) for row_id in self._store.expired_terminal_task_ids(statuses, cutoff)]
+
     def create_task(
         self,
         intent: str,

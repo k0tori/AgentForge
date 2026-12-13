@@ -190,6 +190,20 @@ class SqliteTaskStore:
             ).fetchone()
         return None if row is None else (str(row[0]), row[1])
 
+    def expired_terminal_task_ids(self, statuses: tuple[str, ...], cutoff_iso: str) -> list[str]:
+        """Task ids in a terminal status whose ``completed_at`` is before
+        ``cutoff_iso``. All writers stamp aware-UTC ISO strings, so the
+        lexicographic comparison is chronological for rows this process
+        and its predecessors wrote."""
+        placeholders = ",".join("?" for _ in statuses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT task_id FROM tasks WHERE status IN ({placeholders}) "
+                "AND completed_at IS NOT NULL AND completed_at < ? ORDER BY task_id",
+                (*statuses, cutoff_iso),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
     def count_tasks(self, *, status: str | None = None) -> int:
         where = "WHERE status = ?" if status else ""
         params: tuple[object, ...] = (status,) if status else ()

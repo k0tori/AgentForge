@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     # failure is logged and swallowed rather than failing the task.  The
     # integration tests turn it off so they need no live PostgreSQL.
     ENABLE_PERSISTENCE: bool = True
+    # Retention for PostgreSQL side-channel records (trace/eval/sprint/...),
+    # in days from the SQLite task row's terminal time. 0 (the default)
+    # keeps them indefinitely. Expiry never touches the SQLite task row or
+    # its bundles — only the side-channel copies become unavailable.
+    PERSISTENCE_RETENTION_DAYS: float = 0.0
 
     # Application
     LOG_LEVEL: str = "INFO"

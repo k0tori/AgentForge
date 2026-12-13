@@ -19,6 +19,7 @@ from src.config import settings
 from src.logging_config import setup_logging
 from src.storage.cache import close_redis
 from src.storage.database import init_db
+from src.storage.persistence import default_recorder as persistence
 from src.storage.vector import init_vector_tables
 
 # Setup logging on import
@@ -90,6 +91,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.warning("RAG indexing failed; retrieval is degraded for this process")
 
     app.state.index_task = asyncio.create_task(_index_background())
+    try:
+        expired_ids = task_manager.expired_terminal_task_ids()
+        if expired_ids:
+            removed = await persistence.cleanup_expired_records(expired_ids)
+            if removed:
+                logger.info("Startup side-channel sweep removed records for %d expired tasks", removed)
+    except Exception:
+        logger.warning("Startup side-channel sweep failed; tasks continue without it", exc_info=True)
     logger.info("AgentForge application started")
     yield
     index_task = getattr(app.state, "index_task", None)

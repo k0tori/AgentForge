@@ -183,6 +183,9 @@ async def create_task(request: TaskCreateRequest) -> TaskCreateResponse:
     """Create a new task and start PGE execution."""
     task_manager.cleanup_old_tasks()
     task_manager.cleanup_expired_bundles()
+    expired_record_ids = task_manager.expired_terminal_task_ids()
+    if expired_record_ids:
+        await persistence.cleanup_expired_records(expired_record_ids)
 
     # Validate and create task in manager
     codebase_path = request.codebase.get("path", "./toy-repo")

@@ -619,6 +619,47 @@ def test_create_task_route_enforces_bundle_quota(
     assert all(path.exists() for path in recent_files)
 
 
+def test_expired_terminal_task_ids_uses_sqlite_terminal_time(tmp_path: Path):
+    task_manager.bind(str(tmp_path / "tasks.sqlite"))
+    now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    old_done = _task("expired done")
+    task_manager.set_result(old_done, {"final_verdict": "PASS"})
+    _backdate(old_done, now - timedelta(days=31))
+    old_failed = _task("expired failed")
+    task_manager.set_error(old_failed, "boom", code="task_failed")
+    _backdate(old_failed, now - timedelta(days=31))
+    old_cancelled = _task("expired cancelled")
+    task_manager.set_cancelled(old_cancelled)
+    _backdate(old_cancelled, now - timedelta(days=31))
+    boundary = _task("exactly at retention")
+    task_manager.set_result(boundary, {"final_verdict": "PASS"})
+    _backdate(boundary, now - timedelta(days=30))
+    recent = _task("recent")
+    task_manager.set_result(recent, {"final_verdict": "PASS"})
+    running = _task("running")
+    task_manager.update_status(running, TaskStatus.RUNNING)
+
+    expired = task_manager.expired_terminal_task_ids(now=now, retention_days=30)
+    assert set(expired) == {old_done, old_failed, old_cancelled}
+    # Retention disabled (the default) expires nothing.
+    assert task_manager.expired_terminal_task_ids(now=now, retention_days=0) == []
+
+
+def test_expired_terminal_task_ids_noop_in_memory_mode():
+    finished = _task("finished in memory")
+    task_manager.set_result(finished, {"final_verdict": "PASS"})
+    assert (
+        task_manager.expired_terminal_task_ids(
+            now=datetime.now(UTC) + timedelta(days=365), retention_days=30
+        )
+        == []
+    )
+
+
+def test_persistence_retention_default_is_disabled():
+    assert Settings.model_fields["PERSISTENCE_RETENTION_DAYS"].default == 0
+
+
 def test_create_task_route_sweeps_expired_bundles(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

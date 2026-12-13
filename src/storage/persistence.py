@@ -319,6 +319,41 @@ class PersistenceRecorder:
 
         return await self._record("task_finished", work)
 
+    async def cleanup_expired_records(self, task_ids) -> int:
+        """Delete side-channel records for the given expired task ids.
+
+        The caller decides expiry (SQLite terminal time + retention — see
+        ``TaskManager.expired_terminal_task_ids``); this only executes the
+        deletion, reusing the same child-first order as task deletion.
+        Returns how many PG task rows were actually removed. Like every
+        other recorder method this never raises: a dead database means
+        the records simply survive until a later sweep.
+        """
+        if not self.enabled:
+            return 0
+        ids: list[uuid.UUID] = []
+        seen: set[uuid.UUID] = set()
+        for raw in task_ids or []:
+            parsed = parse_task_id(raw)
+            if parsed is not None and parsed not in seen:
+                seen.add(parsed)
+                ids.append(parsed)
+        if not ids:
+            return 0
+        try:
+            async with self._session_factory() as session:
+                removed = 0
+                for tid in ids:
+                    if await repo.delete_task_records(session, tid):
+                        removed += 1
+                await session.commit()
+        except Exception:
+            logger.warning("expired side-channel record cleanup failed", exc_info=True)
+            return 0
+        if removed:
+            logger.info("Expired side-channel records removed for %d tasks", removed)
+        return removed
+
 
 #: Process-wide recorder used by the workflow graph and the API layer.
 default_recorder = PersistenceRecorder()
