@@ -205,6 +205,17 @@ M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.age
 
 未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、跨进程取消活进程任务、批量删除、快照保留期/配额清理。
 
+## M19
+
+任务库旁的 result/origin bundle 以前只增不减。现在有了保留期清理，触发点是启动时（`bind` 后）与每次创建任务时（与既有内存任务清理并列），扫描只做两件事：
+
+- **过期**：任务已终态、且终态时间（`completed_at`）距今超过 `RESULT_BUNDLE_RETENTION_DAYS`（严格大于，恰好满期保留）。保留期默认 0 = 不过期——completed 任务的 bundle 可能是其结果分支的唯一副本，默认不贸然删，运维按量显式设置。
+- **孤儿**：bundle 的名字里有合法 task id、文件存在、但任务库里没有对应行。它没有任何入口能再被服务到（bundle 下载与重试都经任务行），与年龄无关直接删。
+
+永不删的边界同样明确：`pending`/`running` 任务的 bundle（origin bundle 在创建时就存在、此时还没有终态时间）、终态时间缺失的遗留行、名字不是 `<uuid>(.origin).bundle` 的外来文件。没有绑定任务库（内存模式）或非 owner 只读进程时扫描是 no-op——没有可信的名册就无法判定孤儿。results 目录不可信（符号链接）时整轮跳过。逐文件删除失败只计数记日志，不阻断启动或建任务。
+
+未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、跨进程取消活进程任务、批量删除、按总容量配额清理、删除 PostgreSQL 侧通道的过期记录（那是另一套留存，默认随任务行删除一起走）。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
@@ -214,6 +225,6 @@ M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.age
 - `executor` 持有 Docker socket。`api` 不挂 socket、不以 root 运行、镜像里没有 docker CLI。沙箱容器不挂 socket、不带宿主环境、无网络。执行端被攻破仍然等于宿主 Docker 权限；容器逃逸不在这条边界里被证明不可能。
 - 沙箱钉是执行端卷上的本地 image ID，不是 registry digest。普通重启不会跟着 `SANDBOX_IMAGE` 标签走。有意重建镜像后要按 `docs/sandbox.md` 显式刷新，否则仍用旧 ID；旧 ID 被删掉时运行失败，不会悄悄改用新标签。
 - 没有配置 `DEEPSEEK_API_KEY` 时真实模型 smoke 不会跑，job 报 "not run" 而不是通过。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。
-- 重试时原 `codebase_path` 已不存在的任务靠创建期的 origin 快照重建（M17）；没有快照（非 intake 路径已删、创建期快照失败、快照损坏）时仍 409，不假装能重建。每份 origin bundle 与结果 bundle 一样长期留在任务库旁，直到整库清理，体积受上传上限（压缩 8 MiB / 展开 32 MiB）约束；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
+- 重试时原 `codebase_path` 已不存在的任务靠创建期的 origin 快照重建（M17）；没有快照（非 intake 路径已删、创建期快照失败、快照损坏）时仍 409，不假装能重建。bundle 留存现在受保留期扫描约束（M19）：默认不过期，设置 `RESULT_BUNDLE_RETENTION_DAYS` 后终态超过保留期的会被启动/建任务时的扫描删掉——设太短会让老任务的 `--import-task` 与重试失去数据；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
 - Windows 无 symlink 权限（WinError 1314）时相关安全用例在本地机 skip，Linux CI 照常执行；这不改变产品代码对 symlink 的拒绝逻辑。
 - 删除任务跨 Postgres、本地文件、SQLite 三处不是一个原子事务：顺序是 Postgres 先删、本地留存次之、任务行最后。本地步骤失败时任务行还在、可重试删除，但此后 trace 端点会 404（记录已删）而任务本身还在，直到重试删完。

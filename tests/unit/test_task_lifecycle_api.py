@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ from src import cli
 from src.api.routes import tasks as tasks_route
 from src.api.task_manager import TaskNotDeletableError, TaskStatus, task_manager
 from src.api.task_store import SqliteTaskStore
+from src.config import Settings
 from src.intake_lifecycle import (
     _remove_token,
     delete_task_artifacts,
@@ -423,6 +425,114 @@ def test_http_delete_removes_bundles_beside_the_bound_database(
     assert not (results / f"{task_id}.origin.bundle").exists()
     assert (results / f"{other}.bundle").exists()
     assert task_manager.get_task(task_id) is None
+
+
+# ---------------------------------------------------------------------------
+# Bundle retention sweep (M19)
+# ---------------------------------------------------------------------------
+
+
+def _backdate(task_id: uuid.UUID, finished_at: datetime) -> None:
+    task = task_manager.get_task(task_id)
+    assert task is not None
+    task.completed_at = finished_at
+    assert task_manager._store is not None
+    task_manager._store.upsert(task)
+
+
+def _write_bundles(results: Path, task_id: uuid.UUID) -> list[Path]:
+    paths = [results / f"{task_id}.bundle", results / f"{task_id}.origin.bundle"]
+    for path in paths:
+        path.write_bytes(b"bundle")
+    return paths
+
+
+def test_bundle_retention_default_is_disabled():
+    assert Settings.model_fields["RESULT_BUNDLE_RETENTION_DAYS"].default == 0
+
+
+def test_bundle_sweep_is_a_noop_without_a_bound_store():
+    assert task_manager.cleanup_expired_bundles() == {
+        "expired": 0, "orphans": 0, "kept": 0, "failed": 0
+    }
+
+
+def test_bundle_sweep_expires_old_terminal_and_orphans_only(tmp_path: Path):
+    task_manager.bind(str(tmp_path / "tasks.sqlite"))
+    now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+    old_done = _task("old done")
+    task_manager.set_result(old_done, {"final_verdict": "PASS"})
+    _backdate(old_done, now - timedelta(days=31))
+    old_failed = _task("old failed")
+    task_manager.set_error(old_failed, "boom", code="task_failed")
+    _backdate(old_failed, now - timedelta(days=31))
+    boundary = _task("exactly at retention")
+    task_manager.set_result(boundary, {"final_verdict": "PASS"})
+    _backdate(boundary, now - timedelta(days=30))
+    recent = _task("recent")
+    task_manager.set_result(recent, {"final_verdict": "PASS"})
+    running = _task("running")
+    task_manager.update_status(running, TaskStatus.RUNNING)
+
+    results = tmp_path / "results"
+    results.mkdir()
+    watched = {
+        label: _write_bundles(results, tid)
+        for label, tid in (
+            ("old_done", old_done), ("old_failed", old_failed), ("boundary", boundary),
+            ("recent", recent), ("running", running),
+        )
+    }
+    orphan_id = uuid.uuid4()
+    orphan_files = _write_bundles(results, orphan_id)
+    foreign = results / "keep.txt"
+    foreign.write_text("not a bundle", encoding="utf-8")
+    odd_name = results / "random.bundle"
+    odd_name.write_bytes(b"bundle")
+
+    stats = task_manager.cleanup_expired_bundles(now=now, retention_days=30)
+
+    assert stats == {"expired": 4, "orphans": 2, "kept": 6, "failed": 0}
+    for label in ("old_done", "old_failed"):
+        assert all(not path.exists() for path in watched[label]), label
+    assert all(not path.exists() for path in orphan_files)
+    for label in ("boundary", "recent", "running"):
+        assert all(path.exists() for path in watched[label]), label
+    assert foreign.exists() and odd_name.exists()
+
+    # Retention disabled: nothing terminal expires, and no orphans remain.
+    _backdate(recent, now - timedelta(days=365))
+    assert task_manager.cleanup_expired_bundles(now=now, retention_days=0) == {
+        "expired": 0, "orphans": 0, "kept": 6, "failed": 0
+    }
+    assert all(path.exists() for path in watched["recent"])
+
+
+def test_create_task_route_sweeps_expired_bundles(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setattr("src.config.settings.RESULT_BUNDLE_RETENTION_DAYS", 30)
+    task_manager.bind(str(tmp_path / "tasks.sqlite"))
+    old = _task("expired before create")
+    task_manager.set_result(old, {"final_verdict": "PASS"})
+    _backdate(old, datetime.now(UTC) - timedelta(days=31))
+    results = tmp_path / "results"
+    results.mkdir()
+    (bundle,) = _write_bundles(results, old)[:1]
+    assert bundle.exists()
+
+    created = client.post(
+        "/api/v1/tasks/",
+        json={
+            "intent": "trigger the sweep",
+            "codebase": {"type": "local_path", "path": "./toy-repo"},
+            "options": {"executor": "pge"},
+        },
+    )
+    assert created.status_code == 202
+    assert not bundle.exists()
+    assert task_manager.get_task(uuid.UUID(created.json()["task_id"])) is not None
 
 
 # ---------------------------------------------------------------------------

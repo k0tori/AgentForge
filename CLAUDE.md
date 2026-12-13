@@ -88,6 +88,7 @@ Settings in `src/config.py` via pydantic-settings, loaded from `.env`:
 - `DATABASE_URL` (asyncpg), `REDIS_URL` -- infrastructure
 - `MAX_SPRINT_RETRIES` (3), `MAX_ITERATIONS` (10), `TOKEN_BUDGET` (100k), `TIMEOUT_SECONDS` (300) -- loop params
 - `TOY_REPO_PATH` (./toy-repo) -- demo target
+- `RESULT_BUNDLE_RETENTION_DAYS` (0) -- bundle retention window from task terminal time; 0 keeps terminal bundles indefinitely, orphan bundles are always swept
 - `EMBEDDING_MODEL` (all-MiniLM-L6-v2), `EMBEDDING_DIM` (384) -- RAG embeddings
 
 ## toy-repo Conventions

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,8 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+from src.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +95,11 @@ _TERMINAL = frozenset({
 
 def _is_terminal(status: TaskStatus) -> bool:
     return status in _TERMINAL
+
+
+_BUNDLE_FILE = re.compile(
+    r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\.origin)?\.bundle$"
+)
 
 
 class TaskManager:
@@ -215,6 +223,92 @@ class TaskManager:
             logger.info("Cleaned up %d old tasks", len(to_remove))
 
         return len(to_remove)
+
+    def cleanup_expired_bundles(
+        self,
+        *,
+        now: datetime | None = None,
+        retention_days: float | None = None,
+    ) -> dict[str, int]:
+        """Sweep result/origin bundles that are expired or unreachable (M19).
+
+        A bundle is removed only when one of these holds:
+
+        * **orphan** — no task row exists for its id. Nobody can serve it
+          (bundle download and retry both go through the row), so it is
+          dead weight regardless of age;
+        * **expired** — its task is terminal, its ``completed_at`` is
+          older than the retention window, and retention is enabled
+          (``RESULT_BUNDLE_RETENTION_DAYS`` > 0; 0 keeps terminal bundles
+          indefinitely, since a bundle may be the only copy of a result).
+
+        Running/pending tasks are never swept (an origin bundle exists
+        from creation, before any terminal time exists). Foreign files in
+        the results directory are ignored. In memory mode (no bound
+        store) and in a non-owner reader this is a no-op: there is no
+        durable catalogue to judge orphans against. Per-file failures are
+        counted and logged, never raised — a sweep must not break task
+        creation or startup. Returns per-category file counts.
+        """
+        from src.intake_lifecycle import results_directory
+
+        stats = {"expired": 0, "orphans": 0, "kept": 0, "failed": 0}
+        if self._store is None or not self._owner:
+            return stats
+        if retention_days is None:
+            retention_days = float(settings.RESULT_BUNDLE_RETENTION_DAYS or 0)
+        retention = timedelta(days=max(0.0, float(retention_days)))
+        moment = now or datetime.now(UTC)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        results = results_directory(self.database_path)
+        if results is None:
+            logger.warning("Bundle sweep skipped: results directory is not available")
+            return stats
+        try:
+            entries = list(results.iterdir())
+        except OSError:
+            logger.warning("Bundle sweep skipped: cannot list %s", results)
+            return stats
+
+        terminal_values = {status.value for status in _TERMINAL}
+        lifecycle: dict[str, tuple[str, str | None] | None] = {}
+        for entry in entries:
+            match = _BUNDLE_FILE.match(entry.name)
+            if match is None:
+                continue
+            task_id = match.group(1)
+            if task_id not in lifecycle:
+                lifecycle[task_id] = self._store.task_lifecycle(task_id)
+            row = lifecycle[task_id]
+            if row is None:
+                verdict = "orphans"
+            else:
+                verdict = "kept"
+                status, completed_at = row
+                if retention and status in terminal_values and completed_at:
+                    try:
+                        finished = datetime.fromisoformat(completed_at)
+                    except ValueError:
+                        finished = None
+                    if finished is not None:
+                        if finished.tzinfo is None:
+                            finished = finished.replace(tzinfo=UTC)
+                        if moment - finished > retention:
+                            verdict = "expired"
+            if verdict == "kept":
+                stats["kept"] += 1
+                continue
+            try:
+                entry.unlink()
+            except OSError:
+                logger.warning("Bundle sweep could not remove %s", entry.name)
+                stats["failed"] += 1
+                continue
+            stats[verdict] += 1
+        if stats["expired"] or stats["orphans"] or stats["failed"]:
+            logger.info("Bundle sweep: %s", stats)
+        return stats
 
     def create_task(
         self,

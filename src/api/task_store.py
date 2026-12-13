@@ -178,6 +178,18 @@ class SqliteTaskStore:
             ).fetchall()
         return [_row_to_state(row) for row in rows]
 
+    def task_lifecycle(self, task_id: str) -> tuple[str, str | None] | None:
+        """``(status, completed_at_iso)`` for one row, or None.
+
+        The retention sweep only needs these two columns; parsing the full
+        row (result JSON, events) per bundle file would be wasteful.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status, completed_at FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        return None if row is None else (str(row[0]), row[1])
+
     def count_tasks(self, *, status: str | None = None) -> int:
         where = "WHERE status = ?" if status else ""
         params: tuple[object, ...] = (status,) if status else ()

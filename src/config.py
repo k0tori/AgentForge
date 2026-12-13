@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     TOY_REPO_PATH: str = "./toy-repo"
     TASK_DB_PATH: str = ".agentforge/tasks.sqlite"
+    # Retention for result/origin bundles beside the task database, in days
+    # from the task's terminal time (completed_at). 0 (the default) keeps
+    # terminal bundles indefinitely — a completed task's bundle may be the
+    # only copy of its result branch. Bundles with no task row at all are
+    # unreachable either way and are always swept (see M19).
+    RESULT_BUNDLE_RETENTION_DAYS: float = 0.0
     # Demo writer. Off unless a developer opts in. It is not the PGE path.
     DETERMINISTIC_EXECUTOR: bool = False
 

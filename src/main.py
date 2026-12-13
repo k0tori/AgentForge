@@ -64,6 +64,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if interrupted:
         logger.info("Marked %s in-flight tasks interrupted", interrupted)
     try:
+        swept = task_manager.cleanup_expired_bundles()
+        if swept["expired"] or swept["orphans"]:
+            logger.info("Startup bundle sweep removed expired=%s orphans=%s", swept["expired"], swept["orphans"])
+    except Exception:
+        logger.warning("Startup bundle sweep failed; tasks continue without it", exc_info=True)
+    try:
         await init_db()
         await init_vector_tables()
     except Exception:

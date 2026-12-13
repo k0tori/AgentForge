@@ -182,6 +182,7 @@ def _sse_payload(data: object) -> str:
 async def create_task(request: TaskCreateRequest) -> TaskCreateResponse:
     """Create a new task and start PGE execution."""
     task_manager.cleanup_old_tasks()
+    task_manager.cleanup_expired_bundles()
 
     # Validate and create task in manager
     codebase_path = request.codebase.get("path", "./toy-repo")

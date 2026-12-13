@@ -312,6 +312,15 @@ def delete_task_artifacts(
         _remove_token(token)
 
 
+def results_directory(database_path: str | None = None) -> Path | None:
+    """The directory holding result/origin bundles for a task database.
+
+    ``None`` when it cannot be trusted (symlinked) or cannot be resolved;
+    callers that delete files must treat ``None`` as "touch nothing".
+    """
+    return _results_dir(database_path)
+
+
 def _origin_bundle_path(task_id: str, database_path: str | None) -> Path | None:
     if not _TASK_ID.fullmatch(task_id):
         return None
