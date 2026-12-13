@@ -449,7 +449,16 @@ class GeneratorAgent(BaseAgent):
         if not isinstance(raw, str) or not raw:
             return
 
-        if not Path(raw).is_absolute():
+        # "Absolute" must not be host-only: on a Windows dev machine a
+        # POSIX-style path the model emits (/tmp/...) is not absolute to
+        # Path() and would slip past the remap below, pointing reads back
+        # at the original codebase — the defect-19 failure this fixes.
+        looks_absolute = (
+            Path(raw).is_absolute()
+            or raw.startswith(("/", "\\"))
+            or (len(raw) > 2 and raw[1] == ":" and raw[2] in "/\\")
+        )
+        if not looks_absolute:
             tool_args["path"] = str(Path(sprint_workspace) / raw)
             return
 

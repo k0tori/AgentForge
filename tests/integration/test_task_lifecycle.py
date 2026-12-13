@@ -306,7 +306,12 @@ async def test_deterministic_symlink_is_not_published(task_db: Path):
     codebase = _copy_toy_repo(commit=False)
     secret = codebase.parent / "secret.txt"
     secret.write_text("SECRET_TOKEN")
-    (codebase / "src" / "leak.py").symlink_to(secret)
+    try:
+        (codebase / "src" / "leak.py").symlink_to(secret)
+    except OSError:
+        shutil.rmtree(codebase, ignore_errors=True)
+        secret.unlink(missing_ok=True)
+        pytest.skip("cannot create symlinks on this platform")
     try:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:

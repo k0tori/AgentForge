@@ -1,7 +1,6 @@
 """SQLite task records. One file, no extra service, survives process restart."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import sqlite3
@@ -13,7 +12,7 @@ from src.api.task_manager import TaskEvent, TaskState, TaskStatus
 
 _COLUMNS = (
     "task_id, status, intent, codebase_path, created_at, completed_at, "
-    "result_json, error, error_code, events_json, idempotency_key, request_hash"
+    "result_json, error, error_code, events_json, idempotency_key, request_hash, options_json"
 )
 
 
@@ -42,7 +41,8 @@ class SqliteTaskStore:
                 error_code TEXT,
                 events_json TEXT NOT NULL,
                 idempotency_key TEXT UNIQUE,
-                request_hash TEXT
+                request_hash TEXT,
+                options_json TEXT
             )
             """
         )
@@ -51,6 +51,8 @@ class SqliteTaskStore:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN request_hash TEXT")
         if "error_code" not in columns:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN error_code TEXT")
+        if "options_json" not in columns:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN options_json TEXT")
         self._conn.commit()
 
     @property
@@ -58,18 +60,39 @@ class SqliteTaskStore:
         return self._path
 
     def acquire_owner(self) -> bool:
-        """Take the single-writer lock. False means another live process holds it."""
+        """Take the single-writer lock. False means another live process holds it.
+
+        POSIX uses ``flock``; Windows has no ``fcntl``, so the same exclusive
+        non-blocking byte lock is taken with ``msvcrt.locking``. In both cases
+        closing the descriptor releases the lock, which is what makes a dead
+        owner's row reclaimable on the next start.
+        """
         if self._owner_fd is not None:
             return True
         lock_path = Path(self._path + ".owner.lock")
         handle = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(handle, 0, os.SEEK_SET)
+                if os.fstat(handle).st_size == 0:
+                    os.write(handle, b"0")
+                os.lseek(handle, 0, os.SEEK_SET)
+                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
             os.close(handle)
             return False
-        os.ftruncate(handle, 0)
-        os.write(handle, str(os.getpid()).encode())
+        try:
+            os.ftruncate(handle, 0)
+            os.lseek(handle, 0, os.SEEK_SET)
+            os.write(handle, str(os.getpid()).encode())
+        except OSError:
+            pass
         self._owner_fd = handle
         return True
 
@@ -99,14 +122,16 @@ class SqliteTaskStore:
             json.dumps([event.model_dump(mode="json") for event in task.events]),
             task.idempotency_key,
             task.request_hash,
+            json.dumps(task.options) if task.options is not None else None,
         )
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO tasks (
                     task_id, status, intent, codebase_path, created_at, completed_at,
-                    result_json, error, error_code, events_json, idempotency_key, request_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    result_json, error, error_code, events_json, idempotency_key, request_hash,
+                    options_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     status=excluded.status,
                     completed_at=excluded.completed_at,
@@ -137,6 +162,28 @@ class SqliteTaskStore:
                 (task_id,),
             ).fetchone()
         return None if row is None else _row_to_state(row)
+
+    def list_tasks(
+        self, *, status: str | None = None, limit: int = 50, offset: int = 0
+    ) -> list[TaskState]:
+        """Newest first, optionally filtered by status. ``rowid`` breaks
+        same-microsecond ``created_at`` ties in insertion order."""
+        where = "WHERE status = ?" if status else ""
+        params: tuple[object, ...] = (status, limit, offset) if status else (limit, offset)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {_COLUMNS} FROM tasks {where} "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                params,
+            ).fetchall()
+        return [_row_to_state(row) for row in rows]
+
+    def count_tasks(self, *, status: str | None = None) -> int:
+        where = "WHERE status = ?" if status else ""
+        params: tuple[object, ...] = (status,) if status else ()
+        with self._lock:
+            row = self._conn.execute(f"SELECT COUNT(*) FROM tasks {where}", params).fetchone()
+        return int(row[0]) if row else 0
 
     def try_claim(self, task_id: str) -> bool:
         """Move pending -> running once. A second caller in this process gets False."""
@@ -170,4 +217,5 @@ def _row_to_state(row: tuple) -> TaskState:
         events=events,
         idempotency_key=row[10],
         request_hash=row[11],
+        options=json.loads(row[12]) if len(row) > 12 and row[12] else None,
     )

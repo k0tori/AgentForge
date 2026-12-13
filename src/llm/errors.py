@@ -34,4 +34,5 @@ MESSAGES = {
     ),
     "evaluation_failed": "Evaluation did not pass. This result is not PASS.",
     "task_failed": "The task failed before it could be accepted.",
+    "task_cancelled": "The task was cancelled by request. It was not completed and did not succeed.",
 }

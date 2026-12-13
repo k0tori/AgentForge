@@ -218,7 +218,8 @@ def test_rebase_rewrites_a_sprint_workspace_path():
     task_id = uuid.uuid4()
     recorded = f"/tmp/agentforge_sprint_{task_id}_2/src/models/tag.py"
 
-    assert rebase_workspace_path(recorded, "/live/root") == "/live/root/src/models/tag.py"
+    # Separator-insensitive: the product joins with the host separator.
+    assert rebase_workspace_path(recorded, "/live/root").replace("\\", "/") == "/live/root/src/models/tag.py"
 
 
 def test_rebase_returns_none_for_a_path_outside_a_workspace():

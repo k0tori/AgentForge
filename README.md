@@ -270,6 +270,19 @@ curl -X POST http://localhost:8000/api/v1/tasks/ \
 curl http://localhost:8000/api/v1/tasks/{task_id} \
   -H "X-API-Key: agentforge-local-dev-key"
 
+# 列表（最新在前，可按 status 过滤、limit/offset 分页；行里没有完整 result）
+curl "http://localhost:8000/api/v1/tasks/?status=failed&limit=20" \
+  -H "X-API-Key: agentforge-local-dev-key"
+
+# 取消在跑的任务（终态任务取消是幂等 no-op；cancelled 不是成功）
+curl -X POST http://localhost:8000/api/v1/tasks/{task_id}/cancel \
+  -H "X-API-Key: agentforge-local-dev-key"
+
+# 重试 failed/interrupted/cancelled 任务（新建任务，复用原 intent 与 options；
+# 原 codebase 路径已不存在时 409，不假装能从已清理的 intake 重建）
+curl -X POST http://localhost:8000/api/v1/tasks/{task_id}/retry \
+  -H "X-API-Key: agentforge-local-dev-key"
+
 # SSE 流式监听
 curl http://localhost:8000/api/v1/tasks/{task_id}/stream \
   -H "X-API-Key: agentforge-local-dev-key"

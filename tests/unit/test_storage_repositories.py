@@ -263,13 +263,15 @@ async def test_save_and_list_evaluations(session: AsyncSession):
 
 
 async def test_save_and_get_latest_trace(session: AsyncSession):
+    from datetime import timedelta
+
     task_id = uuid.uuid4()
     await repo.create_task(session, task_id=task_id, user_intent="x")
 
-    await repo.save_trace(
+    first = await repo.save_trace(
         session, task_id=task_id, trace_data={"timeline": [{"step": 1}], "summary": {}}, total_tokens=100
     )
-    await repo.save_trace(
+    second = await repo.save_trace(
         session,
         task_id=task_id,
         trace_data={"timeline": [{"step": 1}, {"step": 2}], "summary": {"total_steps": 2}},
@@ -277,6 +279,10 @@ async def test_save_and_get_latest_trace(session: AsyncSession):
         total_duration_ms=88000,
         estimated_cost_cny=0.94,
     )
+    # The two flushes land within the same stored timestamp tick (SQLite
+    # truncates to seconds), so "latest" needs an explicit, unambiguous
+    # ordering instead of depending on sub-second insert timing.
+    second.created_at = first.created_at + timedelta(seconds=1)
     await session.commit()
 
     latest = await repo.get_latest_trace(session, task_id)

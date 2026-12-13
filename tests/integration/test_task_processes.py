@@ -2,21 +2,35 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 HELPER = Path(__file__).resolve().parents[1] / "support" / "m1_proc.py"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _helper_env() -> dict[str, str]:
+    # The helper imports ``src``; a bare child only gets the helper's own
+    # directory on sys.path, so pass the repo root explicitly.
+    return {
+        **os.environ,
+        "PYTHONPATH": str(_REPO_ROOT)
+        + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""),
+    }
 
 
 class _Proc:
     def __init__(self, args: list[str]) -> None:
+        env = _helper_env()
         self.proc = subprocess.Popen(
             [sys.executable, str(HELPER), *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
         )
 
     def read(self) -> dict:
@@ -119,6 +133,7 @@ def test_publish_lock_serializes_two_processes(tmp_path: Path):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=_helper_env(),
     )
     second = subprocess.Popen(
         [
@@ -134,6 +149,7 @@ def test_publish_lock_serializes_two_processes(tmp_path: Path):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=_helper_env(),
     )
     out_one, err_one = first.communicate(timeout=60)
     out_two, err_two = second.communicate(timeout=60)

@@ -49,6 +49,9 @@ def test_run_frame_rejects_image_mounts_shell_and_cleanup():
     assert NAME_RE.fullmatch("ab" * 16)
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="workspace_guard permission/ownership checks are POSIX semantics"
+)
 def test_workspace_root_rejects_a_writable_parent_and_a_symlink(tmp_path: Path):
     root = tmp_path / "var" / "lib" / "agentforge" / "workspaces"
     root.mkdir(parents=True)

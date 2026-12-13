@@ -222,7 +222,10 @@ def test_symlink_pin_does_not_resolve_the_tag(monkeypatch, tmp_path: Path):
     decoy.write_text(NEW + "\n", encoding="utf-8")
     path = image_pin_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.symlink_to(decoy)
+    try:
+        path.symlink_to(decoy)
+    except OSError:
+        pytest.skip("cannot create symlinks on this platform")
     calls = _install_docker(monkeypatch, {NEW: NEW, TAG: NEW})
     assert pin_configured_image() is None
     assert path.is_symlink()

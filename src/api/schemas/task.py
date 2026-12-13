@@ -40,6 +40,31 @@ class TaskStatusResponse(BaseModel):
     error_code: str | None = None
 
 
+class TaskListItem(BaseModel):
+    """One row of ``GET /tasks``. The full ``result`` (diff, trace) stays
+    behind ``GET /tasks/{id}``; a list that embedded it would not be a list."""
+
+    task_id: uuid.UUID
+    status: str
+    intent: str = ""
+    codebase_path: str = ""
+    created_at: datetime | None = None
+    completed_at: datetime | None = None
+    error_code: str | None = None
+    final_verdict: str | None = None
+    acceptance: str | None = None
+    result_branch: str | None = None
+
+
+class TaskListResponse(BaseModel):
+    """Response for ``GET /tasks``: newest first, ``total`` ignores paging."""
+
+    tasks: list[TaskListItem] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 50
+    offset: int = 0
+
+
 class TaskTraceResponse(BaseModel):
     """Response for ``GET /tasks/{id}/trace`` (design doc 12.1, ``traces``).
 

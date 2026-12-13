@@ -29,6 +29,7 @@
 ### P1
 
 - [x] 真实模型 smoke 只在已有凭据时跑，并单独报告，不与确定性闭环混为一谈（M15）
+- [x] 任务列表、取消、重试：列表可过滤分页，取消进入 `cancelled` 终态，重试新建任务复用原 options（M16）
 - [x] API 进程不再直接持有 Docker socket（M3，`03e02cbc65f52ade5acd85c0d06a54d9be6cca5e`）
 - [x] 沙箱镜像随默认 Compose 构建发布，并在进程内固定本地 image ID（M4，`2308ac5921ed261da028744ecd8c7eb6773490fa`）
 
@@ -164,6 +165,22 @@ smoke 测试同时带 `integration` 和新的 `real_model` 标记，所以 `pyte
 
 未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、取消/重试/列表任务、扩大 CLI 范围。
 
+## M16
+
+任务生命周期骨架补齐三件此前一直列在「未做」里的事：列表、取消、重试。
+
+`GET /api/v1/tasks/` 是最新在前的列表：`status` 可过滤（枚举外的值 422），`limit` 默认 50、`1–200`，`offset` 默认 0，`total` 是过滤后的总数、不受分页影响。行里只有摘要（intent、状态、错误码、verdict、result_branch 等），不嵌完整 `result`。绑定了任务库时从 SQLite 读，非 owner 的只读进程也看得到当前状态，不吃可能过期的进程缓存。
+
+`POST /api/v1/tasks/<id>/cancel` 给 `pending`/`running` 任务加了终态 `cancelled`：`error_code=task_cancelled`，结果里 `acceptance=cancelled`、`final_verdict=FAIL`、`demo_completed=false`，不是成功。运行中的任务先取消它的 asyncio 句柄并有界等待（30 秒）让清理跑完，再结算；已经记下的结果分支与 failed/interrupted 同样先存 bundle 再删 intake，未记下但 intake 上已有期望引用的按 M14 同样补记，状态保持 `cancelled`，所以 `--import-task` 与 `GET /bundle` 对 cancelled 同样可用（完成口径不变：普通跑任务仍只在 `completed` 时自动写回，`--push` 仍只在 `completed` 时推）。对终态任务重复取消是幂等 no-op，返回原状态。取消只对持有任务库的进程有效：非 owner 进程返回 503，不替别的进程改状态。
+
+`POST /api/v1/tasks/<id>/retry` 只接受 `failed`/`interrupted`/`cancelled`，其余状态 409。它新建任务（新 id，不走幂等键去重），复用原 intent、codebase 路径和创建时保存的 options——options 落在新增的 `options_json` 列里，旧库启动时自动补列、不改已有行。原 codebase 路径已经不存在时返回 409「codebase is no longer available」：上传型任务的 intake 已在终态结算时删除，没有原始快照可重建，不假装能从 bundle（只有结果分支）重跑。确定性演示的重试与创建一样受 `DETERMINISTIC_EXECUTOR` 开关约束。
+
+CLI 同步三个入口：`--list-tasks`（`--status`/`--limit`/`--offset`，`status=listed`、0 退出）、`--cancel-task <id>`（summary 如实是 cancelled，仍非 0 退出）、`--retry-task <id>`（创建新任务并等到终态，带 `--codebase` 且 completed 时与普通跑任务一样写回结果分支；显式 `--push` 同样只在 completed 时推）。
+
+附带修复本地开发机的骨架回归缺口：owner 锁原先只有 POSIX `fcntl`，Windows 开发机上任务库全链路（集成生命周期、双进程）直接导入失败。现按平台分流——POSIX 用 `flock`、Windows 用 `msvcrt` 字节锁，独占/非阻塞/关闭释放的语义不变，双进程测试在两种平台上都验证。发布锁的 Windows 分支原先在等锁进程上先写字节 0、撞已锁区域直接 PermissionError，改为先看文件大小再轮询抢锁。同轮还修了三个同类跨平台产品缺陷：沙箱镜像 pin 读取的 `O_NOFOLLOW`/`fchmod` 平台守卫（Windows 上原是直接 AttributeError，且无 `O_NOFOLLOW` 时显式查 `is_symlink()` 保住不跟随语义）、Generator 路径重映射不再只认宿主绝对路径（模型发出的 POSIX 绝对路径在 Windows 上会漏过重映射、指回原 codebase，正是缺陷 19 的同类问题）、intake 删除对只读 git 对象文件的可写重试（Windows 上删不掉对象文件会让已结算任务的副本残留）。测试侧子进程 helper 显式带 `PYTHONPATH`、symlink 权限不足的用例按既有模式 skip——这些是骨架缺口不是产品行为：Linux CI 不受影响。
+
+未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、intake 快照重建后重试、跨进程取消活进程任务、删除任务。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
@@ -173,3 +190,5 @@ smoke 测试同时带 `integration` 和新的 `real_model` 标记，所以 `pyte
 - `executor` 持有 Docker socket。`api` 不挂 socket、不以 root 运行、镜像里没有 docker CLI。沙箱容器不挂 socket、不带宿主环境、无网络。执行端被攻破仍然等于宿主 Docker 权限；容器逃逸不在这条边界里被证明不可能。
 - 沙箱钉是执行端卷上的本地 image ID，不是 registry digest。普通重启不会跟着 `SANDBOX_IMAGE` 标签走。有意重建镜像后要按 `docs/sandbox.md` 显式刷新，否则仍用旧 ID；旧 ID 被删掉时运行失败，不会悄悄改用新标签。
 - 没有配置 `DEEPSEEK_API_KEY` 时真实模型 smoke 不会跑，job 报 "not run" 而不是通过。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。
+- 重试依赖原 `codebase_path` 在重试时仍存在。上传型 intake 已在终态结算时删除、且不保存原始代码快照（只存结果分支 bundle），所以这类任务重试会 409，而不是从 bundle 重建；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
+- Windows 无 symlink 权限（WinError 1314）时相关安全用例在本地机 skip，Linux CI 照常执行；这不改变产品代码对 symlink 的拒绝逻辑。

@@ -52,6 +52,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--change-content", default="", help="Demo file contents, instead of --change-file")
     parser.add_argument("--push", action="store_true", help="Fast-forward only this result branch. Off by default.")
     parser.add_argument("--remote", default="origin", help="Remote name or file URL. Used only with --push.")
+    parser.add_argument("--list-tasks", action="store_true", help="List tasks on the API newest first and exit.")
+    parser.add_argument("--status", default="", choices=(
+        "pending", "running", "completed", "failed", "interrupted", "cancelled",
+    ), help="Status filter for --list-tasks.")
+    parser.add_argument("--limit", type=int, default=50, help="Page size for --list-tasks (1-200).")
+    parser.add_argument("--offset", type=int, default=0, help="Page offset for --list-tasks.")
+    parser.add_argument("--cancel-task", default="", help="Cancel this task id and exit.")
+    parser.add_argument(
+        "--retry-task", default="",
+        help="Retry a failed/interrupted/cancelled task as a new task and wait for it.",
+    )
     return parser
 
 
@@ -60,7 +71,7 @@ def main(argv: list[str] | None = None) -> None:
         summary = execute(argv)
     except CliError as exc:
         summary = exc.summary
-    failed = summary.get("status") != "completed"
+    failed = summary.get("status") not in ("completed", "listed")
     sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     raise SystemExit(1 if failed else 0)
 
@@ -69,6 +80,12 @@ def execute(argv: list[str] | None = None) -> dict:
     args = build_parser().parse_args(argv)
     key = _api_key(args.api_key)
     base = _api_url(args.api_url)
+    if args.list_tasks:
+        return _list_tasks(args, key, base)
+    if args.cancel_task.strip():
+        return _cancel_task(args, key, base)
+    if args.retry_task.strip():
+        return _retry_task(args, key, base)
     if args.import_task.strip():
         return _import_existing(args, key, base)
     if not args.request.strip():
@@ -105,17 +122,66 @@ def execute(argv: list[str] | None = None) -> dict:
     task_id = str(created.get("task_id") or "")
     if not task_id:
         raise _failed("task_failed", "the API did not return a task id")
+    body = _await_terminal(base, key, task_id)
+    summary = _summary(body)
+    # Only a completed run is written into the developer repository.
+    # Failed, interrupted and cancelled branches stay on the API until --import-task.
+    if summary.get("status") == "completed" and summary.get("result_branch"):
+        _import_branch(Path(args.codebase), base, key, task_id, summary, args.push, args.remote)
+    return summary
+
+
+_TERMINAL_STATUSES = {"completed", "failed", "interrupted", "cancelled"}
+
+
+def _await_terminal(base: str, key: str, task_id: str) -> dict:
     for _ in range(180):
         body = _request("GET", f"{base}/api/v1/tasks/{task_id}", key, None, None)
-        if body.get("status") in {"completed", "failed", "interrupted"}:
-            summary = _summary(body)
-            # Only a completed run is written into the developer repository.
-            # Failed and interrupted branches stay on the API until --import-task.
-            if summary.get("status") == "completed" and summary.get("result_branch"):
-                _import_branch(Path(args.codebase), base, key, task_id, summary, args.push, args.remote)
-            return summary
+        if body.get("status") in _TERMINAL_STATUSES:
+            return body
         _sleep()
     raise _failed("api_timeout", "the task did not finish", task_id=task_id)
+
+
+def _list_tasks(args: argparse.Namespace, key: str, base: str) -> dict:
+    query = urllib.parse.urlencode(
+        {"limit": args.limit, "offset": args.offset, **({"status": args.status} if args.status else {})}
+    )
+    body = _request("GET", f"{base}/api/v1/tasks/?{query}", key, None, None)
+    tasks = []
+    for item in body.get("tasks") or []:
+        if not isinstance(item, dict):
+            continue
+        tasks.append(
+            {
+                "task_id": item.get("task_id"),
+                "status": item.get("status"),
+                "intent": _redact(str(item.get("intent") or "")),
+                "error_code": item.get("error_code"),
+                "result_branch": item.get("result_branch"),
+                "created_at": item.get("created_at"),
+            }
+        )
+    return {"status": "listed", "tasks": tasks, "total": body.get("total", len(tasks))}
+
+
+def _cancel_task(args: argparse.Namespace, key: str, base: str) -> dict:
+    task_id = args.cancel_task.strip()
+    body = _request("POST", f"{base}/api/v1/tasks/{task_id}/cancel", key, b"", "application/json")
+    return _summary(body)
+
+
+def _retry_task(args: argparse.Namespace, key: str, base: str) -> dict:
+    task_id = args.retry_task.strip()
+    created = _request("POST", f"{base}/api/v1/tasks/{task_id}/retry", key, b"", "application/json")
+    new_task_id = str(created.get("task_id") or "")
+    if not new_task_id:
+        raise _failed("task_failed", "the API did not return a task id", task_id=task_id)
+    body = _await_terminal(base, key, new_task_id)
+    summary = _summary(body)
+    if summary.get("status") == "completed" and summary.get("result_branch") and args.codebase.strip():
+        _import_branch(Path(args.codebase), base, key, new_task_id, summary, args.push, args.remote)
+    return summary
 
 
 def _import_existing(args: argparse.Namespace, key: str, base: str) -> dict:
@@ -125,7 +191,7 @@ def _import_existing(args: argparse.Namespace, key: str, base: str) -> dict:
     body = _request("GET", f"{base}/api/v1/tasks/{task_id}", key, None, None)
     summary = _summary(body)
     status = summary.get("status")
-    if status not in {"completed", "failed", "interrupted"} or not summary.get("result_branch"):
+    if status not in _TERMINAL_STATUSES or not summary.get("result_branch"):
         raise _failed("result_branch_missing", "the task has no result branch to import", task_id=task_id)
     _import_branch(Path(args.codebase), base, key, task_id, summary, args.push, args.remote)
     return summary

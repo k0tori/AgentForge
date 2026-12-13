@@ -15,6 +15,15 @@ from src.main import app
 from src.result_branch import bundle_contains_only, install_bundle
 
 
+def _symlink_dir(link: Path, target: Path) -> None:
+    """Create a directory symlink, or skip where the platform needs a
+    privilege this environment does not have (Windows WinError 1314)."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot create symlinks on this platform")
+
+
 def _repo(path: Path) -> None:
     path.mkdir()
     (path / "src").mkdir()
@@ -212,7 +221,7 @@ def test_symlink_results_directory_keeps_the_intake_copy(tmp_path: Path, monkeyp
     data.mkdir()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    (data / "results").symlink_to(elsewhere, target_is_directory=True)
+    _symlink_dir(data / "results", elsewhere)
     task_manager.bind(str(data / "tasks.sqlite"))
     try:
         task = task_manager.create_task("do not follow", str(copy))
@@ -412,7 +421,7 @@ def test_failed_bundle_save_keeps_the_intake_copy(tmp_path: Path, monkeypatch: p
     data.mkdir()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    (data / "results").symlink_to(elsewhere, target_is_directory=True)
+    _symlink_dir(data / "results", elsewhere)
     task_manager.bind(str(data / "tasks.sqlite"))
     try:
         task = task_manager.create_task("do not follow", str(copy))
@@ -731,7 +740,7 @@ def test_unrecorded_save_failure_keeps_the_intake_and_the_name(tmp_path: Path, m
     data.mkdir()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    (data / "results").symlink_to(elsewhere, target_is_directory=True)
+    _symlink_dir(data / "results", elsewhere)
     task_manager.bind(str(data / "tasks.sqlite"))
     try:
         task = task_manager.create_task("do not follow an unrecorded ref", str(copy))

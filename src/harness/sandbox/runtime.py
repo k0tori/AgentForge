@@ -143,8 +143,14 @@ def _read_persisted_pin(path: Path) -> tuple[str, str | None]:
     """Return absent, invalid, or ok plus the local image id. Do not follow links."""
     from src.harness.sandbox.policy import checked_image_digest
 
+    if path.is_symlink():
+        return "invalid", None
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NOFOLLOW does not exist on Windows; the executor runs on Linux
+        # in production, but this code must at least import/run on a Windows
+        # dev machine, where the is_symlink() check above carries the
+        # refusal instead of the open flag.
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return "absent", None
     except OSError:
@@ -182,12 +188,17 @@ def _write_persisted_pin(path: Path, image_id: str) -> None:
     temporary = directory / f".{path.name}.tmp"
     payload = (image_id + "\n").encode("utf-8")
     try:
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o644,
+        )
     except OSError as exc:
         raise SandboxUnavailableError(f"Cannot persist the sandbox image pin: {path}") from exc
     try:
         os.write(descriptor, payload)
-        os.fchmod(descriptor, 0o644)
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, 0o644)
     except OSError as exc:
         raise SandboxUnavailableError(f"Cannot persist the sandbox image pin: {path}") from exc
     finally:

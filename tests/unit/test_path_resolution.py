@@ -31,16 +31,21 @@ CODEBASE = "/tmp/af-x/clean-toy"
 WORKSPACE = "/tmp/agentforge_sprint_1293f4e6_1"
 
 
+def _norm(path: str) -> str:
+    """Compare paths separator-insensitively: the product joins with the
+    host separator, so a POSIX-shaped expectation is wrong on Windows."""
+    return path.replace("\\", "/")
+
+
 # ---------------------------------------------------------------------------
 # remap_into_sprint
 # ---------------------------------------------------------------------------
 
 
 def test_a_path_under_the_codebase_is_remapped():
-    assert (
+    assert _norm(
         remap_into_sprint(f"{CODEBASE}/src/models/tag.py", CODEBASE, WORKSPACE)
-        == f"{WORKSPACE}/src/models/tag.py"
-    )
+    ) == f"{WORKSPACE}/src/models/tag.py"
 
 
 def test_the_codebase_root_itself_maps_to_the_workspace_root():
@@ -64,10 +69,9 @@ def test_remap_needs_both_roots(codebase: str, workspace: str):
 
 
 def test_windows_separators_are_handled():
-    assert (
+    assert _norm(
         remap_into_sprint(r"C:\work\repo\src\models\tag.py", r"C:\work\repo", WORKSPACE)
-        == f"{WORKSPACE}/src/models/tag.py"
-    )
+    ) == f"{WORKSPACE}/src/models/tag.py"
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +84,7 @@ def test_relative_paths_resolve_against_the_workspace():
 
     GeneratorAgent._resolve_tool_paths(args, WORKSPACE, CODEBASE)
 
-    assert args["path"] == f"{WORKSPACE}/src/models/tag.py"
+    assert _norm(args["path"]) == f"{WORKSPACE}/src/models/tag.py"
 
 
 def test_absolute_paths_into_the_codebase_are_remapped():
@@ -89,7 +93,7 @@ def test_absolute_paths_into_the_codebase_are_remapped():
 
     GeneratorAgent._resolve_tool_paths(args, WORKSPACE, CODEBASE)
 
-    assert args["path"] == f"{WORKSPACE}/src/models/note.py"
+    assert _norm(args["path"]) == f"{WORKSPACE}/src/models/note.py"
 
 
 def test_absolute_paths_elsewhere_are_left_untouched():
@@ -97,7 +101,7 @@ def test_absolute_paths_elsewhere_are_left_untouched():
 
     GeneratorAgent._resolve_tool_paths(args, WORKSPACE, CODEBASE)
 
-    assert args["path"] == "/etc/hosts"
+    assert _norm(args["path"]) == "/etc/hosts"
 
 
 def test_args_without_a_path_are_untouched():
@@ -123,7 +127,7 @@ def test_codebase_path_defaults_to_empty_so_remapping_is_opt_in():
 
     GeneratorAgent._resolve_tool_paths(args, WORKSPACE)
 
-    assert args["path"] == f"{WORKSPACE}/src/x.py"
+    assert _norm(args["path"]) == f"{WORKSPACE}/src/x.py"
 
 
 # ---------------------------------------------------------------------------

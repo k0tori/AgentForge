@@ -17,6 +17,15 @@ SECRET = "super-secret-value"
 KEY = "sk-injected-secret-value"
 
 
+def _symlink(link: Path, target: Path, *, is_dir: bool = False) -> None:
+    """Create a symlink, or skip where the platform needs a privilege
+    this environment does not have (Windows WinError 1314)."""
+    try:
+        link.symlink_to(target, target_is_directory=is_dir)
+    except OSError:
+        pytest.skip("cannot create symlinks on this platform")
+
+
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -71,7 +80,7 @@ def test_head_symlink_is_not_followed(tmp_path: Path):
     source = repo / "src"
     source.mkdir(parents=True)
     link = source / "ping.py"
-    link.symlink_to(outside)
+    _symlink(link, outside)
     (repo / "README.md").write_text("readme\n", encoding="utf-8")
     _commit_all(repo)
     link.unlink()
@@ -91,7 +100,7 @@ def test_head_directory_symlink_is_not_followed(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()
     linked = repo / "linked"
-    linked.symlink_to(outside, target_is_directory=True)
+    _symlink(linked, outside, is_dir=True)
     (repo / "README.md").write_text("readme\n", encoding="utf-8")
     _commit_all(repo)
     linked.unlink()

@@ -195,7 +195,8 @@ def test_measure_codebase_lists_produced_files(tmp_path: Path):
 
     measure = measure_codebase(str(tmp_path))
 
-    assert "src/models/tag.py" in measure["produced_files"]
+    produced = {str(path).replace("\\", "/") for path in measure["produced_files"]}
+    assert "src/models/tag.py" in produced
 
 
 def test_test_functions_are_counted(tmp_path: Path):

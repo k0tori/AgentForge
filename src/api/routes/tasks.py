@@ -7,7 +7,7 @@ import logging
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
@@ -18,6 +18,8 @@ from src.api.schemas.task import (
     TaskCreateRequest,
     TaskCreateResponse,
     TaskEvaluationsResponse,
+    TaskListItem,
+    TaskListResponse,
     TaskReplayResponse,
     TaskStatusResponse,
     TaskTraceResponse,
@@ -45,6 +47,55 @@ router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 # Store background task references to prevent garbage collection
 _background_tasks: set[asyncio.Task] = set()
+#: Live handles by task id, so POST /tasks/{id}/cancel can reach the worker.
+_running_tasks: dict[uuid.UUID, asyncio.Task] = {}
+_CANCEL_WAIT_SECONDS = 30.0
+_TERMINAL_STATUSES = frozenset(
+    {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED}
+)
+_RETRYABLE_STATUSES = frozenset({TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED})
+
+
+def _spawn(task_id: uuid.UUID, intent: str, codebase_path: str, options: dict) -> bool:
+    """Claim and start one execution, registering its handle for cancel."""
+    if not task_manager.claim_execution(task_id):
+        return False
+    bg_task = asyncio.create_task(_execute_task(task_id, intent, codebase_path, options))
+    _background_tasks.add(bg_task)
+    _running_tasks[task_id] = bg_task
+
+    def _done(done_task: asyncio.Task, tid: uuid.UUID = task_id) -> None:
+        _background_tasks.discard(done_task)
+        _running_tasks.pop(tid, None)
+
+    bg_task.add_done_callback(_done)
+    return True
+
+
+def _status_response(task) -> TaskStatusResponse:
+    return TaskStatusResponse(
+        task_id=task.task_id,
+        status=task.status.value,
+        result=task.result,
+        error=task.error,
+        error_code=task.error_code,
+    )
+
+
+def _list_item(task) -> TaskListItem:
+    result = task.result if isinstance(task.result, dict) else {}
+    return TaskListItem(
+        task_id=task.task_id,
+        status=task.status.value,
+        intent=task.intent,
+        codebase_path=task.codebase_path,
+        created_at=task.created_at,
+        completed_at=task.completed_at,
+        error_code=task.error_code,
+        final_verdict=result.get("final_verdict"),
+        acceptance=result.get("acceptance"),
+        result_branch=result.get("result_branch"),
+    )
 
 
 def _validate_codebase_path(path: str) -> str:
@@ -131,12 +182,14 @@ async def create_task(request: TaskCreateRequest) -> TaskCreateResponse:
             )
         _assert_deterministic_codebase(request.codebase.get("path", "./toy-repo"), codebase_path)
 
+    stored_options = {key: value for key, value in options.items() if key != "idempotency_key"}
     try:
         task = task_manager.create_task(
             intent=request.intent,
             codebase_path=codebase_path,
             idempotency_key=idempotency_key,
             request_hash=_request_hash(request.intent, codebase_path, options),
+            options=stored_options,
         )
     except IdempotencyConflictError as exc:
         raise HTTPException(
@@ -145,12 +198,7 @@ async def create_task(request: TaskCreateRequest) -> TaskCreateResponse:
         ) from None
     except WorkerBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
-    if task_manager.claim_execution(task.task_id):
-        bg_task = asyncio.create_task(
-            _execute_task(task.task_id, request.intent, codebase_path, options)
-        )
-        _background_tasks.add(bg_task)
-        bg_task.add_done_callback(_background_tasks.discard)
+    _spawn(task.task_id, request.intent, codebase_path, options)
 
     return TaskCreateResponse(
         task_id=task.task_id,
@@ -234,6 +282,15 @@ async def _execute_task(
             return
         task_manager.set_result(task_id, public)
 
+    except asyncio.CancelledError:
+        # Cancel raced either the cancel endpoint (which is awaiting this
+        # task) or a shutdown. Record cancelled exactly once — the manager
+        # ignores terminal rows — then let the cancellation stand.
+        executor_name = (options or {}).get("executor", "pge")
+        task_manager.set_cancelled(
+            task_id, executor=executor_name if isinstance(executor_name, str) else "pge"
+        )
+        raise
     except DeadlineExceededError as exc:
         logger.error("Task %s stopped at the deadline", task_id)
         branch = exc.branch or ""
@@ -286,6 +343,22 @@ async def _execute_task(
         )
 
 
+@router.get("/", response_model=TaskListResponse)
+async def list_tasks(
+    status: TaskStatus | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> TaskListResponse:
+    """List tasks newest first. ``total`` counts the filtered set, not the page."""
+    tasks, total = task_manager.list_tasks(status=status, limit=limit, offset=offset)
+    return TaskListResponse(
+        tasks=[_list_item(task) for task in tasks],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @router.get("/{task_id}", response_model=TaskStatusResponse)
 async def get_task(task_id: uuid.UUID) -> TaskStatusResponse:
     """Get task status and result."""
@@ -293,12 +366,95 @@ async def get_task(task_id: uuid.UUID) -> TaskStatusResponse:
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    return TaskStatusResponse(
-        task_id=task.task_id,
-        status=task.status.value,
-        result=task.result,
-        error=task.error,
-        error_code=task.error_code,
+    return _status_response(task)
+
+
+@router.post("/{task_id}/cancel", response_model=TaskStatusResponse)
+async def cancel_task(task_id: uuid.UUID) -> TaskStatusResponse:
+    """Cancel a pending or running task. Cancelling a terminal task is a
+    no-op that returns its current status, so a second cancel is safe.
+
+    The worker's asyncio task is cancelled and awaited (bounded) so its
+    cleanup runs before the intake is settled; a task still unwinding
+    after the bound is marked cancelled anyway and its late handlers are
+    ignored as terminal.
+    """
+    task = task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.status in _TERMINAL_STATUSES:
+        return _status_response(task)
+
+    handle = _running_tasks.get(task_id)
+    if handle is not None and not handle.done():
+        handle.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(handle), timeout=_CANCEL_WAIT_SECONDS)
+        except (asyncio.CancelledError, TimeoutError):
+            pass
+        except Exception:
+            logger.warning("Task %s raised while unwinding after cancel", task_id)
+
+    options = task.options if isinstance(task.options, dict) else {}
+    executor_name = options.get("executor")
+    if not isinstance(executor_name, str):
+        result = task.result if isinstance(task.result, dict) else {}
+        executor_name = result.get("executor") if isinstance(result.get("executor"), str) else None
+    try:
+        task_manager.set_cancelled(task_id, executor=executor_name)
+    except WorkerBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    fresh = task_manager.get_task(task_id) or task
+    return _status_response(fresh)
+
+
+@router.post("/{task_id}/retry", response_model=TaskCreateResponse, status_code=202)
+async def retry_task(task_id: uuid.UUID) -> TaskCreateResponse:
+    """Retry a failed, interrupted or cancelled task as a new task.
+
+    The new row reuses the original intent, codebase path and stored
+    options under a fresh id. It refuses (409) tasks that are not in a
+    retryable state, and rows whose codebase path no longer exists — for
+    an uploaded intake that means its terminal settlement already removed
+    the copy, and pretending otherwise would invent a codebase.
+    """
+    task = task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.status not in _RETRYABLE_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=f"task is {task.status.value}; only failed, interrupted or cancelled tasks can be retried",
+        )
+    candidate = Path(task.codebase_path)
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    if not candidate.is_dir():
+        raise HTTPException(
+            status_code=409,
+            detail="codebase is no longer available to retry from this task",
+        )
+    options = dict(task.options) if isinstance(task.options, dict) else {"executor": "pge"}
+    options.setdefault("executor", "pge")
+    if options.get("executor") == "deterministic" and not settings.DETERMINISTIC_EXECUTOR:
+        raise HTTPException(
+            status_code=403,
+            detail="deterministic executor is disabled; set DETERMINISTIC_EXECUTOR=1 to run the demo",
+        )
+    try:
+        new_task = task_manager.create_task(
+            intent=task.intent,
+            codebase_path=task.codebase_path,
+            request_hash=_request_hash(task.intent, task.codebase_path, options),
+            options=options,
+        )
+    except WorkerBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    _spawn(new_task.task_id, task.intent, task.codebase_path, options)
+    return TaskCreateResponse(
+        task_id=new_task.task_id,
+        status=new_task.status.value,
+        sse_url=f"/api/v1/tasks/{new_task.task_id}/stream",
     )
 
 
@@ -306,7 +462,7 @@ async def get_task(task_id: uuid.UUID) -> TaskStatusResponse:
 async def get_task_bundle(task_id: uuid.UUID) -> Response:
     """Return one recorded result branch as a git bundle.
 
-    Completed, failed, and interrupted tasks all use this route. The branch must
+    Completed, failed, interrupted and cancelled tasks all use this route. The branch must
     already be stored as ``result_branch`` and must be this task's own
     ``agentforge/<task-id>`` ref. Settlement records that name for a failed or
     interrupted task when the ref is already on this task's intake and the row
@@ -316,7 +472,7 @@ async def get_task_bundle(task_id: uuid.UUID) -> Response:
     task = task_manager.get_task(task_id)
     expected = published_branch_name(str(task_id))
     recorded = ""
-    exportable = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
+    exportable = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED}
     if task is not None and task.status in exportable and isinstance(task.result, dict):
         recorded = str(task.result.get("result_branch") or "")
     if task is None or recorded != expected:

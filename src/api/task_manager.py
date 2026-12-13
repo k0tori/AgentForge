@@ -39,6 +39,7 @@ class TaskStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     INTERRUPTED = "interrupted"
+    CANCELLED = "cancelled"
 
 
 class TaskEvent(BaseModel):
@@ -64,12 +65,16 @@ class TaskState(BaseModel):
     events: list[TaskEvent] = Field(default_factory=list)
     idempotency_key: str | None = None
     request_hash: str | None = None
+    #: Original request options (executor/change/...), kept so a terminal
+    #: task can be retried faithfully instead of guessing the executor.
+    options: dict[str, Any] | None = None
 
 
 _TERMINAL = frozenset({
     TaskStatus.COMPLETED,
     TaskStatus.FAILED,
     TaskStatus.INTERRUPTED,
+    TaskStatus.CANCELLED,
 })
 
 
@@ -181,7 +186,7 @@ class TaskManager:
         to_remove = []
 
         for task_id, task in self._tasks.items():
-            if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+            if _is_terminal(task.status):
                 if task.completed_at and (now - task.completed_at) > self.CLEANUP_THRESHOLD:
                     to_remove.append(task_id)
 
@@ -200,6 +205,7 @@ class TaskManager:
         codebase_path: str = "./toy-repo",
         idempotency_key: str | None = None,
         request_hash: str | None = None,
+        options: dict[str, Any] | None = None,
     ) -> TaskState:
         """Create a task, or return the existing row when the key and body match."""
         self._require_owner()
@@ -214,6 +220,7 @@ class TaskManager:
             codebase_path=codebase_path,
             idempotency_key=idempotency_key,
             request_hash=request_hash,
+            options=dict(options) if isinstance(options, dict) else None,
         )
         self._tasks[task_id] = task
         self._event_queues[task_id] = asyncio.Queue()
@@ -281,6 +288,33 @@ class TaskManager:
             return fresh
         return self._tasks.get(task_id)
 
+    def list_tasks(
+        self,
+        *,
+        status: TaskStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[TaskState], int]:
+        """Newest first. A bound store is read from SQLite (also in a
+        non-owner reader process), never from the possibly stale cache."""
+        if self._store is not None:
+            rows = self._store.list_tasks(
+                status=status.value if status else None, limit=limit, offset=offset
+            )
+            return rows, self._store.count_tasks(status=status.value if status else None)
+        # Insertion index breaks created_at ties (same tick) newest first,
+        # matching the store's ``rowid DESC`` ordering.
+        items = [
+            task
+            for _index, task in sorted(
+                enumerate(self._tasks.values()),
+                key=lambda pair: (pair[1].created_at, pair[0]),
+                reverse=True,
+            )
+            if status is None or task.status == status
+        ]
+        return items[offset : offset + limit], len(items)
+
     def record_branch(self, task_id: uuid.UUID, branch: str) -> None:
         """Remember a branch that git already created while the task is still running.
 
@@ -346,6 +380,49 @@ class TaskManager:
         self._persist(task)
         self._settle_intake(task)
 
+    def set_cancelled(self, task_id: uuid.UUID, *, executor: str | None = None) -> bool:
+        """Record a user-requested cancellation. Terminal rows are untouched.
+
+        Returns True only when this call performed the transition, so the
+        cancel endpoint and the ``CancelledError`` handler racing each other
+        settle the intake exactly once. A branch recorded before the cancel
+        is preserved (and settled like a failed task's), never promoted to
+        an accepted result.
+        """
+        from src.llm.errors import MESSAGES
+        from src.llm.redact import sanitize_payload
+
+        self._require_owner()
+        task = self._tasks.get(task_id)
+        if task is None or _is_terminal(task.status):
+            return False
+        previous = dict(task.result) if isinstance(task.result, dict) else {}
+        branch = str(previous.get("result_branch") or "")
+        message = MESSAGES["task_cancelled"]
+        if branch and "not an accepted result" not in message:
+            message = f"{message} Branch {branch} was left for inspection and is not an accepted result."
+        payload = previous
+        payload.update(
+            {
+                "final_verdict": "FAIL",
+                "error_code": "task_cancelled",
+                "acceptance": "cancelled",
+                "demo_completed": False,
+                "result_branch": branch,
+                "note": message,
+            }
+        )
+        if executor is not None:
+            payload["executor"] = executor
+        task.result = sanitize_payload(payload)
+        task.error = message
+        task.error_code = "task_cancelled"
+        task.status = TaskStatus.CANCELLED
+        task.completed_at = datetime.now(UTC)
+        self._persist(task)
+        self._settle_intake(task)
+        return True
+
     def _settle_intake(self, task: TaskState) -> None:
         from src.intake_lifecycle import settle_intake
 
@@ -369,7 +446,7 @@ class TaskManager:
         """
         from src.harness.workspace import published_branch_name
 
-        if task.status not in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+        if task.status not in (TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED):
             return False
         if branch != published_branch_name(str(task.task_id)):
             return False
@@ -431,7 +508,7 @@ class TaskManager:
         task = self._tasks.get(task_id)
         if task is None:
             return
-        if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+        if _is_terminal(task.status):
             yield TaskEvent(
                 event="task_complete",
                 data={
@@ -455,7 +532,7 @@ class TaskManager:
 
             # Check if task is done
             task = self._tasks.get(task_id)
-            if task and task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+            if task and _is_terminal(task.status):
                 # Yield final event
                 yield TaskEvent(
                     event="task_complete",

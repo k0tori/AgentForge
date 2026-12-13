@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -71,10 +72,21 @@ def _publish_lock(path: Path) -> Iterator[None]:
     handle = os.open(directory / digest, os.O_CREAT | os.O_RDWR, 0o644)
     if fcntl is not None:
         fcntl.flock(handle, fcntl.LOCK_EX)
-    else:  # pragma: no cover - Windows dev machines only
-        os.write(handle, b"0")
+    else:  # pragma: no cover - Windows branch
+        # Only seed the locked byte when the file is empty: writing it
+        # while another process holds the lock is denied outright, which
+        # turned contention into PermissionError instead of waiting.
+        # LK_LOCK alone gives up after a few retries, so poll with
+        # LK_NBLCK to get flock's block-until-acquired semantics.
+        if os.fstat(handle).st_size == 0:
+            os.write(handle, b"0")
         os.lseek(handle, 0, os.SEEK_SET)
-        msvcrt.locking(handle, msvcrt.LK_LOCK, 1)
+        while True:
+            try:
+                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(0.05)
     try:
         yield
     finally:

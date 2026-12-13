@@ -41,7 +41,10 @@ def test_pack_rejects_a_repository_without_head(tmp_path: Path):
 def test_pack_rejects_a_symlink(tmp_path: Path):
     repo = tmp_path / "repo"
     _repo(repo)
-    (repo / "src" / "link.py").symlink_to(repo / "src" / "keep.py")
+    try:
+        (repo / "src" / "link.py").symlink_to(repo / "src" / "keep.py")
+    except OSError:
+        pytest.skip("cannot create symlinks on this platform")
     with pytest.raises(CodebaseRejectedError, match="symlink"):
         pack_repository(repo)
 

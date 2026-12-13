@@ -55,7 +55,7 @@ agentforge "Add a ping helper without a model" \
   --change-file /tmp/ping.py
 ```
 
-`agentforge` 是上面这个 API 的客户端。它只读取你点名的那个仓库，打包后用 `X-API-Key` 上传。API 把副本放在自己的 `.agentforge/intake/<token>/` 下面再跑任务。任务进入终态后，只删这一份 token。结果分支会先存成 bundle，写在任务库旁边：本地默认是 `.agentforge/results/<task-id>.bundle`，Compose 里是 `/var/lib/agentforge/results/<task-id>.bundle`，和 `tasks.sqlite` 同一个卷。已完成任务一直如此。失败或中断的任务如果已经记下 `result_branch`，并且这条分支就在该任务自己的 intake 上，也按同样的规则先存 bundle 再删副本。记下的名字并不存在时，不用期望名顶替，不存 bundle，只删这份 intake。只有 `result_branch` 缺失或为空时，才看这份 intake 上是否已经有 `refs/heads/agentforge/<task-id>`。引用在，就导出这一条并补记 `result_branch`，状态仍是 `failed` 或 `interrupted`；引用不在，就不存 bundle，也不补记。不会从错误说明里编造分支名，也不扫别的 token。这样一份 bundle 仍然不是验收通过。所以 `--import-task` 和 `GET /api/v1/tasks/<id>/bundle` 在副本删掉之后，以及 API 容器重建之后，仍然拿到已经存下来的那一条分支；没有 bundle 时 `GET` 是 404。普通跑任务只在 `completed` 时把分支自动写进你的仓库。`--import-task` 也可以写入失败或中断任务的这份引用，但不 checkout，不改工作树，不移动 HEAD，命令仍以非 0 退出，summary 里的状态和错误保持原样。`--push` 只在 `completed` 时推送。Compose 不会把 `$HOME` 或整个宿主家目录挂进 API。API 仍然没有 Docker socket，CLI 也不会把 socket 交回去。
+`agentforge` 是上面这个 API 的客户端。它只读取你点名的那个仓库，打包后用 `X-API-Key` 上传。API 把副本放在自己的 `.agentforge/intake/<token>/` 下面再跑任务。任务进入终态后，只删这一份 token。结果分支会先存成 bundle，写在任务库旁边：本地默认是 `.agentforge/results/<task-id>.bundle`，Compose 里是 `/var/lib/agentforge/results/<task-id>.bundle`，和 `tasks.sqlite` 同一个卷。已完成任务一直如此。失败、中断或取消的任务如果已经记下 `result_branch`，并且这条分支就在该任务自己的 intake 上，也按同样的规则先存 bundle 再删副本。记下的名字并不存在时，不用期望名顶替，不存 bundle，只删这份 intake。只有 `result_branch` 缺失或为空时，才看这份 intake 上是否已经有 `refs/heads/agentforge/<task-id>`。引用在，就导出这一条并补记 `result_branch`，状态仍是 `failed`、`interrupted` 或 `cancelled`；引用不在，就不存 bundle，也不补记。不会从错误说明里编造分支名，也不扫别的 token。这样一份 bundle 仍然不是验收通过。所以 `--import-task` 和 `GET /api/v1/tasks/<id>/bundle` 在副本删掉之后，以及 API 容器重建之后，仍然拿到已经存下来的那一条分支；没有 bundle 时 `GET` 是 404。普通跑任务只在 `completed` 时把分支自动写进你的仓库。`--import-task` 也可以写入失败、中断或取消任务的这份引用，但不 checkout，不改工作树，不移动 HEAD，命令仍以非 0 退出，summary 里的状态和错误保持原样。`--push` 只在 `completed` 时推送。Compose 不会把 `$HOME` 或整个宿主家目录挂进 API。API 仍然没有 Docker socket，CLI 也不会把 socket 交回去。
 
 没带密钥、密钥错了，或者 API 没起来，命令以非 0 退出，输出里的 `status` 是 `failed`。空的 `API_KEY` 不会改走本进程。默认 `--executor` 是 `deterministic`。服务器上的 `DETERMINISTIC_EXECUTOR` 仍然默认关闭，所以上面那条带 `DETERMINISTIC_EXECUTOR=1` 的 compose 命令才打得开演示。这条演示不需要 `DEEPSEEK_API_KEY`。
 
@@ -73,6 +73,8 @@ curl -s http://127.0.0.1:8000/api/v1/tasks/<task_id> \
 ```
 
 演示做完时 `status` 为 `completed`，`result.demo_completed` 为 true，`result.acceptance` 为 `not_run`，`result.final_verdict` 为 null。这表示文件已经出现在分支上，传感器没有跑，**不是** PGE 的 PASS。`result.result_branch` 是分支名，`result.code_diff` 是 diff。
+
+不用记任务 id 也能查：`GET /api/v1/tasks/` 是最新在前的列表，可按 `status` 过滤、`limit`/`offset` 分页（默认 50 条、上限 200），`total` 是过滤后总数，行里不嵌完整 `result`。CLI 对应 `--list-tasks`（可带 `--status`/`--limit`/`--offset`，以 0 退出）。取消在跑的任务用 `POST /api/v1/tasks/<id>/cancel`（CLI `--cancel-task <id>`）：它进入终态 `cancelled`，`error_code` 是 `task_cancelled`、`acceptance` 是 `cancelled`、`final_verdict` 是 `FAIL`，**不是成功**，CLI 仍非 0 退出；对已终态任务重复取消只是返回原状态。取消只对持有任务库的进程有效，非 owner 进程返回 503。重试用 `POST /api/v1/tasks/<id>/retry`（CLI `--retry-task <id>`，等新任务到终态）：只接受 `failed`/`interrupted`/`cancelled`，新建任务并复用原 intent、codebase 路径和已保存的 options。原 codebase 路径已经不存在时（例如上传的 intake 已在终态结算时删掉）返回 409，不会假装能从已删副本重建；本地路径型任务（路径还在）不受此限。
 
 成功时 CLI 把同一条 `result_branch` 写进 `--codebase` 的本地分支，不 checkout。默认不 push。工作树不变，`src/ping.py` 不会出现在工作区里，HEAD 也不变。查看提交：
 
