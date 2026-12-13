@@ -110,10 +110,15 @@ async def test_trace_endpoint_still_reads_a_legacy_list_shaped_row(session: Asyn
 
 
 async def test_trace_endpoint_returns_the_latest_trace(session: AsyncSession):
+    from datetime import timedelta
+
     task_id = uuid.uuid4()
     await repo.create_task(session, task_id=task_id, user_intent="x")
-    await repo.save_trace(session, task_id=task_id, trace_data={"summary": {"n": 1}}, total_tokens=1)
-    await repo.save_trace(session, task_id=task_id, trace_data={"summary": {"n": 2}}, total_tokens=2)
+    first = await repo.save_trace(session, task_id=task_id, trace_data={"summary": {"n": 1}}, total_tokens=1)
+    second = await repo.save_trace(session, task_id=task_id, trace_data={"summary": {"n": 2}}, total_tokens=2)
+    # Both flushes can land in the same stored timestamp tick; make the
+    # intended ordering explicit instead of depending on insert timing.
+    second.created_at = first.created_at + timedelta(seconds=1)
     await session.commit()
 
     response = await get_task_trace(task_id, session=session)

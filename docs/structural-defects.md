@@ -5,6 +5,25 @@
 > 缺陷分级：
 > - **设计-实现缺口**：设计文档承诺的能力当前不存在
 > - **结构性问题**：不影响当前运行但会在特定场景下暴露
+>
+> **复核日期：2026-12-13**。下文条目原文为 2026-06-28 的记录，只作历史保留；
+> 每条末尾的「复核结论（2026-12-13）」才是当前现状，引用代码位置与测试。
+
+## 复核结论汇总（2026-12-13）
+
+8 条全部已修复，其中缺陷 2 的强制信号与原方案不同、缺陷 7 的原判断被实测部分纠正，
+逐条说明见各条末尾。
+
+| # | 缺陷 | 结论 |
+|---|---|---|
+| 1 | 多 Sprint 推进未实现 | 已修复 |
+| 2 | 重复动作无强制策略切换 | 已修复（零产出停滞触发强制 replan，与原设想的重复动作信号不同） |
+| 3 | LoopController 状态跨尝试累积 | 已修复 |
+| 4 | RepeatDetector 与 LoopController 重复 | 已修复（死代码已删除） |
+| 5 | TraceCollector 未接入生产链路 | 已修复 |
+| 6 | RAG 工具注册但从未被调用 | 已修复（Generator 侧） |
+| 7 | run_tests/run_lint 的 readOnlyHint 不准 | 已修复（含纠正：run_tests 实测会写缓存，保持 False 是对的） |
+| 8 | Rule of Two 检查未接入注册链路 | 已修复 |
 
 ---
 
@@ -36,6 +55,8 @@ Graph 的结构是 `plan → generate → evaluate → 条件边`，条件边的
 没有任何代码对 `current_sprint` 做递增操作。Generator 中匹配 sprint goal 的逻辑（`src/agents/generator.py:46-49`）只会在 `step.get("id") == current_sprint` 时命中，而 `current_sprint` 永远是 1，因此 Planner 产出的 Step 2-5 永远不会被执行。
 
 **当前状态：** 设计文档允许最多 5 个 Sprint，但当前实现只支持单 Sprint + 重试。Planner 的多 Sprint 拆解能力是多余的——产出的 Step 2-5 永远不会被执行。Tag 任务的 demo 场景恰好只需要 1 个 Sprint，因此测试全部通过，这个缺口未被暴露。
+
+**复核结论（2026-12-13）：已修复。** 条件边新增 `next_sprint` 路由：当前 Sprint 全部 PASS 且传感器通过、后面还有 Sprint 时回到 `generate` 执行下一 Sprint（`src/workflow/edges.py` 第 52-58 行路由、第 70-127 行 `handle_next_sprint` 递增 `current_sprint` 并装载下一 Sprint 的 criteria）；图上 `next_sprint -> generate` 边在 `src/workflow/graph.py` 第 351-353 行。Planner 仍限 5 个 Sprint（`src/agents/planner.py` 第 107 行）并写 `total_sprints`（第 151 行）。测试：`tests/unit/test_edges.py` 的 `test_passing_sprint_advances_when_later_criteria_exist`、`test_handle_next_sprint_advances_and_loads_next_criteria`，`tests/unit/test_planner_contract.py` 的 `test_each_sprint_keeps_its_own_criteria`。
 
 ---
 
@@ -101,6 +122,8 @@ Graph 结构变更：
 - 符合 1.4 节 Generator-Evaluator 分离——策略决策由 Planner 而非 Generator 自己做出
 - Planner 的 `max_sprints = 5` 限制天然约束了 replan 次数，防止 Planner 本身陷入循环
 
+**复核结论（2026-12-13）：已修复，机理与上文方案 C 同构但强制信号不同。** 没有新增 `stuck_action` 字段；强制信号是"这次尝试零文件写入"（`generator_stuck`）加连续 BLOCKED 提前停环：重复动作仍在调用层被 BLOCKED 并返回可执行的三选一消息（`src/agents/generator.py` 第 191-193 行、第 297-313 行），连续 3 次无进展即停环（`src/harness/loop/controller.py` 第 157-164 行 `is_stuck`，Generator 第 255-267 行停环）；尝试结束时以 `writes_completed == 0` 置 `generator_stuck`（Generator 第 272-293 行）。路由在 replan 预算内走 `replan`（`src/workflow/edges.py` 第 60-62 行，预算 `MAX_REPLANS` 默认 1），`handle_replan` 先把 codebase 回滚到任务起点再把控制权交回 Planner（`src/workflow/edges.py` 第 130-170 行；`src/workflow/graph.py` 第 343-345 行 `replan -> plan`）。注意一个有意例外：`write_file` 永不被重复检测 BLOCKED（`src/harness/loop/controller.py` 第 17-23 行），因为拦住写入必然零产出。测试：`tests/unit/test_edges.py` 的 `test_stuck_generator_routes_to_replan` 系列（第 142-245 行），`tests/unit/test_generator_stall.py` 的 `test_read_only_loop_stops_early_and_reports_stuck`、`test_repeated_identical_write_is_not_blocked`。
+
 ---
 
 ## 缺陷 3（结构性）：LoopController 状态累积
@@ -115,6 +138,8 @@ Graph 结构变更：
 
 **当前状态：** 单 Sprint 场景下不触发，测试全部通过。
 
+**复核结论（2026-12-13）：已修复。** `LoopController.reset_for_new_loop` 清空重复计数、连续 BLOCKED 计数、写入计数、超时时钟与 token 基线（`src/harness/loop/controller.py` 第 42-61 行，docstring 里点名了本缺陷），Generator 在每次尝试开始时调用它（`src/agents/generator.py` 第 137-140 行）。Agent 实例仍长寿复用，但状态生命周期已改绑"每次尝试"。测试：`tests/unit/test_loop_controller.py` 的 `test_reset_for_new_loop_clears_repeat_counts`、`test_reset_for_new_loop_rebases_timeout_clock`。
+
 ---
 
 ## 缺陷 4（结构性）：RepeatDetector 与 LoopController 功能重复
@@ -128,6 +153,8 @@ Graph 结构变更：
 `RepeatDetector` 从未被任何模块 import——`GeneratorAgent` 直接使用 `LoopController` 内置的重复检测。两套实现并行存在于同一包（`src/harness/loop/`）中。
 
 **当前状态：** `RepeatDetector` 是死代码，不影响运行。`LoopController` 的内置实现覆盖了全部功能。
+
+**复核结论（2026-12-13）：已修复（删除死代码）。** `repeat_detector.py` 已不存在，`src/harness/loop/` 下只剩 `controller.py` 一个实现文件（重复检测即其中的哈希计数，`src/harness/loop/controller.py` 第 112-133 行）；`src/` 内 `RepeatDetector` 零引用。删除记录见 `docs/ratchet-log.md` 的 2026-10-05 条目。
 
 ---
 
@@ -153,6 +180,8 @@ tool_calls_log.append({
 结果返回层（`tasks.py:99`）只取 `len(execution_trace)` 作为摘要，不依赖任何一方的结构。
 
 **当前状态：** `TraceCollector` 未被实例化，不影响运行。trace 数据以 raw dict 形式存在于 state 中。
+
+**复核结论（2026-12-13）：已修复。** `run_task` 为每次运行创建 `TraceCollector` 并由节点包装器把 plan/generate/evaluate 的结构化步骤写进去（`src/workflow/graph.py` 第 468-469 行创建、第 141-191 行 `_append_trace_step` 从 Generator 的 raw 日志增量取本次工具调用、第 194 行起 `_traced` 包装每个节点）；运行结束时 finalize 并产出 `structured_trace`（第 540-549 行），持久化层把它（而非 raw 日志）写入 `traces` 表（`src/storage/persistence.py` 第 289-301 行），回放端点读的也是它。raw `execution_trace` 仍作为 Generator 自己的累计日志存在，这是设计而非残留：结构化 trace 由它派生，但落库与回放只认结构化版本。测试：`tests/unit/test_trace_wiring.py` 全文件（如 `test_generate_step_captures_only_this_attempts_calls`、`test_the_trace_cannot_reach_the_evaluator`）。
 
 ---
 
@@ -180,6 +209,8 @@ LLM 只能调用 prompt 中描述的工具，因此 `retrieval_search` 在实际
 
 **当前状态：** RAG 基础设施完整可用但从未被调用。Planner 依赖 `ProgressiveDisclosure`（目录树摘要），Generator 直接用 `read_file` 读取文件内容。
 
+**复核结论（2026-12-13）：已修复（Generator 侧）。** Generator 的工具清单里已列 `retrieval_search`（`src/agents/prompts/generator.py` 第 38 行），且每次 LLM 调用传入的是 registry 里全部已注册工具（`src/agents/generator.py` 第 159 行），`src/workflow/graph.py` 第 19 行显式 import `src/tools/retrieval_ops` 保证它在册。命中还会同时被收集进 `retrieval_contexts` 供持久化侧的 RAGAS 风格指标使用（Generator 第 222-223 行、第 284-288 行）。Planner 仍是单次调用、没有工具循环，这是有意设计（它靠目录树摘要做渐进披露），不算本缺陷的残留；检索存储不可用时任务照常继续并在结果里带 `retrieval_unavailable` 降级标记。
+
 ---
 
 ## 缺陷 7（结构性）：run_tests / run_lint 的 readOnlyHint 标注不准确
@@ -200,6 +231,8 @@ annotations={"readOnlyHint": False, "destructiveHint": False, ...}
 
 **当前状态：** 标注不准确但不影响运行时行为。
 
+**复核结论（2026-12-13）：已修复，且原判断对 `run_tests` 一半是错的。** 注解现在只有一处真源 `src/harness/safety/annotations.py`（工具模块不再自带副本，registry 注册时来这里查）。`run_lint` 改为 `readOnlyHint: True`（第 56-62 行，实测 `ruff check` 不产生文件）；`run_tests` 保持 `False`，因为 2026-10-05 的实测发现 pytest 会往工作区写 `.pytest_cache/` 与 `__pycache__/`（第 45-55 行注释记录了实验），"不修改文件"不成立。测试：`tests/unit/test_tool_safety.py` 的 `test_read_only_annotations_match_measured_behaviour`（第 166 行）就是按实测行为钉住的。
+
 ---
 
 ## 缺陷 8（结构性）：Rule of Two 检查未接入生产链路
@@ -215,3 +248,5 @@ annotations={"readOnlyHint": False, "destructiveHint": False, ...}
 Rule of Two 的**运行时防护**由 `pre_write_hook` 承担（拦截工作区外写入），但 Rule of Two 的**设计意图**是在工具注册阶段就排除违规工具，而非运行时拦截。当前实现是"事后拦截"而非"事前排除"。
 
 **当前状态：** 工具集本身不包含违规工具（无 openWorld+非readOnly 组合），因此即使接入检查也不会产生拦截。函数作为安全基础设施存在但未生效。
+
+**复核结论（2026-12-13）：已修复。** `ToolRegistry.register()` 现在先查单一真源注解表：无登记条目直接拒绝，`validate_tool_set` 报硬违规也拒绝（`src/tools/registry.py` 第 173-184 行），Rule of Two 的职责拆分写在 `src/harness/safety/rule_of_two.py` 第 8-27 行——硬违规（未登记、openWorld 且非 readOnly）拒绝注册，名称启发式只记 warning 不阻断。测试：`tests/unit/test_tool_safety.py` 的 `test_unannotated_tool_cannot_be_registered`、`test_openworld_write_tool_cannot_be_registered`、`test_production_tool_set_satisfies_rule_of_two`；`tests/unit/test_wiring.py` 的 `test_registered_tools_satisfy_rule_of_two`。
