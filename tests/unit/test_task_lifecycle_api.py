@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 
 from src import cli
 from src.api.routes import tasks as tasks_route
-from src.api.task_manager import TaskNotDeletableError, TaskStatus, task_manager
+from src.api.task_manager import TaskNotDeletableError, TaskState, TaskStatus, task_manager
 from src.api.task_store import SqliteTaskStore
 from src.config import Settings
 from src.intake_lifecycle import (
@@ -449,11 +449,12 @@ def _write_bundles(results: Path, task_id: uuid.UUID) -> list[Path]:
 
 def test_bundle_retention_default_is_disabled():
     assert Settings.model_fields["RESULT_BUNDLE_RETENTION_DAYS"].default == 0
+    assert Settings.model_fields["RESULT_BUNDLE_MAX_TOTAL_BYTES"].default == 0
 
 
 def test_bundle_sweep_is_a_noop_without_a_bound_store():
     assert task_manager.cleanup_expired_bundles() == {
-        "expired": 0, "orphans": 0, "kept": 0, "failed": 0
+        "expired": 0, "orphans": 0, "kept": 0, "quota": 0, "failed": 0
     }
 
 
@@ -493,7 +494,7 @@ def test_bundle_sweep_expires_old_terminal_and_orphans_only(tmp_path: Path):
 
     stats = task_manager.cleanup_expired_bundles(now=now, retention_days=30)
 
-    assert stats == {"expired": 4, "orphans": 2, "kept": 6, "failed": 0}
+    assert stats == {"expired": 4, "orphans": 2, "kept": 6, "quota": 0, "failed": 0}
     for label in ("old_done", "old_failed"):
         assert all(not path.exists() for path in watched[label]), label
     assert all(not path.exists() for path in orphan_files)
@@ -504,9 +505,118 @@ def test_bundle_sweep_expires_old_terminal_and_orphans_only(tmp_path: Path):
     # Retention disabled: nothing terminal expires, and no orphans remain.
     _backdate(recent, now - timedelta(days=365))
     assert task_manager.cleanup_expired_bundles(now=now, retention_days=0) == {
-        "expired": 0, "orphans": 0, "kept": 6, "failed": 0
+        "expired": 0, "orphans": 0, "kept": 6, "quota": 0, "failed": 0
     }
     assert all(path.exists() for path in watched["recent"])
+
+
+def _write_sized(results: Path, task_id: uuid.UUID, size: int) -> list[Path]:
+    paths = [results / f"{task_id}.bundle", results / f"{task_id}.origin.bundle"]
+    for path in paths:
+        path.write_bytes(b"x" * size)
+    return paths
+
+
+def test_bundle_quota_evicts_whole_oldest_tasks_first(tmp_path: Path):
+    task_manager.bind(str(tmp_path / "tasks.sqlite"))
+    now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    old = _task("quota old")
+    task_manager.set_result(old, {"final_verdict": "PASS"})
+    _backdate(old, now - timedelta(days=2))
+    recent = _task("quota recent")
+    task_manager.set_result(recent, {"final_verdict": "PASS"})
+    _backdate(recent, now - timedelta(days=1))
+    running = _task("quota running")
+    task_manager.update_status(running, TaskStatus.RUNNING)
+
+    results = tmp_path / "results"
+    results.mkdir()
+    old_files = _write_sized(results, old, 200)
+    recent_files = _write_sized(results, recent, 200)
+    _write_sized(results, running, 200)
+
+    # Total is 1200 bytes. Removing one 200-byte file would meet a 1000 cap,
+    # but eviction is per task: both of the oldest task's bundles go.
+    stats = task_manager.cleanup_expired_bundles(now=now, retention_days=0, max_total_bytes=1000)
+    assert stats["quota"] == 2
+    assert stats["kept"] == 4
+    assert all(not path.exists() for path in old_files)
+    assert all(path.exists() for path in recent_files)
+
+
+def test_bundle_quota_never_evicts_running_tasks(tmp_path: Path):
+    task_manager.bind(str(tmp_path / "tasks.sqlite"))
+    old = _task("quota evictable")
+    task_manager.set_result(old, {"final_verdict": "PASS"})
+    running = _task("quota protected")
+    task_manager.update_status(running, TaskStatus.RUNNING)
+    results = tmp_path / "results"
+    results.mkdir()
+    old_files = _write_sized(results, old, 200)
+    running_files = _write_sized(results, running, 200)
+
+    # Cap below the protected running files alone: evict what is evictable,
+    # then stop — the quota stays exceeded rather than touching running work.
+    stats = task_manager.cleanup_expired_bundles(retention_days=0, max_total_bytes=100)
+    assert stats["quota"] == 2
+    assert stats["kept"] == 2
+    assert all(not path.exists() for path in old_files)
+    assert all(path.exists() for path in running_files)
+
+
+def test_bundle_quota_tie_breaks_by_task_id(tmp_path: Path):
+    database = str(tmp_path / "tasks.sqlite")
+    finished = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+    store = SqliteTaskStore(database)
+    for number in (1, 2):
+        store.upsert(
+            TaskState(
+                task_id=uuid.UUID(int=number),
+                status=TaskStatus.COMPLETED,
+                created_at=finished,
+                completed_at=finished,
+            )
+        )
+    store.close()
+    task_manager.bind(database)
+    results = tmp_path / "results"
+    results.mkdir()
+    first_files = _write_sized(results, uuid.UUID(int=1), 100)
+    second_files = _write_sized(results, uuid.UUID(int=2), 100)
+
+    stats = task_manager.cleanup_expired_bundles(retention_days=0, max_total_bytes=200)
+    assert stats["quota"] == 2
+    assert all(not path.exists() for path in first_files)
+    assert all(path.exists() for path in second_files)
+
+
+def test_create_task_route_enforces_bundle_quota(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setattr("src.config.settings.RESULT_BUNDLE_MAX_TOTAL_BYTES", 500)
+    monkeypatch.setattr("src.config.settings.RESULT_BUNDLE_RETENTION_DAYS", 0)
+    task_manager.bind(str(tmp_path / "tasks.sqlite"))
+    old = _task("quota old via route")
+    task_manager.set_result(old, {"final_verdict": "PASS"})
+    _backdate(old, datetime.now(UTC) - timedelta(days=2))
+    recent = _task("quota recent via route")
+    task_manager.set_result(recent, {"final_verdict": "PASS"})
+    results = tmp_path / "results"
+    results.mkdir()
+    _write_sized(results, old, 200)
+    recent_files = _write_sized(results, recent, 200)
+
+    created = client.post(
+        "/api/v1/tasks/",
+        json={
+            "intent": "trigger the quota sweep",
+            "codebase": {"type": "local_path", "path": "./toy-repo"},
+            "options": {"executor": "pge"},
+        },
+    )
+    assert created.status_code == 202
+    assert not (results / f"{old}.bundle").exists()
+    assert all(path.exists() for path in recent_files)
 
 
 def test_create_task_route_sweeps_expired_bundles(

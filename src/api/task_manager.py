@@ -229,10 +229,11 @@ class TaskManager:
         *,
         now: datetime | None = None,
         retention_days: float | None = None,
+        max_total_bytes: int | None = None,
     ) -> dict[str, int]:
-        """Sweep result/origin bundles that are expired or unreachable (M19).
+        """Sweep result/origin bundles that are expired, unreachable, or over quota.
 
-        A bundle is removed only when one of these holds:
+        Three removal verdicts, in this order:
 
         * **orphan** — no task row exists for its id. Nobody can serve it
           (bundle download and retry both go through the row), so it is
@@ -240,11 +241,20 @@ class TaskManager:
         * **expired** — its task is terminal, its ``completed_at`` is
           older than the retention window, and retention is enabled
           (``RESULT_BUNDLE_RETENTION_DAYS`` > 0; 0 keeps terminal bundles
-          indefinitely, since a bundle may be the only copy of a result).
+          indefinitely, since a bundle may be the only copy of a result);
+        * **quota** — after the first two passes, if the remaining bundle
+          files still exceed ``RESULT_BUNDLE_MAX_TOTAL_BYTES`` (> 0), whole
+          tasks are evicted oldest-terminal-first until the total fits.
+          Eviction is per task: a task's result and origin bundles go
+          together, never half — a half-evicted task would look kept but
+          fail retry. Ties on terminal time break by task id. This phase
+          is independent of the retention window.
 
-        Running/pending tasks are never swept (an origin bundle exists
-        from creation, before any terminal time exists). Foreign files in
-        the results directory are ignored. In memory mode (no bound
+        Running/pending tasks are never swept by any phase (an origin
+        bundle exists from creation, before any terminal time exists); if
+        protected files alone exceed the quota, the excess is logged and
+        left in place. Foreign files in the results directory are ignored
+        and do not count toward the quota. In memory mode (no bound
         store) and in a non-owner reader this is a no-op: there is no
         durable catalogue to judge orphans against. Per-file failures are
         counted and logged, never raised — a sweep must not break task
@@ -252,12 +262,15 @@ class TaskManager:
         """
         from src.intake_lifecycle import results_directory
 
-        stats = {"expired": 0, "orphans": 0, "kept": 0, "failed": 0}
+        stats = {"expired": 0, "orphans": 0, "kept": 0, "quota": 0, "failed": 0}
         if self._store is None or not self._owner:
             return stats
         if retention_days is None:
             retention_days = float(settings.RESULT_BUNDLE_RETENTION_DAYS or 0)
         retention = timedelta(days=max(0.0, float(retention_days)))
+        if max_total_bytes is None:
+            max_total_bytes = int(settings.RESULT_BUNDLE_MAX_TOTAL_BYTES or 0)
+        quota_cap = max(0, int(max_total_bytes))
         moment = now or datetime.now(UTC)
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
@@ -273,6 +286,8 @@ class TaskManager:
 
         terminal_values = {status.value for status in _TERMINAL}
         lifecycle: dict[str, tuple[str, str | None] | None] = {}
+        # (task_id, terminal time or None when protected, path, size)
+        kept_files: list[tuple[str, datetime | None, Any, int]] = []
         for entry in entries:
             match = _BUNDLE_FILE.match(entry.name)
             if match is None:
@@ -283,21 +298,27 @@ class TaskManager:
             row = lifecycle[task_id]
             if row is None:
                 verdict = "orphans"
+                finished = None
             else:
                 verdict = "kept"
                 status, completed_at = row
-                if retention and status in terminal_values and completed_at:
+                finished = None
+                if status in terminal_values and completed_at:
                     try:
-                        finished = datetime.fromisoformat(completed_at)
+                        parsed = datetime.fromisoformat(completed_at)
                     except ValueError:
-                        finished = None
-                    if finished is not None:
-                        if finished.tzinfo is None:
-                            finished = finished.replace(tzinfo=UTC)
-                        if moment - finished > retention:
-                            verdict = "expired"
+                        parsed = None
+                    if parsed is not None:
+                        finished = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+                if retention and finished is not None and moment - finished > retention:
+                    verdict = "expired"
             if verdict == "kept":
                 stats["kept"] += 1
+                try:
+                    size = entry.stat().st_size
+                except OSError:
+                    size = 0
+                kept_files.append((task_id, finished, entry, size))
                 continue
             try:
                 entry.unlink()
@@ -306,7 +327,35 @@ class TaskManager:
                 stats["failed"] += 1
                 continue
             stats[verdict] += 1
-        if stats["expired"] or stats["orphans"] or stats["failed"]:
+
+        if quota_cap > 0 and kept_files:
+            total = sum(size for _tid, _fin, _entry, size in kept_files)
+            if total > quota_cap:
+                by_task: dict[str, tuple[datetime, list[tuple[Any, int]]]] = {}
+                for tid, fin, entry, size in kept_files:
+                    if fin is None:
+                        continue
+                    by_task.setdefault(tid, (fin, []))[1].append((entry, size))
+                for tid in sorted(by_task, key=lambda t: (by_task[t][0], t)):
+                    if total <= quota_cap:
+                        break
+                    for entry, size in by_task[tid][1]:
+                        try:
+                            entry.unlink()
+                        except OSError:
+                            logger.warning("Bundle sweep could not remove %s", entry.name)
+                            stats["failed"] += 1
+                            continue
+                        stats["quota"] += 1
+                        stats["kept"] -= 1
+                        total -= size
+                if total > quota_cap:
+                    logger.warning(
+                        "Bundle quota of %s bytes cannot be met: %s bytes belong to "
+                        "pending/running tasks and are never evicted",
+                        quota_cap, total,
+                    )
+        if stats["expired"] or stats["orphans"] or stats["quota"] or stats["failed"]:
             logger.info("Bundle sweep: %s", stats)
         return stats
 

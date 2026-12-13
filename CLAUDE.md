@@ -89,6 +89,7 @@ Settings in `src/config.py` via pydantic-settings, loaded from `.env`:
 - `MAX_SPRINT_RETRIES` (3), `MAX_ITERATIONS` (10), `TOKEN_BUDGET` (100k), `TIMEOUT_SECONDS` (300) -- loop params
 - `TOY_REPO_PATH` (./toy-repo) -- demo target
 - `RESULT_BUNDLE_RETENTION_DAYS` (0) -- bundle retention window from task terminal time; 0 keeps terminal bundles indefinitely, orphan bundles are always swept
+- `RESULT_BUNDLE_MAX_TOTAL_BYTES` (0) -- total cap on result/origin bundles; 0 = no quota, over-cap evicts whole oldest tasks first, running tasks never evicted
 - `EMBEDDING_MODEL` (all-MiniLM-L6-v2), `EMBEDDING_DIM` (384) -- RAG embeddings
 
 ## toy-repo Conventions

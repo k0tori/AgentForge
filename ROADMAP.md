@@ -224,6 +224,14 @@ M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.age
 
 未做：同上（多 worker/UI/生产发布等仍在范围外），以及按总量配额清理与 PostgreSQL 侧通道独立过期策略。
 
+## M21
+
+保留期之外再加总量配额：`RESULT_BUNDLE_MAX_TOTAL_BYTES`（默认 0 = 不限）封顶 `results/` 下 result/origin bundle 的总字节数，与 M19 同一个扫描周期、同一批触发点（启动与每次创建任务），且与保留期相互独立——保留期关着（默认）配额照样生效。
+
+淘汰语义是按任务整体、不是按文件：扫描先按 M19 规则删掉孤儿与过期文件，剩余 bundle 总量超限时，从终态时间最旧的任务开始整组淘汰（它 result 与 origin 一起删），直到达标或没有可淘汰任务为止。按任务为单位是因为半删的任务看起来保留了、重试却会 409。终态时间并列时按 task id 排序，保证每次扫描淘汰顺序确定。`pending`/`running` 任务的 bundle 永不淘汰——origin bundle 在创建时就存在、此时还没有终态时间；如果仅受保护文件就超限，扫描记警告后停手，额度宁可超也不动在跑任务。配额只计算文件名形如 `<uuid>(.origin).bundle` 的文件，外来文件不计入、也不删。
+
+未做：同上清单，以及 PostgreSQL 侧通道记录的独立过期策略、按量给单个任务 bundle 设单文件上限。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
@@ -233,6 +241,6 @@ M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.age
 - `executor` 持有 Docker socket。`api` 不挂 socket、不以 root 运行、镜像里没有 docker CLI。沙箱容器不挂 socket、不带宿主环境、无网络。执行端被攻破仍然等于宿主 Docker 权限；容器逃逸不在这条边界里被证明不可能。
 - 沙箱钉是执行端卷上的本地 image ID，不是 registry digest。普通重启不会跟着 `SANDBOX_IMAGE` 标签走。有意重建镜像后要按 `docs/sandbox.md` 显式刷新，否则仍用旧 ID；旧 ID 被删掉时运行失败，不会悄悄改用新标签。
 - 没有配置 `DEEPSEEK_API_KEY` 时真实模型 smoke 不会跑，job 报 "not run" 而不是通过。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。
-- 重试时原 `codebase_path` 已不存在的任务靠创建期的 origin 快照重建（M17）；没有快照（非 intake 路径已删、创建期快照失败、快照损坏）时仍 409，不假装能重建。bundle 留存现在受保留期扫描约束（M19）：默认不过期，设置 `RESULT_BUNDLE_RETENTION_DAYS` 后终态超过保留期的会被启动/建任务时的扫描删掉——设太短会让老任务的 `--import-task` 与重试失去数据；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
+- 重试时原 `codebase_path` 已不存在的任务靠创建期的 origin 快照重建（M17）；没有快照（非 intake 路径已删、创建期快照失败、快照损坏）时仍 409，不假装能重建。bundle 留存现在受保留期与配额扫描约束（M19/M21）：默认都不限，设置 `RESULT_BUNDLE_RETENTION_DAYS` 或 `RESULT_BUNDLE_MAX_TOTAL_BYTES` 后，终态超过保留期或被按总量淘汰（最旧任务优先、整组删）的 bundle 会在启动/建任务扫描时被删——设太激进会让老任务的 `--import-task` 与重试失去数据；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
 - Windows 无 symlink 权限（WinError 1314）时相关安全用例在本地机 skip，Linux CI 照常执行；这不改变产品代码对 symlink 的拒绝逻辑。
 - 删除任务跨 Postgres、本地文件、SQLite 三处不是一个原子事务：顺序是 Postgres 先删、本地留存次之、任务行最后。本地步骤失败时任务行还在、可重试删除，但此后 trace 端点会 404（记录已删）而任务本身还在，直到重试删完。

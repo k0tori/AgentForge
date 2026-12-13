@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     # only copy of its result branch. Bundles with no task row at all are
     # unreachable either way and are always swept (see M19).
     RESULT_BUNDLE_RETENTION_DAYS: float = 0.0
+    # Hard cap on the total size of result/origin bundles beside the task
+    # database. 0 (the default) means no quota. When exceeded, whole tasks
+    # are evicted oldest-terminal-first (both bundles together); bundles of
+    # pending/running tasks are never evicted.
+    RESULT_BUNDLE_MAX_TOTAL_BYTES: int = 0
     # Demo writer. Off unless a developer opts in. It is not the PGE path.
     DETERMINISTIC_EXECUTOR: bool = False
 
