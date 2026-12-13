@@ -279,7 +279,7 @@ curl -X POST http://localhost:8000/api/v1/tasks/{task_id}/cancel \
   -H "X-API-Key: agentforge-local-dev-key"
 
 # 重试 failed/interrupted/cancelled 任务（新建任务，复用原 intent 与 options；
-# 原 codebase 路径已不存在时 409，不假装能从已清理的 intake 重建）
+# 上传型 intake 已清理时从创建期的 origin 快照重建，无快照才 409）
 curl -X POST http://localhost:8000/api/v1/tasks/{task_id}/retry \
   -H "X-API-Key: agentforge-local-dev-key"
 

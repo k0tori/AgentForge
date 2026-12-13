@@ -30,7 +30,7 @@ from src.harness.deadline import DeadlineExceededError
 from src.harness.observability.replay import DEFAULT_MAX_CALLS, ReplayEngine
 from src.harness.publish_guard import PublishRejectedError
 from src.harness.workspace import published_branch_name
-from src.intake_lifecycle import load_task_bundle
+from src.intake_lifecycle import load_task_bundle, materialize_origin_snapshot, save_origin_snapshot
 from src.llm.errors import MESSAGES
 from src.llm.redact import sanitize
 from src.result_branch import BundleRejectedError
@@ -70,6 +70,20 @@ def _spawn(task_id: uuid.UUID, intent: str, codebase_path: str, options: dict) -
 
     bg_task.add_done_callback(_done)
     return True
+
+
+def _capture_origin_snapshot(task_id: uuid.UUID, codebase_path: str) -> None:
+    """Best-effort: a failed snapshot only means a later retry may 409.
+
+    For intake copies this stores the pre-execution HEAD beside the task
+    database so the task can be retried after its intake is settled.
+    """
+    try:
+        save_origin_snapshot(
+            str(task_id), codebase_path, database_path=task_manager.database_path or ""
+        )
+    except Exception:
+        logger.warning("Origin snapshot capture failed for task %s", task_id)
 
 
 def _status_response(task) -> TaskStatusResponse:
@@ -198,6 +212,7 @@ async def create_task(request: TaskCreateRequest) -> TaskCreateResponse:
         ) from None
     except WorkerBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+    _capture_origin_snapshot(task.task_id, codebase_path)
     _spawn(task.task_id, request.intent, codebase_path, options)
 
     return TaskCreateResponse(
@@ -414,9 +429,11 @@ async def retry_task(task_id: uuid.UUID) -> TaskCreateResponse:
 
     The new row reuses the original intent, codebase path and stored
     options under a fresh id. It refuses (409) tasks that are not in a
-    retryable state, and rows whose codebase path no longer exists — for
-    an uploaded intake that means its terminal settlement already removed
-    the copy, and pretending otherwise would invent a codebase.
+    retryable state. When the original path is gone — the normal case
+    for an uploaded intake after terminal settlement — a fresh intake
+    copy is rebuilt from the origin snapshot taken at creation; only
+    when no usable snapshot exists does it 409 rather than invent a
+    codebase.
     """
     task = task_manager.get_task(task_id)
     if not task:
@@ -429,11 +446,21 @@ async def retry_task(task_id: uuid.UUID) -> TaskCreateResponse:
     candidate = Path(task.codebase_path)
     if not candidate.is_absolute():
         candidate = Path.cwd() / candidate
+    codebase_for_new = task.codebase_path
     if not candidate.is_dir():
-        raise HTTPException(
-            status_code=409,
-            detail="codebase is no longer available to retry from this task",
+        # The original path is gone — for an uploaded intake that is the
+        # normal terminal settlement. Rebuild a fresh intake copy from
+        # the origin snapshot taken at creation instead of giving up;
+        # only when no usable snapshot exists is this a 409.
+        rebuilt = materialize_origin_snapshot(
+            str(task.task_id), database_path=task_manager.database_path or ""
         )
+        if rebuilt is None:
+            raise HTTPException(
+                status_code=409,
+                detail="codebase is no longer available to retry from this task",
+            )
+        codebase_for_new = str(rebuilt)
     options = dict(task.options) if isinstance(task.options, dict) else {"executor": "pge"}
     options.setdefault("executor", "pge")
     if options.get("executor") == "deterministic" and not settings.DETERMINISTIC_EXECUTOR:
@@ -444,13 +471,14 @@ async def retry_task(task_id: uuid.UUID) -> TaskCreateResponse:
     try:
         new_task = task_manager.create_task(
             intent=task.intent,
-            codebase_path=task.codebase_path,
-            request_hash=_request_hash(task.intent, task.codebase_path, options),
+            codebase_path=codebase_for_new,
+            request_hash=_request_hash(task.intent, codebase_for_new, options),
             options=options,
         )
     except WorkerBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
-    _spawn(new_task.task_id, task.intent, task.codebase_path, options)
+    _capture_origin_snapshot(new_task.task_id, codebase_for_new)
+    _spawn(new_task.task_id, task.intent, codebase_for_new, options)
     return TaskCreateResponse(
         task_id=new_task.task_id,
         status=new_task.status.value,

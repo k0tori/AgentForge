@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import sqlite3
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -22,6 +23,7 @@ from src import cli
 from src.api.routes import tasks as tasks_route
 from src.api.task_manager import TaskStatus, task_manager
 from src.api.task_store import SqliteTaskStore
+from src.intake_lifecycle import _remove_token, materialize_origin_snapshot, save_origin_snapshot
 from src.main import app
 
 _API_KEY = "test-api-key"
@@ -290,6 +292,155 @@ def test_http_retry_rejects_non_retryable_and_missing_codebase(
     assert "no longer available" in rejected.json()["detail"]
 
     assert client.post(f"/api/v1/tasks/{uuid.uuid4()}/retry").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Origin snapshot (M17): rebuild a settled intake for retry
+# ---------------------------------------------------------------------------
+
+
+def _git_repo(path: Path, files: dict[str, str]) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    git = ["git", "-C", str(path), "-c", "user.email=test@local", "-c", "user.name=test", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-b", "main", str(path)], check=True, capture_output=True)
+    for relative, content in files.items():
+        target = path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    subprocess.run([*git, "add", "-A"], check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-m", "origin"], check=True, capture_output=True)
+    return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+
+def _git_text(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def test_origin_snapshot_roundtrip_rebuilds_a_clean_intake(tmp_path: Path):
+    token = tmp_path / ".agentforge" / "intake" / ("ab" * 16)
+    head = _git_repo(token, {"src/keep.py": "value = 1\n"})
+    database = str(tmp_path / "tasks.sqlite")
+    task_id = str(uuid.uuid4())
+
+    assert save_origin_snapshot(task_id, str(token), database_path=database, root=tmp_path) is True
+    bundle = tmp_path / "results" / f"{task_id}.origin.bundle"
+    assert bundle.is_file()
+    # The temporary export ref is gone from the source intake again.
+    assert _git_text(token, "for-each-ref", "refs/heads/agentforge/origin-*") == ""
+
+    # A later HEAD must not move the stored snapshot.
+    (token / "src" / "later.py").write_text("later = True\n", encoding="utf-8")
+    git = ["git", "-C", str(token), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "add", "-A"], check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-qm", "later"], check=True, capture_output=True)
+    assert save_origin_snapshot(task_id, str(token), database_path=database, root=tmp_path) is False
+
+    rebuilt = materialize_origin_snapshot(task_id, database_path=database, root=tmp_path)
+    assert rebuilt is not None
+    assert rebuilt.parent == tmp_path / ".agentforge" / "intake"
+    assert rebuilt.name != token.name
+    assert len(rebuilt.name) == 32
+    assert (rebuilt / "src" / "keep.py").read_text(encoding="utf-8") == "value = 1\n"
+    assert not (rebuilt / "src" / "later.py").exists()
+    assert _git_text(rebuilt, "rev-parse", "HEAD") == head
+    assert _git_text(rebuilt, "status", "--porcelain") == ""
+
+
+def test_origin_snapshot_skips_direct_paths_and_tampered_bundles(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _git_repo(repo, {"src/keep.py": "value = 1\n"})
+    database = str(tmp_path / "tasks.sqlite")
+    task_id = str(uuid.uuid4())
+    # Not under .agentforge/intake/<token>: direct paths need no snapshot.
+    assert save_origin_snapshot(task_id, str(repo), database_path=database) is False
+    assert materialize_origin_snapshot(task_id, database_path=database, root=tmp_path) is None
+
+    token = tmp_path / ".agentforge" / "intake" / ("cd" * 16)
+    _git_repo(token, {"src/keep.py": "value = 1\n"})
+    assert save_origin_snapshot(task_id, str(token), database_path=database, root=tmp_path) is True
+    bundle = tmp_path / "results" / f"{task_id}.origin.bundle"
+    bundle.write_bytes(b"not a bundle")
+    assert materialize_origin_snapshot(task_id, database_path=database, root=tmp_path) is None
+    # No partial token was left behind by the failed rebuild.
+    assert [entry.name for entry in (tmp_path / ".agentforge" / "intake").iterdir()] == [token.name]
+
+
+def _wait_for_status(task_id: uuid.UUID, timeout: float = 10.0) -> TaskStatus:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        task = task_manager.get_task(task_id)
+        if task is not None and task.status in (
+            TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED,
+        ):
+            return task.status
+        time.sleep(0.05)
+    raise AssertionError(f"task {task_id} did not reach a terminal status")
+
+
+def test_http_retry_rebuilds_a_settled_intake_from_the_origin_snapshot(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    task_manager.bind(str(tmp_path / "tasks.sqlite"))
+    intake_root = Path.cwd() / ".agentforge" / "intake"
+    token = intake_root / uuid.uuid4().hex
+    _git_repo(token, {"src/keep.py": "value = 1\n"})
+    seen: list[tuple[str, bool]] = []
+
+    async def fake_run_task(**kwargs):
+        codebase_path = kwargs["codebase_path"]
+        seen.append((codebase_path, (Path(codebase_path) / "src" / "keep.py").exists()))
+        return {
+            "final_verdict": "FAIL",
+            "error_code": "task_failed",
+            "error": "still broken",
+            "acceptance": "failed",
+            "executor": "pge",
+            "demo_completed": False,
+            "result_branch": None,
+        }
+
+    monkeypatch.setattr(tasks_route, "run_task", fake_run_task)
+    try:
+        created = client.post(
+            "/api/v1/tasks/",
+            json={
+                "intent": "retry me from the snapshot",
+                "codebase": {"type": "local_path", "path": str(token)},
+                "options": {"executor": "pge"},
+            },
+        )
+        assert created.status_code == 202
+        first_id = uuid.UUID(created.json()["task_id"])
+        assert _wait_for_status(first_id) == TaskStatus.FAILED
+        # Terminal settlement removed the original intake copy...
+        assert not token.exists()
+        # ...but the origin snapshot taken at creation remains.
+        assert (tmp_path / "results" / f"{first_id}.origin.bundle").is_file()
+
+        retried = client.post(f"/api/v1/tasks/{first_id}/retry")
+        assert retried.status_code == 202
+        second_id = uuid.UUID(retried.json()["task_id"])
+        assert second_id != first_id
+        assert _wait_for_status(second_id) == TaskStatus.FAILED
+        rebuilt_path = task_manager.get_task(second_id).codebase_path
+        assert rebuilt_path != str(token)
+        assert Path(rebuilt_path).parent == intake_root.resolve()
+
+        # Chain: retrying the retried task rebuilds again from its snapshot.
+        again = client.post(f"/api/v1/tasks/{second_id}/retry")
+        assert again.status_code == 202
+        third_id = uuid.UUID(again.json()["task_id"])
+        assert _wait_for_status(third_id) == TaskStatus.FAILED
+
+        assert [present for _path, present in seen] == [True, True, True]
+        assert len({path for path, _present in seen}) == 3
+    finally:
+        for path, _present in seen:
+            candidate = Path(path)
+            if candidate.exists():
+                _remove_token(candidate)
+        if token.exists():
+            _remove_token(token)
 
 
 # ---------------------------------------------------------------------------

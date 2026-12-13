@@ -9,16 +9,24 @@ bundle goes with it.
 ``completed`` always tries to save the recorded branch before deleting the
 intake. ``failed``, ``interrupted`` and ``cancelled`` do the same when that
 recorded branch already exists on this task's own intake copy. A recorded
-name that is not on
-the intake deletes the copy and writes nothing. ``published_branch_name()`` is
-not a substitute for that name.
+name that is not on the intake deletes the copy and writes nothing.
+``published_branch_name()`` is not a substitute for that name.
 
-When ``result_branch`` is missing, a failed, interrupted or cancelled task checks only
-this intake for ``refs/heads/agentforge/<task-id>``. The ref is exported and
-the caller records the name before the intake is removed. A missing ref deletes
-the intake and writes nothing. An export, save, or write-back failure leaves
-the intake in place. Names are not read out of the task error. Anything that
-is not ``<root>/.agentforge/intake/<32 hex>`` is left alone.
+When ``result_branch`` is missing, a failed, interrupted or cancelled task
+checks only this intake for ``refs/heads/agentforge/<task-id>``. The ref is
+exported and the caller records the name before the intake is removed. A
+missing ref deletes the intake and writes nothing. An export, save, or
+write-back failure leaves the intake in place. Names are not read out of
+the task error. Anything that is not ``<root>/.agentforge/intake/<32 hex>``
+is left alone.
+
+An uploaded task also gets an origin snapshot (M17): at creation its
+intake HEAD is exported as a single-ref bundle to
+``results/<task-id>.origin.bundle`` beside the task database, before
+execution starts. Terminal settlement deletes the intake as before, but a
+retry can rebuild a fresh intake copy at that commit
+(``materialize_origin_snapshot``) instead of failing on the missing path.
+Direct local paths are not snapshotted — they survive their own task.
 """
 from __future__ import annotations
 
@@ -26,10 +34,19 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import tempfile
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from src.result_branch import BundleRejectedError, bundle_contains_only, export_bundle, recorded_branch_state
+from src.result_branch import (
+    MAX_BUNDLE,
+    BundleRejectedError,
+    bundle_contains_only,
+    export_bundle,
+    recorded_branch_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +166,153 @@ def load_task_bundle(
     return export_bundle(token, branch)
 
 
+def origin_branch_name(task_id: str) -> str:
+    """Branch a task's origin snapshot is exported under and rebuilt from.
+
+    Kept in the ``agentforge/`` namespace so ``export_bundle``'s single-ref
+    validation applies unchanged; it lives in a different bundle file
+    (``<task-id>.origin.bundle``) than any result branch.
+    """
+    return f"agentforge/origin-{task_id}"
+
+
+def save_origin_snapshot(
+    task_id: str, codebase_path: str, *, database_path: str | None = None, root: Path | None = None
+) -> bool:
+    """Store the intake copy's current HEAD beside the task database.
+
+    Only intake copies are snapshotted: a direct local path survives its
+    own task, so a retry can reuse it verbatim. The snapshot is taken at
+    task creation, before execution starts, and never overwritten once
+    stored — a duplicate create for a running task must not move it.
+    Returns False (and stores nothing) for non-intake paths, missing
+    snapshots destinations, or a repo without HEAD.
+    """
+    if not _TASK_ID.fullmatch(task_id):
+        return False
+    destination = _origin_bundle_path(task_id, database_path)
+    if destination is None:
+        return False
+    try:
+        if destination.is_file() and not destination.is_symlink():
+            return False
+    except OSError:
+        return False
+    token = locate_intake_token(codebase_path, root=root)
+    if token is None:
+        return False
+    branch = origin_branch_name(task_id)
+    ref = f"refs/heads/{branch}"
+    created_ref = False
+    try:
+        head = _git_out(token, "rev-parse", "HEAD")
+        if not head:
+            return False
+        if _git(token, "update-ref", ref, head).returncode != 0:
+            return False
+        created_ref = True
+        payload = export_bundle(token, branch)
+    except (BundleRejectedError, OSError):
+        logger.warning("Origin snapshot could not be taken for task %s", task_id)
+        return False
+    finally:
+        if created_ref:
+            _git(token, "update-ref", "-d", ref)
+    return _store_bundle_file(destination, payload)
+
+
+def materialize_origin_snapshot(
+    task_id: str, *, database_path: str | None = None, root: Path | None = None
+) -> Path | None:
+    """Rebuild an intake copy from a task's origin snapshot bundle.
+
+    Creates a fresh ``<root>/.agentforge/intake/<token>`` repository whose
+    ``main`` is the snapshotted commit, checked out clean. Returns None
+    (leaving no partial token behind) when there is no usable snapshot.
+    """
+    if not _TASK_ID.fullmatch(task_id):
+        return None
+    source = _origin_bundle_path(task_id, database_path)
+    if source is None:
+        return None
+    try:
+        if source.is_symlink() or not source.is_file():
+            return None
+        payload = source.read_bytes()
+    except OSError:
+        return None
+    branch = origin_branch_name(task_id)
+    if not payload or len(payload) > MAX_BUNDLE or not bundle_contains_only(payload, branch):
+        return None
+    base = root or Path.cwd()
+    intake = base / ".agentforge" / "intake"
+    if intake.is_symlink():
+        return None
+    try:
+        intake.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    if intake.is_symlink() or not intake.is_dir():
+        return None
+    token = intake / uuid.uuid4().hex
+    bundle_name = ""
+    try:
+        token.mkdir()
+        fd, bundle_name = tempfile.mkstemp(prefix="agentforge-origin-")
+        os.close(fd)
+        Path(bundle_name).write_bytes(payload)
+        if _git(token, "init", "-b", "main").returncode != 0:
+            raise BundleRejectedError("could not initialise the rebuilt codebase")
+        if _git(token, "fetch", "--no-tags", bundle_name, f"refs/heads/{branch}").returncode != 0:
+            raise BundleRejectedError("could not read the origin snapshot")
+        tip = _git_out(token, "rev-parse", "FETCH_HEAD")
+        if not tip or _git(token, "update-ref", "refs/heads/main", tip).returncode != 0:
+            raise BundleRejectedError("could not record the origin snapshot")
+        if _git(token, "checkout", "-f", "main").returncode != 0:
+            raise BundleRejectedError("could not check out the origin snapshot")
+        if _git_out(token, "rev-parse", "HEAD") != tip:
+            raise BundleRejectedError("rebuilt codebase does not match the origin snapshot")
+    except (BundleRejectedError, OSError):
+        logger.warning("Origin snapshot for task %s could not be rebuilt", task_id)
+        try:
+            _remove_token(token)
+        except OSError:
+            pass
+        return None
+    finally:
+        if bundle_name:
+            Path(bundle_name).unlink(missing_ok=True)
+    return token.resolve()
+
+
+def _origin_bundle_path(task_id: str, database_path: str | None) -> Path | None:
+    if not _TASK_ID.fullmatch(task_id):
+        return None
+    results = _results_dir(database_path)
+    if results is None:
+        return None
+    return results / f"{task_id}.origin.bundle"
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except (FileNotFoundError, OSError):
+        return subprocess.CompletedProcess([], 1, "", "")
+
+
+def _git_out(repo: Path, *args: str) -> str:
+    completed = _git(repo, *args)
+    return completed.stdout.strip() if completed.returncode == 0 else ""
+
+
 def locate_intake_token(path: str, *, root: Path | None = None) -> Path | None:
     """Return the intake directory only when it is exactly one token under intake."""
     if not path or "\x00" in path:
@@ -177,13 +341,17 @@ def locate_intake_token(path: str, *, root: Path | None = None) -> Path | None:
 
 
 def _store_bundle(task_id: str, payload: bytes, *, database_path: str | None) -> bool:
-    if not payload:
-        return False
     destination = _bundle_path(task_id, database_path)
     if destination is None:
         return False
+    return _store_bundle_file(destination, payload)
+
+
+def _store_bundle_file(destination: Path, payload: bytes) -> bool:
+    if not payload:
+        return False
     results = destination.parent
-    temporary = results / f"{task_id}.bundle.tmp"
+    temporary = results / f"{destination.name}.tmp"
     try:
         if results.is_symlink() or temporary.is_symlink() or destination.is_symlink():
             return False

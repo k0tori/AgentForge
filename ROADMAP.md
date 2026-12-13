@@ -181,6 +181,16 @@ CLI 同步三个入口：`--list-tasks`（`--status`/`--limit`/`--offset`，`sta
 
 未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、intake 快照重建后重试、跨进程取消活进程任务、删除任务。
 
+## M17
+
+M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.agentforge/intake/<token>/` 里，终态结算删掉副本后，原路径必然不存在，retry 只能 409——等于 CLI 场景下重试基本不可用。
+
+现在创建任务时（执行开始前）就把 intake 的 HEAD 导成单引用 bundle，存在任务库旁的 `results/<task-id>.origin.bundle`，与结果 bundle 同卷同生命周期。快照只存一次：重复创建、运行中再进来都不覆盖它；导出用的临时引用 `agentforge/origin-<task-id>` 用完即删，不留在 intake 里。retry 时原路径还在就照旧复用；已经不在时从快照重建一份全新的 intake 副本（新 token、`main` 指向快照提交、工作树干净），再以它创建新任务——新任务同时给自己存快照，所以 retry 可以链式进行。重建找不到快照、快照损坏或不是恰好那一条引用时，仍然 409「codebase is no longer available」，不编造代码。直接本地路径型任务不做快照：它们的路径不归 intake 结算删，本来就能复用。快照在创建期失败只记警告、不阻断任务，只是那次任务以后无法这样重建。
+
+终态结算语义不变：仍然删自己那份 intake；变的是删之前 HEAD 已经有一份独立副本，所以删除不再等于失去重试起点。`--import-task`、`GET /bundle`、`--push` 口径与 M16 完全一致，CLI 不需要新参数，`--retry-task` 对上传型任务现在能走到终态而非半路 409。
+
+未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、跨进程取消活进程任务、删除任务、快照保留期/配额清理（当前与结果 bundle 一样随任务库长期保留，体积受上传上限约束）。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
@@ -190,5 +200,5 @@ CLI 同步三个入口：`--list-tasks`（`--status`/`--limit`/`--offset`，`sta
 - `executor` 持有 Docker socket。`api` 不挂 socket、不以 root 运行、镜像里没有 docker CLI。沙箱容器不挂 socket、不带宿主环境、无网络。执行端被攻破仍然等于宿主 Docker 权限；容器逃逸不在这条边界里被证明不可能。
 - 沙箱钉是执行端卷上的本地 image ID，不是 registry digest。普通重启不会跟着 `SANDBOX_IMAGE` 标签走。有意重建镜像后要按 `docs/sandbox.md` 显式刷新，否则仍用旧 ID；旧 ID 被删掉时运行失败，不会悄悄改用新标签。
 - 没有配置 `DEEPSEEK_API_KEY` 时真实模型 smoke 不会跑，job 报 "not run" 而不是通过。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。
-- 重试依赖原 `codebase_path` 在重试时仍存在。上传型 intake 已在终态结算时删除、且不保存原始代码快照（只存结果分支 bundle），所以这类任务重试会 409，而不是从 bundle 重建；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
+- 重试时原 `codebase_path` 已不存在的任务靠创建期的 origin 快照重建（M17）；没有快照（非 intake 路径已删、创建期快照失败、快照损坏）时仍 409，不假装能重建。每份 origin bundle 与结果 bundle 一样长期留在任务库旁，直到整库清理，体积受上传上限（压缩 8 MiB / 展开 32 MiB）约束；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
 - Windows 无 symlink 权限（WinError 1314）时相关安全用例在本地机 skip，Linux CI 照常执行；这不改变产品代码对 symlink 的拒绝逻辑。
