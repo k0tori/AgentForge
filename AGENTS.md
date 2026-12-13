@@ -108,9 +108,11 @@ LangGraph StateGraph **就是** PGE 循环本身:三个角色是三个节点,PAS
 
 ## 当前状态
 
-- 测试:约 `162 passed, 3 xfailed`(含需真实 DeepSeek Key 的 E2E);无 Key 时跑
-  `pytest -m "not integration"`。
-- 已知遗留:P3 配置可配置性(xfail,见设计文档第 10 节"未来演进方向")。
+- 测试:`659 passed, 13 skipped`(无 xfailed,2026-12-13);无 Key 时跑
+  `pytest -m "not integration"`。真实模型 smoke 默认 skip,见 `docs/real-model-smoke.md`。
+- 已知遗留:无 xfail 遗留。`AgentState` 保持 TypedDict(LangGraph 通道合并要求),
+  运行时验证由 `src/workflow/state.py` 的 `validate_agent_state` 在节点边界强制执行(M20);
+  设计文档第 10 节的其余未来方向(auto-compaction 等)未排期。
 - **demo 已跑通(2026-10-04)**:PGE 循环在干净的 pre-Tag 基线上跑完整个任务,
   `final_verdict = PASS`(Sprint 4/4,无重试),产物含完整的 Note-Tag 多对多关联,
   独立验证 `45 passed`。完整记录见 `docs/validation/demo-passed.md`。

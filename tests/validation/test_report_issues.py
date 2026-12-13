@@ -525,26 +525,29 @@ class TestAgentStateValidation:
     """
 
     def test_agent_state_type(self):
-        """AgentState 应该是 Pydantic BaseModel 或有验证机制"""
+        """AgentState 是 TypedDict（LangGraph 通道合并要求）且有运行时验证机制。
+
+        原问题是"TypedDict 没有运行时字段验证"。解法不是换成 Pydantic
+        BaseModel——LangGraph 按 TypedDict 通道合并节点输出，换模型会拆掉
+        图的运行方式——而是给 TypedDict 补一层 validate_agent_state，
+        并在节点边界强制执行（见 src/workflow/graph.py 的 _traced）。
+        """
         state_path = SRC_ROOT / "workflow" / "state.py"
         if not state_path.exists():
             pytest.skip("state.py 不存在")
 
+        from src.workflow.state import validate_agent_state
+
         content = state_path.read_text(encoding="utf-8")
+        assert "TypedDict" in content
+        assert "def validate_agent_state" in content
 
-        # 检查是否使用 Pydantic
-        uses_pydantic = "BaseModel" in content
-        # 检查是否使用 TypedDict（不应该）
-        uses_typed_dict = "TypedDict" in content
-
-        if uses_typed_dict:
-            pytest.xfail(
-                "AgentState 使用 TypedDict 而非 Pydantic BaseModel - "
-                "这正是自评报告指出的问题"
-            )
-
-        assert uses_pydantic or "validate" in content.lower(), \
-            "AgentState 应该使用 Pydantic BaseModel 或有验证机制"
+        assert validate_agent_state({}) == []
+        assert validate_agent_state({"current_sprint": 1, "total_sprints": 2}) == []
+        assert validate_agent_state(
+            {"sprint_contract": [{"id": "c1", "status": "MAYBE"}]}
+        ) != []
+        assert validate_agent_state({"current_sprint": 2, "total_sprints": 1}) != []
 
 
 # ============================================================

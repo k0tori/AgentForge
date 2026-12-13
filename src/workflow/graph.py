@@ -38,7 +38,7 @@ from src.workflow.edges import (
     route_after_evaluate,
 )
 from src.workflow.sprints import next_sprint_id
-from src.workflow.state import AgentState
+from src.workflow.state import AgentState, validate_or_raise
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +202,10 @@ def _traced(node_name: str, node, hook=None):
 
     Neither is allowed to affect the node's result, and neither can raise: a
     broken trace recorder must not be able to take down a PGE run.
+
+    Validation is the exception, deliberately: it is not a side channel but
+    a correctness gate on the state every later node will trust, so a
+    violation raises instead of being logged and waved through.
     """
 
     async def wrapped(state: AgentState) -> AgentState:
@@ -210,6 +214,7 @@ def _traced(node_name: str, node, hook=None):
         tokens_before = _role_tokens(state, role)
 
         result = await node(state)
+        validate_or_raise(result)
         elapsed_ms = int((time.monotonic() - started) * 1000)
 
         try:
@@ -503,6 +508,7 @@ async def run_task(
         "structured_trace": {},
         "ablation_profile": profile,
     }
+    validate_or_raise(initial_state)
     try:
         # No ablation arm means the default graph; the zero-argument call is also
         # what the fault-injection tests patch.

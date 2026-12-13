@@ -216,6 +216,14 @@ M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.age
 
 未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、跨进程取消活进程任务、批量删除、按总容量配额清理、删除 PostgreSQL 侧通道的过期记录（那是另一套留存，默认随任务行删除一起走）。
 
+## M20
+
+清掉全套件最后一个 xfail：`AgentState` 只有 TypedDict、没有运行时验证（自评报告 P3）。定位后确认配置可配置性那组（temperature 已走配置）本来就通过，唯一 xfail 是这个验证问题——AGENTS.md 里那行「P3 配置可配置性 (xfail)」的标签挂错了问题。
+
+解法不是把状态换成 Pydantic BaseModel：LangGraph 按 TypedDict 通道合并节点输出，换模型等于拆图的运行方式。保留 TypedDict，补一层 `validate_agent_state` 运行时验证（字段类型、Default-FAIL 合同状态二值、sprint 指针一致性、计数非负、plan 与 contract 的条目形状；缺键放行以兼容节点部分更新），并在图的 `_traced` 包装器里对每个节点产出、以及运行入口对初始状态强制执行——验证不通过抛 `ValueError`，不走 side-channel 静默吞。validation 文件里那条测试从「预期失败」改为断言验证机制真实拦得住坏状态。
+
+未做：同上（多 worker/UI/生产发布等仍在范围外），以及按总量配额清理与 PostgreSQL 侧通道独立过期策略。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
