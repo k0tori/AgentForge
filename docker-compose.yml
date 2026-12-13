@@ -21,6 +21,10 @@ services:
 
   redis:
     image: redis:7-alpine
+    # Cache-only deployment (see src/storage/cache.py): every key carries a
+    # TTL, and under memory pressure the least recently used keys evict
+    # first. A miss is always recomputable, so allkeys-lru is safe here.
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:

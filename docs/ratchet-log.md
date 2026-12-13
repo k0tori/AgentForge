@@ -58,6 +58,9 @@
 | 2026-10-05 | **缺陷 5（结构性）：`TraceCollector` 从未被实例化** —— 类与 `to_dict()` 都在，但没有任何代码构造它；落库的是 Generator 的原始 per-call 日志，里面没有"哪个 agent 在哪个 Sprint 做了什么" | **Guide** | `_traced()` 包装三个节点产出结构化步骤；`generate` 步骤只取**本次尝试**的工具调用（原始 trace 是累积的）；`TraceStep` 补上 `verdict`/`score`（批次 3.2，score 取加权和） | `docs/validation/trace-and-replay.md` |
 | 2026-10-05 | **"没检查成"与"检查通过了"长得一样** —— replay 若把不可执行的步骤静默跳过，报告会读成"一致" | **Guide** | replay 的每次工具调用都必须带状态；产物已不在记为 `unavailable`，只读工具重跑并比对记为 `replayed/matched`，写工具记为 `skipped_side_effect`。判定分 `CONSISTENT` / `CONSISTENT_PARTIAL` / `DIVERGED` / `STRUCTURAL_ONLY` —— 一个都没重跑时**不叫通过** | `tests/unit/test_replay.py` |
 | 2026-10-05 | **状态型文档会随代码漂移** —— README 的「已就绪但未启用」表在批次 2 落地持久化后仍写着"无表模型"，无人发现（**是我上一批自己引入的**） | **Sensor** | 新增 `tests/unit/test_docs_consistency.py`（离线静态）：① 引用路径必须存在；② 表里列出的模块**不可**从 `src/main.py` 到达 —— **这一条正是能抓住上面那次漂移的**；③ `NotImplementedError` 声明属实；④ 文档里的仓库路径不得指向已删除的文件。做过反证实验确认不是空转 | `tests/unit/test_docs_consistency.py` |
+| 2026-12-12 | **缺陷 20：读操作没有任何边界** —— 写有 `pre_write_hook` 管住，但 `read_file` / `list_directory` / `search_code` 没有 `allowed_workspace` 参数，可以读文件系统任意位置；`guard_tool_call` 的拒绝只存在于 Generator 这一个调用点，工具本身零边界（且 `ablation/measure.py` 的 `search_marker` 早已按 `allowed_workspace=` 调用 `search_code`，运行时必崩，无人调用也无人发现） | **Hook** | 新增 `pre_read_hook`（secret/system 恒拒、workspace 按根拒绝、解析符号链接防逃逸），`guard_tool_call` 的读分支改走同一 Hook；三个读工具新增 `allowed_workspace` 参数并在遍历时跳过越界/秘密文件；Generator 循环用 `_confine_tool_args` 注入 `(sprint_workspace, codebase_path)` 双根并覆盖模型自填值；内部直调方（CONVENTIONS 读取、ProgressiveDisclosure、search_marker）显式传根；replay 剥离已失效的注入根 | `tests/unit/test_read_boundary.py` |
+| 2026-12-12 | **Generator 效率（观察项转机制）** —— 真实运行单次尝试读 27 次只写 7 次，重复读与目录探索吃掉迭代预算，常常在刚拿到关键报错时耗尽。注：缺陷 19 已把 61% 的读重定位回 workspace，本条是其剩余部分 | **Guide + Hook** | ① Guide：prompt 注入 workspace 文件清单（相对路径、上限截断、跳过缓存与秘密文件），模型无需花工具调用发现目录结构；清单属 guides 层，ablation 的 bare 臂不注入以保持臂间可比；② Hook：同一次尝试内相同读结果复用（键按工具+决定结果的参数归一化），任一成功写入整体失效（写后重读必拿新内容），错误结果不缓存；重复检测的 BLOCKED 阈值不变，缓存只省执行不省判定。真实运行效果待 E2E 验证，本条只钉机制不钉收益数字 | `tests/unit/test_generator_efficiency.py` |
+| 2026-12-12 | **Redis 无 key 设计** —— 缓存层接过去是裸 key 字符串拼接（检索哈希在 retrieval 模块现算、任务状态 key 随手拼），失败处理靠每个调用方自己 try/except，README 只能标"尚无 key 设计落地"；且无 TTL 下限校验、无淘汰策略，内存打满时默认 `noeviction` 会让写入直接报错 | **Hook** | key 设计收归 `src/storage/cache.py` 一处：`agentforge:v{N}:` 命名空间+版本（值结构不兼容时 bump 版本、旧 key 靠 TTL 过期，缓存非权威所以无需迁移）；任务状态 24h / 检索 30min 与设计文档 12.3 对齐且写入强制正数 TTL；Redis 不可用或值损坏时缓存层内部降级为未命中，检索调用方删掉自有 try/except；Compose 补 `allkeys-lru`+内存上限。预留的 context/history 模式无调用方，只记在模块文档里不写空壳 API | `tests/unit/test_cache.py` |
 
 ---
 
@@ -84,12 +87,12 @@
 | 缺陷 13：`execution_trace` 覆盖而非累积 | **已修** | — |
 | 缺陷 14：Generator retry 只读死循环，demo 不可复现 | **已修** | — |
 | 缺陷 15：合同缺"能不能跑"的标准 → 虚假 PASS | **已修** | — |
-| Generator 效率：单次尝试读 27 次、只写 7 次，10 个 iteration 用尽时刚拿到 ImportError 就退出了 | 未修（观察） | 待定 |
+| Generator 效率：单次尝试读 27 次、只写 7 次，10 个 iteration 用尽时刚拿到 ImportError 就退出了 | **已缓解**（机制已落地，真实运行验证待 E2E） | — |
 | `ragas.py` / `calibration.py` 两个 stub | 未实现（有意） | 批次 6 |
 | **缺陷 17：schema 生成器读不到真实类型** —— 工具模块都带 `from __future__ import annotations`，`inspect.signature` 返回字符串注解，于是 `type_map.get(...)` 把**每个参数都声明成 string**；模型传 `"3"` 给 `max_depth`，工具抛 `TypeError`。两次真实运行都为此浪费了 Generator 迭代 | **已修**（批次 3 验证时发现） | — |
 | **缺陷 18：Generator 自写测试的断言错误成为终点线上的绑定约束** —— 连续两次真实运行的最终 FAIL 都源于此（2026-10-04：4 个断言有 bug；2026-10-05：`isinstance(column.type, String)` 对 `AutoString` 永远为 False，而实现完全正确） | **已修**（2026-10-05） | — |
 | **缺陷 19：harness 自己指示 Generator 去读原始 codebase** —— user prompt 里写着 `read_file("{codebase_path}/src/models/note.py")` 这样的具体示例。实测两次真实运行，**61% 的路径调用读的是原始 codebase**（187/305、156/262），读的是它改不动、且不含本次改动的副本 | **已修**（2026-10-05） | — |
-| **缺陷 20：读操作没有任何边界** —— `pre_write_hook` 管住了写，但 `read_file` / `list_directory` / `search_code` 可以读文件系统任意位置（无 `allowed_workspace` 参数）。写有边界而读没有，这条不对称目前没有测试守护 | 未修 | 待定（需要一次真实运行验证不会误伤） |
+| **缺陷 20：读操作没有任何边界** —— `pre_write_hook` 管住了写，但 `read_file` / `list_directory` / `search_code` 可以读文件系统任意位置（无 `allowed_workspace` 参数）。写有边界而读没有，这条不对称目前没有测试守护 | **已修** | — |
 
 ---
 

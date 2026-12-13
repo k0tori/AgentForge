@@ -5,7 +5,6 @@ merges results sorted by cosine similarity.
 """
 from __future__ import annotations
 
-import hashlib
 import logging
 
 from src.retrieval.embeddings import embedding_generator
@@ -28,12 +27,9 @@ async def search(query: str, top_k: int = 5, project_path: str | None = None) ->
         Each dict contains: id, content, similarity, chunk_type, chunk_name,
         file_path, source_table.
     """
-    cache_key = hashlib.sha256(f"{project_path or ''}|{top_k}|{query}".encode()).hexdigest()
-    try:
-        cached = await get_retrieval_cache(cache_key)
-    except Exception:
-        logger.debug("Retrieval cache read failed", exc_info=True)
-        cached = None
+    # The cache layer owns key derivation and failure fallback: a dead
+    # Redis reads as a miss here, never as an exception (see storage.cache).
+    cached = await get_retrieval_cache(query, top_k=top_k, project_path=project_path)
     if cached is not None:
         logger.info("Search '%s' cache hit (%d results)", query[:50], len(cached))
         return cached
@@ -79,8 +75,5 @@ async def search(query: str, top_k: int = 5, project_path: str | None = None) ->
 
     logger.info("Search '%s' returned %d results (code=%d, practice=%d)",
                 query[:50], len(results), len(code_results), len(practice_results))
-    try:
-        await set_retrieval_cache(cache_key, results)
-    except Exception:
-        logger.debug("Retrieval cache write failed", exc_info=True)
+    await set_retrieval_cache(query, results, top_k=top_k, project_path=project_path)
     return results

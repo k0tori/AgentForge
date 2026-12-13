@@ -2,14 +2,29 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from src.harness.safety.hooks import (
+    is_secret_file,
+    is_within_any_workspace,
+    pre_read_hook,
+)
 from src.tools.registry import registry
 
 
-def read_file(path: str) -> str:
+def _enforce_read_boundary(path: str, allowed_workspace) -> None:
+    """Raise PermissionError when `pre_read_hook` rejects the read (缺陷 20)."""
+    result = pre_read_hook(path, allowed_workspace)
+    if result.exit_code != 0:
+        raise PermissionError(result.reason)
+
+
+def read_file(path: str, allowed_workspace: str | tuple[str, ...] | None = None) -> str:
     """Read a file and return its content as a string.
 
     Handles binary files gracefully by returning an error message.
+    When `allowed_workspace` is given, the resolved path must stay inside it
+    (symlinks are resolved, so a link pointing outside is rejected).
     """
+    _enforce_read_boundary(path, allowed_workspace)
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"File not found: {path}")
@@ -21,8 +36,18 @@ def read_file(path: str) -> str:
         return f"[Binary file: {path} - cannot read as text]"
 
 
-def list_directory(path: str, max_depth: int = 3) -> str:
-    """List directory tree up to max_depth levels."""
+def list_directory(
+    path: str,
+    max_depth: int = 3,
+    allowed_workspace: str | tuple[str, ...] | None = None,
+) -> str:
+    """List directory tree up to max_depth levels.
+
+    With `allowed_workspace`, entries whose resolved path leaves the allowed
+    roots (e.g. a symlink to a directory outside the workspace) and
+    secret-named files are not listed.
+    """
+    _enforce_read_boundary(path, allowed_workspace)
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Path not found: {path}")
@@ -37,6 +62,11 @@ def list_directory(path: str, max_depth: int = 3) -> str:
         entries = sorted(current.iterdir(), key=lambda x: (x.is_file(), x.name))
         for entry in entries:
             if entry.name.startswith(".") or entry.name in ("__pycache__", "node_modules", ".git"):
+                continue
+            if allowed_workspace is not None and (
+                is_secret_file(entry.name)
+                or not is_within_any_workspace(str(entry), allowed_workspace)
+            ):
                 continue
             connector = "├── " if entry != entries[-1] else "└── "
             lines.append(f"{prefix}{connector}{entry.name}")

@@ -35,6 +35,13 @@ class Settings(BaseSettings):
     # Demo writer. Off unless a developer opts in. It is not the PGE path.
     DETERMINISTIC_EXECUTOR: bool = False
 
+    # LLM-as-judge calibration (section 5.6). Empty path (the default) means
+    # the check never runs. When set, each evaluation additionally re-scores
+    # the JSONL samples at this path and records the drift report in state.
+    # Every sample costs one evaluator LLM call, so this is strictly opt-in.
+    CALIBRATION_SAMPLES_PATH: str = ""
+    CALIBRATION_DRIFT_THRESHOLD: float = 15.0
+
     # Embedding
     EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
     EMBEDDING_DIM: int = 384

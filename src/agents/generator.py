@@ -15,10 +15,11 @@ from src.agents.prompts.generator import (
     GENERATOR_USER_PROMPT,
 )
 from src.harness.evaluation.fresh_context import build_diff_text
+from src.harness.evaluation.ragas import contexts_from_hits
 from src.harness.loop.controller import LoopController
-from src.harness.safety.hooks import guard_tool_call
+from src.harness.safety.hooks import READ_TOOLS, guard_tool_call, is_secret_file
 from src.harness.sandbox.session import sandbox_session
-from src.harness.workspace import SprintWorkspace, remap_into_sprint
+from src.harness.workspace import IGNORED_NAMES, SprintWorkspace, remap_into_sprint
 from src.tools.file_ops import read_file
 from src.tools.registry import registry
 from src.workflow.sprints import active_criteria
@@ -30,6 +31,13 @@ class GeneratorAgent(BaseAgent):
 
     MAX_RESULT_CHARS: int = 2000  # Max characters kept from a tool result
     MAX_SUMMARY_CHARS: int = 500  # Max characters kept from final response summary
+    # Workspace manifest budgets (paths only, no contents). The manifest
+    # exists so the model does not spend tool calls discovering files it
+    # could simply be told about — the 2026-10-04 runs read 27 files for
+    # 7 writes, much of it directory listing and re-reads.
+    MANIFEST_MAX_ENTRIES: int = 200
+    MANIFEST_MAX_CHARS: int = 4000
+    MANIFEST_COUNT_CAP: int = 5000  # stop counting past this; exactness stops mattering
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -66,7 +74,7 @@ class GeneratorAgent(BaseAgent):
         else:
             conventions_path = f"{codebase_path}/CONVENTIONS.md"
             try:
-                conventions = read_file(conventions_path)
+                conventions = read_file(conventions_path, allowed_workspace=codebase_path)
             except FileNotFoundError:
                 conventions = "No conventions found."
 
@@ -98,9 +106,32 @@ class GeneratorAgent(BaseAgent):
             sprint_workspace=sprint_workspace,
         )
 
+        # Workspace manifest: the file list is harness-known context, not
+        # something the model should burn tool calls discovering. It is part
+        # of the guides layer, so the ablation's no-guides arm omits it —
+        # otherwise "bare" would silently include a guide.
+        if profile is None or profile.guides:
+            user += (
+                "\n\n## Workspace files (already known — read only the files you need)\n"
+                + self._workspace_manifest(sprint_workspace)
+                + "\nDo not spend tool calls listing directories shown above, and "
+                "re-reading the same file does not produce new information."
+            )
+
         # Tool-calling loop
         messages = self._build_messages(system, user)
         tool_calls_log: list[dict] = []
+        # Per-attempt read-result reuse: an identical read of an unchanged
+        # file returns the earlier result instead of re-executing the tool.
+        # Any successful write clears the cache, so a re-read after writing
+        # always sees fresh content. Errors are never cached.
+        read_cache: dict[tuple, str] = {}
+        # Contents retrieved via retrieval_search in this attempt, stashed
+        # for the persistence side channel's RAGAS-style metrics. The
+        # structured hits would otherwise be lost: the trace only keeps the
+        # stringified, truncated tool result. Harness-owned state — the
+        # Evaluator never receives it (fresh_context forbids the key).
+        retrieval_contexts_new: list[str] = []
         iteration = 0
 
         # Reset ALL per-attempt state: budgets, repeat counts and the timeout clock
@@ -175,7 +206,28 @@ class GeneratorAgent(BaseAgent):
                         blocked = True
                     else:
                         self.loop_controller.record_action(action_hash)
-                        result_str = await self._execute_tool(tool_name, tool_args)
+                        self._confine_tool_args(
+                            tool_name, tool_args, sprint_workspace, codebase_path
+                        )
+                        cache_key = self._read_cache_key(tool_name, tool_args)
+                        if cache_key is not None and cache_key in read_cache:
+                            result_str = read_cache[cache_key]
+                        else:
+                            raw_result = None
+                            try:
+                                raw_result = await self._execute_tool_raw(tool_name, tool_args)
+                                result_str = str(raw_result)[: self.MAX_RESULT_CHARS]
+                            except Exception as e:
+                                result_str = f"Error: {e}"
+                            if tool_name == "retrieval_search" and raw_result is not None:
+                                retrieval_contexts_new.extend(contexts_from_hits(raw_result))
+                            if not result_str.startswith("Error:"):
+                                if cache_key is not None:
+                                    read_cache[cache_key] = result_str
+                                elif tool_name == "write_file":
+                                    # A successful write can change anything
+                                    # a later read would return: start clean.
+                                    read_cache.clear()
                         if tool_name == "write_file":
                             self.loop_controller.register_write()
 
@@ -227,6 +279,13 @@ class GeneratorAgent(BaseAgent):
             # only the last one survived, which made retries impossible to
             # diagnose (缺陷 13).  The Evaluator never sees this field.
             "execution_trace": list(state.get("execution_trace") or []) + tool_calls_log,
+            # Retrieved contents accumulated across attempts (deduplicated,
+            # order-preserving) for the persistence side channel's metrics.
+            "retrieval_contexts": list(
+                dict.fromkeys(
+                    list(state.get("retrieval_contexts") or []) + retrieval_contexts_new
+                )
+            ),
             "loop_stop_reason": stop_reason,
             "writes_completed": writes_completed,
             # 0 writes means this attempt changed nothing at all, so retrying the
@@ -276,6 +335,99 @@ class GeneratorAgent(BaseAgent):
         return workspace.create(force_reseed=(retry_count == 0))
 
     @staticmethod
+    def _read_cache_key(tool_name: str, tool_args: dict) -> tuple | None:
+        """Identity of a cacheable read, or None for non-read tools.
+
+        Only the arguments that determine the result participate (the
+        injected `allowed_workspace` roots are constant within an attempt).
+        Values are stringified so a model-supplied ``"2"`` and an integer
+        ``2`` for `max_depth` share one entry.
+        """
+        if tool_name == "read_file":
+            return (tool_name, str(tool_args.get("path", "")))
+        if tool_name == "list_directory":
+            return (tool_name, str(tool_args.get("path", "")), str(tool_args.get("max_depth", 3)))
+        if tool_name == "search_code":
+            return (
+                tool_name,
+                str(tool_args.get("path", "")),
+                str(tool_args.get("pattern", "")),
+                str(tool_args.get("file_glob", "*.py")),
+            )
+        return None
+
+    @classmethod
+    def _workspace_manifest(cls, sprint_workspace: str) -> str:
+        """Relative paths of the workspace files, sorted, secrets excluded.
+
+        Cheaper than a `list_directory` round-trip and already known to the
+        harness. Caches and hidden entries are skipped with the same rules
+        the workspace seeding uses, plus secret-named files (a manifest
+        must not advertise credentials), and the listing is capped so a
+        huge tree cannot blow the prompt budget.
+        """
+        root = Path(sprint_workspace)
+        if not root.is_dir():
+            return "(workspace not found)"
+        entries: list[str] = []
+        total = 0
+        chars = 0
+        exhausted = False
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in IGNORED_NAMES and not d.startswith(".")
+            )
+            for name in sorted(filenames):
+                if name.startswith(".") or is_secret_file(name):
+                    continue
+                rel = (Path(dirpath) / name).relative_to(root).as_posix()
+                total += 1
+                if (
+                    len(entries) < cls.MANIFEST_MAX_ENTRIES
+                    and chars + len(rel) + 1 <= cls.MANIFEST_MAX_CHARS
+                ):
+                    entries.append(rel)
+                    chars += len(rel) + 1
+                if total >= cls.MANIFEST_COUNT_CAP:
+                    exhausted = True
+                    break
+            if exhausted:
+                break
+        if not entries:
+            return "(empty workspace)"
+        text = "\n".join(entries)
+        omitted = total - len(entries)
+        if omitted > 0:
+            suffix = (
+                f"\n... ({omitted} more files not shown)"
+                if not exhausted
+                else "\n... (more files not shown)"
+            )
+            text += suffix
+        return text
+
+    @staticmethod
+    def _confine_tool_args(
+        tool_name: str,
+        tool_args: dict,
+        sprint_workspace: str,
+        codebase_path: str,
+    ) -> None:
+        """Inject the read boundary into read-tool arguments (缺陷 20).
+
+        `guard_tool_call` already rejects out-of-boundary reads before
+        execution, but the read tools themselves had no `allowed_workspace`
+        parameter, so the boundary existed only at this one call site. The
+        tools now enforce the same roots themselves, and the roots are
+        overwritten here — never taken from the model — so a model-supplied
+        `allowed_workspace` cannot widen its own boundary. Both roots are
+        injected because the guard legitimately allows reads from the
+        original codebase as well as the sprint workspace.
+        """
+        if tool_name in READ_TOOLS:
+            tool_args["allowed_workspace"] = (sprint_workspace, codebase_path)
+
+    @staticmethod
     def _resolve_tool_paths(tool_args: dict, sprint_workspace: str, codebase_path: str = "") -> None:
         """Point every path argument at the sprint workspace.
 
@@ -305,10 +457,14 @@ class GeneratorAgent(BaseAgent):
         if remapped is not None:
             tool_args["path"] = remapped
 
+    async def _execute_tool_raw(self, tool_name: str, tool_args: dict):
+        """Execute a tool and return its raw result (no stringification)."""
+        return await registry.execute(tool_name, **tool_args)
+
     async def _execute_tool(self, tool_name: str, tool_args: dict) -> str:
         """Execute a tool and return the result string."""
         try:
-            result = await registry.execute(tool_name, **tool_args)
+            result = await self._execute_tool_raw(tool_name, tool_args)
             return str(result)[:self.MAX_RESULT_CHARS]
         except Exception as e:
             return f"Error: {e}"

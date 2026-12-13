@@ -16,7 +16,9 @@ class ProgressiveDisclosure:
 
     def summarize_codebase(self) -> str:
         """Return a high-level summary: directory tree + entry points."""
-        tree = list_directory(str(self.repo_path), max_depth=2)
+        tree = list_directory(
+            str(self.repo_path), max_depth=2, allowed_workspace=str(self.repo_path)
+        )
 
         # Identify entry point files
         entry_points = []
@@ -37,7 +39,10 @@ class ProgressiveDisclosure:
         p = self.repo_path / filename
         if not p.exists():
             return f"File not found: {filename}"
-        return read_file(str(p))
+        try:
+            return read_file(str(p), allowed_workspace=str(self.repo_path))
+        except PermissionError:
+            return f"Access denied: {filename}"
 
     @staticmethod
     def get_rubric_summary() -> dict:

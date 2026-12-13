@@ -15,7 +15,10 @@ What is checked
 2. No module the table lists as "not enabled" is **reachable from
    ``src/main.py``** by imports.  This is the one that would have caught the
    persistence drift: once ``graph.py`` imported the storage layer, the row was
-   a lie.
+   a lie. A package path (``src/retrieval/``) counts as reachable when any of
+   its *submodules* is reachable — checking only the package name itself let
+   the RAG row survive after ``graph.py`` started importing retrieval
+   submodules, because the empty ``__init__`` module name is never queued.
 3. Where a row claims a method ``raise NotImplementedError``, the module really
    does.
 4. Paths referenced in the docs point at files that exist — so deleting a
@@ -149,9 +152,23 @@ def _reachable_from_main() -> set[str]:
 
 
 def test_the_table_is_actually_parseable():
-    """A guard that silently parses zero rows guards nothing."""
-    rows = _not_enabled_rows()
-    assert len(rows) >= 3, f"expected several rows, parsed {rows}"
+    """A guard that silently parses zero rows guards nothing.
+
+    Rows leave the table as capabilities get wired into the main chain
+    (RAG on 2026-11-16, calibration and RAGAS on 2026-12-12), and a row
+    count threshold that cannot shrink would pressure keeping a false
+    row — exactly the drift this guard exists to catch. So instead of a
+    count, pin the *structure*: the section and table header must be
+    present for the row parser to be meaningful at all. An empty table
+    with its header intact is a parsed table; a missing header is a
+    guard that has stopped guarding anything.
+    """
+    text = _read("README.md")
+    assert "## 已就绪但未启用" in text
+    section = text.split("## 已就绪但未启用", 1)[1].split("\n---", 1)[0]
+    assert "| 能力 | 落点 | 状态 |" in section
+    # Returns a list (possibly empty now); the checks below iterate it.
+    assert isinstance(_not_enabled_rows(), list)
 
 
 def test_every_referenced_path_exists():
@@ -175,8 +192,17 @@ def test_nothing_listed_as_not_enabled_is_reachable_from_main():
     for capability, location, _status in _not_enabled_rows():
         for token in _paths_in(location):
             module = _module_name(token)
-            if module and module in reachable:
-                offenders.append(f"{capability} -> {token} ({module} is reachable from src.main)")
+            if not module:
+                continue
+            # A package is reachable when any submodule is: imports name the
+            # submodule (`src.retrieval.context`), never the empty package
+            # `__init__`, so an exact-name check sails past a wired-in package.
+            hit = next(
+                (name for name in reachable if name == module or name.startswith(module + ".")),
+                None,
+            )
+            if hit:
+                offenders.append(f"{capability} -> {token} ({hit} is reachable from src.main)")
 
     assert offenders == [], (
         "these are listed as 'not enabled' but are imported by the main chain — "

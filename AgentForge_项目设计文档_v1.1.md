@@ -610,10 +610,16 @@ CREATE INDEX ON best_practice_embeddings USING ivfflat (embedding vector_cosine_
 
 | Key 模式 | 用途 | TTL |
 |----------|------|-----|
-| `task:{id}:state` | 任务实时状态（LangGraph checkpoint） | 24h |
-| `task:{id}:context` | Agent 上下文缓存 | 1h |
-| `session:{id}:history` | 短期会话记忆 | 2h |
-| `retrieval:cache:{hash}` | 检索结果缓存 | 30min |
+| `agentforge:v1:task:{id}:state` | 任务实时状态（LangGraph checkpoint） | 24h |
+| `agentforge:v1:task:{id}:context` | Agent 上下文缓存（预留，尚无调用方） | 1h |
+| `agentforge:v1:session:{id}:history` | 短期会话记忆（预留，尚无调用方） | 2h |
+| `agentforge:v1:retrieval:cache:{sha256}` | 检索结果缓存（哈希覆盖 query+top_k+project_path） | 30min |
+
+实现注记（`src/storage/cache.py`，2026-12-12 落地）：所有 key 带 `agentforge:v{N}:`
+命名空间与版本前缀，值结构不兼容变更时递增版本、旧 key 靠 TTL 自然过期；
+所有写入强制正数 TTL；Redis 不可用或值损坏时缓存层内部降级为未命中（缓存
+只是优化层，权威状态在 SQLite/PostgreSQL），调用方不再各自 try/except；
+Compose 侧用 `allkeys-lru` + 内存上限作淘汰策略。
 
 ---
 

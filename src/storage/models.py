@@ -157,11 +157,14 @@ class Trace(SQLModel, table=True):
 class AgentEvalScore(SQLModel, table=True):
     """``agent_eval_scores`` — RAGAS-style metrics plus custom agent metrics.
 
-    The first four columns are standard RAGAS metrics; the last four are
-    project-specific (named in RAGAS style, but not metrics the ragas library
-    provides).  Every column is nullable — the rows are written incrementally as
-    metrics become available, and a missing metric must be distinguishable from
-    a zero score.
+    The first four columns carry deterministic lexical approximations of
+    the standard RAGAS metrics, computed by
+    ``src.harness.evaluation.ragas.RAGASEvaluator`` (token-overlap based,
+    reproducible — not the ragas library's LLM-judged scores). The last
+    four are project-specific (named in RAGAS style, but not metrics the
+    ragas library provides). Every column is nullable — the rows are
+    written incrementally as metrics become available, and a missing
+    metric must be distinguishable from a zero score.
     """
 
     __tablename__ = "agent_eval_scores"

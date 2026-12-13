@@ -56,11 +56,14 @@ AgentForge 实现了 **Planner-Generator-Evaluator (PGE)** 多 Agent 架构。�
         └──────────────────────────────────────────────────────────┘
 ```
 
-> **图上两处需说明**（2026-10-04 审计后订正）：
-> - Generator 一侧**不再标"RAG 检索"**。`src/retrieval/` 管线代码完整，但 v1 主链路的
->   Generator 工具清单里没有 `retrieval_search`，实际从不触发 —— 详见下方「已就绪但未启用」。
-> - 基础设施里的 **PostgreSQL 当前是空壳**：没有任何 SQLModel 表模型，
->   `init_db()` 实际建 0 张表，任务状态只活在内存里。这不是"用了一点"，是"完全没用上"。
+> **图上两处需说明**（2026-10-04 审计后订正，2026-12-12 复核更新）：
+> - RAG 检索已进入主链路：`graph.py` 导入 `retrieval_ops` 后，
+>   `retrieval_search` 出现在 Generator 的工具清单中；检索索引不可用时
+>   preflight 降级继续并在结果里记录 `retrieval_unavailable`，不中断任务。
+>   图中不单列这一侧的标注，是因为它只是工具之一，不是独立流程层。
+> - PostgreSQL 持久化已补齐 6 张表模型与仓储层，但它是**旁路门面**：
+>   任务/执行轨迹写入失败只记日志、不拖垮任务，任务主记录仍是 SQLite
+>   单写进程。图中的 PostgreSQL + pgvector 主要服务于向量检索与旁路留痕。
 
 ---
 
@@ -388,36 +391,36 @@ python -m pytest -q  →  45 passed   (基线 15，新增 30 个测试)
 
 ## 可观测性
 
-> **诚实声明（2026-10-04）**：本节此前把"执行轨迹记录 + 按步骤查询的调试回放能力"
-> 写成了已具备的能力，但回放其实是 stub（`replay()` 直接抛 `NotImplementedError`），
-> trace 也从未结构化落盘。下面是订正后的分档说明。
+> **诚实声明（2026-10-04 首发，2026-12-12 复核更新）**：本节的上一版把
+> "结构化 trace 落盘 / 按 trace 重放 / 三个查询端点"写作已具备的能力，
+> 实际当时均未落地。下面是复核代码后的分档说明；与代码的对应由
+> `tests/unit/test_docs_consistency.py` 守护，含包级子模块可达性检查。
 
 **已落地：**
 
 - **每个 Sprint 的 Token 用量** — 内置成本意识（基于 DeepSeek 定价的 CNY 估算），按 Planner / Generator / Evaluator 分角色拆分
 - **验收标准通过率** — 衡量约束系统有效性
 - **工具调用记录** — Generator 的工具调用以 raw dict 形式记在 state 里，供调试查看
+- **结构化 trace 落盘（旁路）** — 设计文档第 6 节的 6 张 PostgreSQL 表模型与仓储层已补齐（`src/storage/models.py` 等），PGE 主链路经旁路门面写入任务/执行轨迹；DB 故障只记日志，不拖垮任务，任务主记录仍是 SQLite 单写进程
+- **查询与重放端点** — `GET /tasks/{id}/trace`、`GET /tasks/{id}/eval`、`POST /tasks/{id}/replay` 均已实现；replay 是"只读工具按记录参数重跑 + 结构对比"，不是把 LLM 重新跑一遍（设计即如此，见 `src/harness/observability/replay.py`）
+- **重复检测的强制力** — 相同动作哈希 ≥3 次不只返回文本：Generator 收到带明确出路的 `BLOCKED` 消息，连续卡死则早停并触发 replan（缺陷 2/14 已修）
 
-**未落地（推进计划见 [`docs/gap-closure-plan-2026-10-04.md`](docs/gap-closure-plan-2026-10-04.md)）：**
+**未落地：**
 
-- **结构化 trace 落盘** — 设计文档第 6 节承诺的 6 张 PostgreSQL 表均不存在，`init_db()` 实际建 0 张表（缺陷 9）
-- **按 `trace_id` 重放执行** — `ReplayEngine.replay()` 是 stub（缺陷 5）
-- **`GET /tasks/{id}/trace`、`/eval`、`/replay` 三个端点** — 均未实现
-- **重试模式触发后的强制力** — 相同动作哈希 ≥3 次能检测到，但只返回 `BLOCKED` 文本，没有机制强制换策略（缺陷 2）
+- **Redis 缓存** — key 设计已落地（`agentforge:v1:` 命名空间+版本、任务状态 24h / 检索结果 30min 的 TTL、全部 key 强制带 TTL、Compose 侧 `allkeys-lru` 淘汰、Redis 不可用时缓存层内部降级为未命中）；任务 context / session history 两个预留模式尚无调用方，见 `src/storage/cache.py` 模块文档
+- **RAGAS 检索忠实度** — 已实现为确定性词元指标（RAGAS 风格近似，非 ragas 库 LLM 指标）：Generator 检索内容经持久化旁路计算后写入 `agent_eval_scores` 行；LLM-as-judge 校准已接入但默认关闭（配置 `CALIBRATION_SAMPLES_PATH` 才运行，见 `src/config.py`）
 
 ---
 
 ## 已就绪但未启用
 
-以下能力**代码已完整实现**，但在 v1 主链路中**没有被调用**。之所以单独列出，是因为
-portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —— 这些不是半成品，
-是刻意留在 v1 范围之外的东西。
+历史上本表列出「代码已完整实现、但不在 v1 主链路中被调用」的能力——
+「说清楚我没做」比「看起来做了」更安全。截至 2026-12-12，表中的能力
+已全部接入主链路（见下方移出记录），故当前表为空；守护测试会阻止把
+已接入的能力重新写进来，也会阻止把未接入的模块误标为已接入。
 
 | 能力 | 落点 | 状态 |
 |---|---|---|
-| RAG 检索管线 | `src/retrieval/`（AST 切分 + 嵌入 + pgvector + 检索） | 代码完整，但 `retrieval_search` 不在 Generator 的工具清单里，从不触发 |
-| 检索忠实度 Sensor（RAGAS） | `harness/evaluation/ragas.py` | 4 个方法全部 `raise NotImplementedError` |
-| LLM-as-judge 校准 | `harness/evaluation/calibration.py` | 框架完整，零引用，从未接入任何流程 |
 
 > **这张表有可执行守护**：`tests/unit/test_docs_consistency.py` 检查
 > ① 引用的路径真实存在；② 列出的模块**不可**从 `src/main.py` 到达 ——
@@ -426,8 +429,16 @@ portfolio 项目里「说清楚我没做」比「看起来做了」更安全 —
 >
 > 已经移出本表的（现已接入主链路）：
 > **PostgreSQL 持久化**（批次 2）、**执行重放**（批次 3.3/3.4，`POST /{id}/replay`）、
-> **Rule of Two 校验**（批次 4.5，`ToolRegistry.register()` 现在会拒绝违规工具）。
-> Redis 缓存（`src/storage/cache.py`）仍在范围内但尚无 key 设计落地。
+> **Rule of Two 校验**（批次 4.5，`ToolRegistry.register()` 现在会拒绝违规工具）、
+> **RAG 检索管线**（`graph.py` 导入 `retrieval_ops` 后 `retrieval_search` 进入
+> Generator 工具清单；检索不可用时 preflight 降级并记录 `retrieval_unavailable`）、
+> **LLM-as-judge 校准**（`CalibrationSuite` JSONL 加载 + `EvaluatorAgent.score_diff`
+> 适配，默认关闭：配置 `CALIBRATION_SAMPLES_PATH` 后每次评估额外重评分样本并把
+> 漂移报告写进 state，只报告不驱动路由；见 `tests/unit/test_calibration.py`）、
+> **RAGAS 风格检索指标**（确定性词元重叠实现，见 `src/harness/evaluation/ragas.py`；
+> Generator 把检索内容存入 harness 自有状态 `retrieval_contexts`，持久化旁路在
+> 每次评估后计算并写入 `agent_eval_scores`；Evaluator 不接触这些内容）。
+> Redis 缓存的 key 设计已落地（命名空间+版本、TTL 强制、失效降级都在 `src/storage/cache.py` 内）；设计文档 12.3 的 `task:{id}:context` 与 `session:{id}:history` 是预留模式，尚无调用方。
 
 设计文档第 10 节已明确把 Auto-compaction、Context Anxiety、Sub-agent Isolation、
 多语言多框架支持、Session Orchestrator 移出范围 —— **实现了也验证不了，属于过早泛化的反面案例**，
