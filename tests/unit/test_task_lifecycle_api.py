@@ -21,9 +21,14 @@ from fastapi.testclient import TestClient
 
 from src import cli
 from src.api.routes import tasks as tasks_route
-from src.api.task_manager import TaskStatus, task_manager
+from src.api.task_manager import TaskNotDeletableError, TaskStatus, task_manager
 from src.api.task_store import SqliteTaskStore
-from src.intake_lifecycle import _remove_token, materialize_origin_snapshot, save_origin_snapshot
+from src.intake_lifecycle import (
+    _remove_token,
+    delete_task_artifacts,
+    materialize_origin_snapshot,
+    save_origin_snapshot,
+)
 from src.main import app
 
 _API_KEY = "test-api-key"
@@ -295,6 +300,132 @@ def test_http_retry_rejects_non_retryable_and_missing_codebase(
 
 
 # ---------------------------------------------------------------------------
+# Delete (M18): terminal-only, artifacts + row, side-channel records
+# ---------------------------------------------------------------------------
+
+
+def test_delete_task_manager_requires_terminal_and_removes_row():
+    pending = _task("pending")
+    with pytest.raises(TaskNotDeletableError):
+        task_manager.delete_task(pending)
+    assert task_manager.get_task(pending).status == TaskStatus.PENDING
+
+    running = _task("running")
+    task_manager.update_status(running, TaskStatus.RUNNING)
+    with pytest.raises(TaskNotDeletableError):
+        task_manager.delete_task(running)
+    assert task_manager.get_task(running).status == TaskStatus.RUNNING
+
+    cancelled = _task("cancelled")
+    task_manager.set_cancelled(cancelled)
+    assert task_manager.delete_task(cancelled) is True
+    assert task_manager.get_task(cancelled) is None
+    assert task_manager.delete_task(cancelled) is False
+
+    done = _task("done")
+    task_manager.set_result(done, {"final_verdict": "PASS"})
+    assert task_manager.delete_task(done) is True
+    assert task_manager.get_task(done) is None
+
+
+def test_delete_task_artifacts_removes_only_this_tasks_files(tmp_path: Path):
+    database = str(tmp_path / "tasks.sqlite")
+    results = tmp_path / "results"
+    results.mkdir()
+    task_id = uuid.uuid4()
+    other_id = uuid.uuid4()
+    for name in (f"{task_id}.bundle", f"{task_id}.origin.bundle", f"{other_id}.bundle"):
+        (results / name).write_bytes(b"bundle")
+    token = _git_repo(tmp_path / ".agentforge" / "intake" / ("ab" * 16), {"src/keep.py": "x = 1\n"})
+    sibling = tmp_path / ".agentforge" / "intake" / ("cd" * 16)
+    sibling.mkdir()
+    (sibling / "keep.txt").write_text("keep", encoding="utf-8")
+    try:
+        delete_task_artifacts(str(task_id), str(token), database_path=database, root=tmp_path)
+        assert not (results / f"{task_id}.bundle").exists()
+        assert not (results / f"{task_id}.origin.bundle").exists()
+        assert (results / f"{other_id}.bundle").exists()
+        assert not Path(token).exists()
+        assert (sibling / "keep.txt").exists()
+    finally:
+        if Path(token).exists():
+            _remove_token(Path(token))
+
+
+def test_delete_task_artifacts_refuses_a_symlinked_results_dir(tmp_path: Path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    task_id = uuid.uuid4()
+    kept = elsewhere / f"{task_id}.bundle"
+    kept.write_bytes(b"bundle")
+    try:
+        (tmp_path / "results").symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot create symlinks on this platform")
+    with pytest.raises(OSError):
+        delete_task_artifacts(str(task_id), str(tmp_path / "repo"), database_path=str(tmp_path / "t.sqlite"))
+    assert kept.exists()
+
+
+def test_http_delete_terminal_task_then_404_and_pending_409(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("src.config.settings.ENABLE_PERSISTENCE", False)
+    pending = _task("pending")
+    refused = client.delete(f"/api/v1/tasks/{pending}")
+    assert refused.status_code == 409
+    assert task_manager.get_task(pending) is not None
+
+    task_manager.set_error(pending, "boom", code="task_failed")
+    deleted = client.delete(f"/api/v1/tasks/{pending}")
+    assert deleted.status_code == 204
+    assert deleted.content == b""
+    assert client.get(f"/api/v1/tasks/{pending}").status_code == 404
+    assert client.delete(f"/api/v1/tasks/{pending}").status_code == 404
+
+    cancelled = _task("cancelled")
+    task_manager.set_cancelled(cancelled)
+    assert client.delete(f"/api/v1/tasks/{cancelled}").status_code == 204
+    assert client.delete(f"/api/v1/tasks/{uuid.uuid4()}").status_code == 404
+
+
+def test_http_delete_running_task_is_refused_and_kept(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("src.config.settings.ENABLE_PERSISTENCE", False)
+    running = _task("running")
+    task_manager.update_status(running, TaskStatus.RUNNING)
+    assert client.delete(f"/api/v1/tasks/{running}").status_code == 409
+    kept = task_manager.get_task(running)
+    assert kept is not None and kept.status == TaskStatus.RUNNING
+
+
+def test_http_delete_requires_the_api_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("src.config.settings.API_KEY", _API_KEY)
+    assert TestClient(app).delete(f"/api/v1/tasks/{uuid.uuid4()}").status_code == 401
+
+
+def test_http_delete_removes_bundles_beside_the_bound_database(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setattr("src.config.settings.ENABLE_PERSISTENCE", False)
+    task_manager.bind(str(tmp_path / "tasks.sqlite"))
+    task_id = _task("with bundles")
+    task_manager.set_result(task_id, {"final_verdict": "PASS"})
+    results = tmp_path / "results"
+    results.mkdir()
+    other = uuid.uuid4()
+    for name in (f"{task_id}.bundle", f"{task_id}.origin.bundle", f"{other}.bundle"):
+        (results / name).write_bytes(b"bundle")
+
+    assert client.delete(f"/api/v1/tasks/{task_id}").status_code == 204
+    assert not (results / f"{task_id}.bundle").exists()
+    assert not (results / f"{task_id}.origin.bundle").exists()
+    assert (results / f"{other}.bundle").exists()
+    assert task_manager.get_task(task_id) is None
+
+
+# ---------------------------------------------------------------------------
 # Origin snapshot (M17): rebuild a settled intake for retry
 # ---------------------------------------------------------------------------
 
@@ -521,6 +652,24 @@ def test_cli_cancel_task_reports_cancelled(monkeypatch, capsys):
     shown = json.loads(capsys.readouterr().out)
     assert shown["status"] == "cancelled"
     assert shown["error_code"] == "task_cancelled"
+
+
+def test_cli_delete_task_reports_deleted_and_exits_zero(monkeypatch, capsys):
+    task_id = "33333333-3333-3333-3333-333333333333"
+
+    def fake_open(request, timeout=60):
+        del timeout
+        assert request.get_method() == "DELETE"
+        assert request.full_url.endswith(f"/tasks/{task_id}")
+        return _Response(204, b"")
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", fake_open)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--delete-task", task_id, "--api-key", "k"])
+    assert exc.value.code == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["status"] == "deleted"
+    assert shown["task_id"] == task_id
 
 
 def test_cli_unauthorized_list_is_a_failed_summary(monkeypatch, capsys):

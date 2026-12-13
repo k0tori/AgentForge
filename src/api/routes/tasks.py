@@ -24,7 +24,15 @@ from src.api.schemas.task import (
     TaskStatusResponse,
     TaskTraceResponse,
 )
-from src.api.task_manager import IdempotencyConflictError, TaskEvent, TaskStatus, WorkerBusyError, task_manager
+from src.api.task_manager import (
+    IdempotencyConflictError,
+    TaskDeletionError,
+    TaskEvent,
+    TaskNotDeletableError,
+    TaskStatus,
+    WorkerBusyError,
+    task_manager,
+)
 from src.config import settings
 from src.harness.deadline import DeadlineExceededError
 from src.harness.observability.replay import DEFAULT_MAX_CALLS, ReplayEngine
@@ -484,6 +492,66 @@ async def retry_task(task_id: uuid.UUID) -> TaskCreateResponse:
         status=new_task.status.value,
         sse_url=f"/api/v1/tasks/{new_task.task_id}/stream",
     )
+
+
+@router.delete("/{task_id}", status_code=204)
+async def delete_task(
+    task_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+) -> Response:
+    """Delete one terminal task and everything stored under it.
+
+    Semantics, in order: unknown id 404; a pending/running task 409
+    (cancel it first — no worker is ever deleted out from under its
+    files); a non-owner process 503 before anything is touched. When
+    persistence is enabled the side-channel records (trace, evaluations,
+    sprints, contracts, scores) are deleted in one transaction first —
+    if that fails the answer is 503 and the task is kept intact. Then
+    the local artifacts (result + origin bundles beside the task
+    database, and this task's own intake copy if one survived) and
+    finally the SQLite task row. A failure in that local phase answers
+    500 with the row kept, so the delete can be retried.
+    """
+    task = task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.status not in _TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=f"task is {task.status.value}; only terminal tasks can be deleted",
+        )
+    try:
+        task_manager.require_owner()
+    except WorkerBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+    if persistence.enabled:
+        try:
+            await repo.delete_task_records(session, task_id)
+            await session.commit()
+        except Exception:
+            try:
+                await session.rollback()
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=503, detail="Persistence layer unavailable; task was kept"
+            ) from None
+
+    try:
+        deleted = task_manager.delete_task(task_id)
+    except WorkerBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except TaskNotDeletableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except TaskDeletionError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="task artifacts could not be removed; task was kept",
+        ) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return Response(status_code=204)
 
 
 @router.get("/{task_id}/bundle")

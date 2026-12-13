@@ -185,6 +185,13 @@ class SqliteTaskStore:
             row = self._conn.execute(f"SELECT COUNT(*) FROM tasks {where}", params).fetchone()
         return int(row[0]) if row else 0
 
+    def delete(self, task_id: str) -> bool:
+        """Remove one task row. True when a row was actually removed."""
+        with self._lock:
+            cursor = self._conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+            self._conn.commit()
+            return cursor.rowcount == 1
+
     def try_claim(self, task_id: str) -> bool:
         """Move pending -> running once. A second caller in this process gets False."""
         with self._lock:

@@ -293,6 +293,33 @@ async def test_save_and_get_latest_trace(session: AsyncSession):
     assert len(latest.trace_data["timeline"]) == 2
 
 
+async def test_delete_task_records_removes_every_child_and_is_idempotent(session: AsyncSession):
+    task_id = uuid.uuid4()
+    await repo.create_task(session, task_id=task_id, user_intent="x")
+    sprint = await repo.save_sprint(session, task_id=task_id, sprint_number=1, goal="g")
+    await repo.save_contract(session, sprint_id=sprint.id, description="c")
+    await repo.save_evaluation(session, task_id=task_id, verdict="PASS", sprint_id=sprint.id)
+    await repo.save_trace(session, task_id=task_id, trace_data={"summary": {}}, total_tokens=1)
+    await repo.save_agent_eval_scores(session, task_id=task_id, faithfulness=0.5)
+    other_id = uuid.uuid4()
+    await repo.create_task(session, task_id=other_id, user_intent="keep")
+    await session.commit()
+
+    assert await repo.delete_task_records(session, task_id) is True
+    await session.commit()
+
+    assert await repo.get_task(session, task_id) is None
+    assert await repo.list_sprints(session, task_id) == []
+    assert await repo.list_contracts(session, sprint.id) == []
+    assert await repo.list_evaluations(session, task_id) == []
+    assert await repo.get_latest_trace(session, task_id) is None
+    assert await repo.list_agent_eval_scores(session, task_id) == []
+    # Other tasks are untouched, and deleting again is a clean no-op.
+    assert await repo.get_task(session, other_id) is not None
+    assert await repo.delete_task_records(session, task_id) is False
+    await session.commit()
+
+
 async def test_get_latest_trace_returns_none_when_absent(session: AsyncSession):
     assert await repo.get_latest_trace(session, uuid.uuid4()) is None
 

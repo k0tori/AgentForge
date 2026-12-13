@@ -283,6 +283,11 @@ curl -X POST http://localhost:8000/api/v1/tasks/{task_id}/cancel \
 curl -X POST http://localhost:8000/api/v1/tasks/{task_id}/retry \
   -H "X-API-Key: agentforge-local-dev-key"
 
+# 删除终态任务（行、结果/origin bundle、残留 intake 与侧通道记录一起删；
+# pending/running 返回 409，先取消；删除不可逆）
+curl -X DELETE http://localhost:8000/api/v1/tasks/{task_id} \
+  -H "X-API-Key: agentforge-local-dev-key"
+
 # SSE 流式监听
 curl http://localhost:8000/api/v1/tasks/{task_id}/stream \
   -H "X-API-Key: agentforge-local-dev-key"

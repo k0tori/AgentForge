@@ -191,6 +191,20 @@ M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.age
 
 未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、跨进程取消活进程任务、删除任务、快照保留期/配额清理（当前与结果 bundle 一样随任务库长期保留，体积受上传上限约束）。
 
+## M18
+
+`DELETE /api/v1/tasks/<id>` 删除一个任务及其全部留存物，语义按顺序分层：
+
+- 不存在的 id 返回 404；`pending`/`running` 返回 409，拒绝理由是状态本身——先 `--cancel-task` 进入终态再删，不允许把正在跑的 worker 底下的文件抽走。重复删除第二次是 404（第一次 204）。
+- 非 owner 进程在动任何东西之前就返回 503，只读进程删不了任务。
+- 启用了 persistence 时，先在一个事务里删 Postgres 侧通道记录（contracts/evaluations/traces/scores 按子先父后、再 sprints、最后 task 行）；这一步失败返回 503，任务原样保留。没启用 persistence 就跳过这步——记录层本就没写过。
+- 然后删本地留存物：任务库旁的 `<id>.bundle` 与 `<id>.origin.bundle`、以及这个任务自己那份还残留的 intake（正常终态结算已经删了它，这步是给结算失败留副本兜底的）。results 目录是符号链接时整单拒绝，不穿过链接删文件；符号链接的 bundle 文件只删链接本身。别的任务的 bundle 与 intake 不碰。
+- 最后删 SQLite 任务行并清进程内缓存。本地留存删失败返回 500 且任务行保留，可直接重试删除（Postgres 侧此时已删干净，重试是幂等 no-op 后继续本地步骤）。
+
+删除不可逆：completed 任务删掉后 results bundle 也没了，`--import-task` 与 `GET /bundle` 都不再可用——这正是删除的含义，但它只由显式 DELETE 触发，不自动发生在任何任务终态上。CLI 对应 `--delete-task <id>`，成功打印 `status=deleted` 并以 0 退出；任务不在终态时 API 的 409 原样透传为非 0 退出。鉴权与其它受保护路由一致，空/错密钥 401。
+
+未做：多 worker、UI、生产发布、自动 merge、默认 push、force-push、把结果 checkout 到工作树、把钉改成 registry digest、向外部仓库推镜像、容器逃逸证明、跨进程取消活进程任务、批量删除、快照保留期/配额清理。
+
 ## 已知风险
 
 - 任务库同一时间只有一个写进程。这是故意的限制，不是多 worker 执行。
@@ -202,3 +216,4 @@ M16 的重试留下一个洞：CLI 上传型任务的 codebase 在 API 的 `.age
 - 没有配置 `DEEPSEEK_API_KEY` 时真实模型 smoke 不会跑，job 报 "not run" 而不是通过。缺密钥时任务失败，不向用户要密钥，也不发起模型请求。
 - 重试时原 `codebase_path` 已不存在的任务靠创建期的 origin 快照重建（M17）；没有快照（非 intake 路径已删、创建期快照失败、快照损坏）时仍 409，不假装能重建。每份 origin bundle 与结果 bundle 一样长期留在任务库旁，直到整库清理，体积受上传上限（压缩 8 MiB / 展开 32 MiB）约束；取消也只对任务库 owner 进程有效，非 owner 进程返回 503。
 - Windows 无 symlink 权限（WinError 1314）时相关安全用例在本地机 skip，Linux CI 照常执行；这不改变产品代码对 symlink 的拒绝逻辑。
+- 删除任务跨 Postgres、本地文件、SQLite 三处不是一个原子事务：顺序是 Postgres 先删、本地留存次之、任务行最后。本地步骤失败时任务行还在、可重试删除，但此后 trace 端点会 404（记录已删）而任务本身还在，直到重试删完。

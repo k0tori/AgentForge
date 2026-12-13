@@ -59,6 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=50, help="Page size for --list-tasks (1-200).")
     parser.add_argument("--offset", type=int, default=0, help="Page offset for --list-tasks.")
     parser.add_argument("--cancel-task", default="", help="Cancel this task id and exit.")
+    parser.add_argument("--delete-task", default="", help="Delete one terminal task id and exit.")
     parser.add_argument(
         "--retry-task", default="",
         help="Retry a failed/interrupted/cancelled task as a new task and wait for it.",
@@ -71,7 +72,7 @@ def main(argv: list[str] | None = None) -> None:
         summary = execute(argv)
     except CliError as exc:
         summary = exc.summary
-    failed = summary.get("status") not in ("completed", "listed")
+    failed = summary.get("status") not in ("completed", "listed", "deleted")
     sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     raise SystemExit(1 if failed else 0)
 
@@ -84,6 +85,8 @@ def execute(argv: list[str] | None = None) -> dict:
         return _list_tasks(args, key, base)
     if args.cancel_task.strip():
         return _cancel_task(args, key, base)
+    if args.delete_task.strip():
+        return _delete_task(args, key, base)
     if args.retry_task.strip():
         return _retry_task(args, key, base)
     if args.import_task.strip():
@@ -169,6 +172,23 @@ def _cancel_task(args: argparse.Namespace, key: str, base: str) -> dict:
     task_id = args.cancel_task.strip()
     body = _request("POST", f"{base}/api/v1/tasks/{task_id}/cancel", key, b"", "application/json")
     return _summary(body)
+
+
+def _delete_task(args: argparse.Namespace, key: str, base: str) -> dict:
+    task_id = args.delete_task.strip()
+    _request("DELETE", f"{base}/api/v1/tasks/{task_id}", key, None, None)
+    return {
+        "task_id": task_id,
+        "status": "deleted",
+        "final_verdict": None,
+        "error_code": None,
+        "error": None,
+        "degradations": [],
+        "result_branch": None,
+        "code_diff": "",
+        "demo_completed": False,
+        "acceptance": None,
+    }
 
 
 def _retry_task(args: argparse.Namespace, key: str, base: str) -> dict:

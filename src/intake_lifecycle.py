@@ -285,6 +285,33 @@ def materialize_origin_snapshot(
     return token.resolve()
 
 
+def delete_task_artifacts(
+    task_id: str,
+    codebase_path: str,
+    *,
+    database_path: str | None = None,
+    root: Path | None = None,
+) -> None:
+    """Remove a deleted task's local files: both bundles and its intake.
+
+    Order matters to the caller (task row goes last): raising here leaves
+    the row in place so the deletion can be retried. A symlinked results
+    directory aborts the whole deletion — following it would remove files
+    from wherever it points. A symlinked bundle *file* is unlinked itself,
+    never followed. Only this task's own intake token is removed.
+    """
+    if not _TASK_ID.fullmatch(task_id):
+        raise OSError(f"refusing to delete artifacts for malformed task id {task_id!r}")
+    results = _results_dir(database_path)
+    if results is None:
+        raise OSError("results directory is not available; refusing to delete a task")
+    for suffix in (".bundle", ".origin.bundle"):
+        (results / f"{task_id}{suffix}").unlink(missing_ok=True)
+    token = locate_intake_token(codebase_path, root=root)
+    if token is not None:
+        _remove_token(token)
+
+
 def _origin_bundle_path(task_id: str, database_path: str | None) -> Path | None:
     if not _TASK_ID.fullmatch(task_id):
         return None

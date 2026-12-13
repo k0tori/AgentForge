@@ -23,6 +23,18 @@ class WorkerBusyError(RuntimeError):
     """Another live process already owns the task database."""
 
 
+class TaskNotDeletableError(RuntimeError):
+    """Only terminal tasks may be deleted; cancel a running task first."""
+
+    def __init__(self, status: str) -> None:
+        super().__init__(f"task is {status}; only terminal tasks can be deleted")
+        self.status = status
+
+
+class TaskDeletionError(RuntimeError):
+    """The task's local artifacts could not be removed; the row was kept."""
+
+
 class IdempotencyConflictError(RuntimeError):
     """The idempotency key exists and the request body does not match."""
 
@@ -165,6 +177,11 @@ class TaskManager:
     def _require_owner(self) -> None:
         if self._store is not None and not self._owner:
             raise WorkerBusyError("this process is not the task database owner")
+
+    def require_owner(self) -> None:
+        """Public owner check, for routes that must refuse before doing
+        any side-channel work (deletion) they cannot take back."""
+        self._require_owner()
 
     def _persist(self, task: TaskState) -> None:
         if self._store is not None:
@@ -314,6 +331,41 @@ class TaskManager:
             if status is None or task.status == status
         ]
         return items[offset : offset + limit], len(items)
+
+    def delete_task(self, task_id: uuid.UUID) -> bool:
+        """Delete one terminal task: its artifacts first, then its row.
+
+        Only terminal tasks may be deleted (``TaskNotDeletableError``
+        otherwise) — a pending/running task must be cancelled first, so
+        no worker can be mid-flight on the files being removed. Artifacts
+        (result + origin bundles beside the database, and this task's own
+        intake copy if settlement left one) go first: if that fails, the
+        row is kept and the delete can simply be retried. Returns False
+        when no such task exists.
+        """
+        from src.intake_lifecycle import delete_task_artifacts
+
+        self._require_owner()
+        task = self.get_task(task_id)
+        if task is None:
+            return False
+        if not _is_terminal(task.status):
+            raise TaskNotDeletableError(task.status.value)
+        try:
+            delete_task_artifacts(
+                str(task.task_id), task.codebase_path, database_path=self.database_path
+            )
+        except (OSError, ValueError) as exc:
+            raise TaskDeletionError(str(exc)) from exc
+        if self._store is not None and not self._store.delete(str(task_id)):
+            self._tasks.pop(task_id, None)
+            self._event_queues.pop(task_id, None)
+            self._started.discard(task_id)
+            return False
+        self._tasks.pop(task_id, None)
+        self._event_queues.pop(task_id, None)
+        self._started.discard(task_id)
+        return True
 
     def record_branch(self, task_id: uuid.UUID, branch: str) -> None:
         """Remember a branch that git already created while the task is still running.

@@ -136,6 +136,27 @@ async def get_task(session: AsyncSession, task_id: uuid.UUID) -> Task | None:
     return await session.get(Task, task_id)
 
 
+async def delete_task_records(session: AsyncSession, task_id: uuid.UUID) -> bool:
+    """Delete a task and every side-channel row that references it.
+
+    Children first (``contracts`` hang off ``sprints``; the rest carry the
+    task id directly), then the sprint rows, then the task row itself.
+    Returns True when a task row existed. Idempotent: deleting an absent
+    task deletes nothing and returns False. Flushes but does not commit —
+    the caller owns the transaction, so a failure mid-delete rolls the
+    whole thing back.
+    """
+    sprint_ids = [sprint.id for sprint in await list_sprints(session, task_id)]
+    for sprint_id in sprint_ids:
+        await session.execute(delete(Contract).where(col(Contract.sprint_id) == sprint_id))
+    for model in (Evaluation, AgentEvalScore, Trace):
+        await session.execute(delete(model).where(col(model.task_id) == task_id))
+    await session.execute(delete(Sprint).where(col(Sprint.task_id) == task_id))
+    result = await session.execute(delete(Task).where(col(Task.id) == task_id))
+    await session.flush()
+    return (result.rowcount or 0) == 1
+
+
 # ---------------------------------------------------------------------------
 # sprints
 # ---------------------------------------------------------------------------
