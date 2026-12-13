@@ -42,6 +42,13 @@ pytest tests/e2e -m real_model -v --timeout=600
 `status=failed`、`error_code=missing_model_config`、`final_verdict=FAIL`、
 `acceptance=failed`。这条路径由 `tests/integration/test_pge_failures.py` 覆盖。
 
+## 余额不足是独立错误码
+
+provider 返回 HTTP 402 时，任务是 `error_code=model_insufficient_balance`，不是
+`model_failed`。它不重试解决不了，也不该被读成"模型请求失败"——账户付不起，
+和凭据、网络、模型本身都无关。判定只看数字状态码（异常上或 `.response` 上），
+不读响应体，所以 `request_id` 和凭据都不会进日志或落库的错误字段。
+
 ## 已知限制
 
 - `final_verdict` 两个方向都不可单独采信（见 `AGENTS.md`）。smoke 跑通之后，结论仍然要来自

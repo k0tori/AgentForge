@@ -20,6 +20,8 @@ def classify_text(text: str) -> tuple[str, str]:
     """Map an already-caught message to a stable code and a safe sentence."""
     cleaned = sanitize(text)
     lowered = cleaned.lower()
+    if "insufficient balance" in lowered:
+        return "model_insufficient_balance", MESSAGES["model_insufficient_balance"]
     if "sandbox image" in lowered or "not present locally" in lowered or "unable to find image" in lowered:
         return "sandbox_image_missing", MESSAGES["sandbox_image_missing"]
     if "docker" in lowered or "sandbox" in lowered:

@@ -15,6 +15,10 @@ MESSAGES = {
         "DEEPSEEK_API_KEY is not set. The task was not sent to a model."
     ),
     "model_timeout": "The model request timed out. No partial result was accepted.",
+    "model_insufficient_balance": (
+        "The model account has insufficient balance. The request was rejected, "
+        "nothing was generated, and the task did not succeed."
+    ),
     "model_failed": "The model request failed. The task did not succeed.",
     "execution_timeout": "The task exceeded TIMEOUT_SECONDS and was stopped. It did not succeed.",
     "sandbox_unavailable": (

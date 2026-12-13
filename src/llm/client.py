@@ -13,6 +13,22 @@ from src.llm.redact import sanitize
 
 logger = logging.getLogger(__name__)
 
+#: HTTP status the provider uses for "the account cannot pay for this request".
+INSUFFICIENT_BALANCE_STATUS = 402
+
+
+def _http_status(exc: BaseException) -> int | None:
+    """Best-effort HTTP status of a provider error, without reading its body.
+
+    The body can echo the request; only the numeric status is used, so no
+    credential or prompt can reach a log line or a stored error.
+    """
+    for holder in (exc, getattr(exc, "response", None)):
+        status = getattr(holder, "status_code", None)
+        if isinstance(status, int):
+            return status
+    return None
+
 
 @dataclass
 class TokenUsage:
@@ -94,7 +110,12 @@ class LLMClient:
             raise ModelCallError("model_timeout", MESSAGES["model_timeout"]) from None
         except ModelCallError:
             raise
-        except Exception:
+        except Exception as exc:
+            if _http_status(exc) == INSUFFICIENT_BALANCE_STATUS:
+                raise ModelCallError(
+                    "model_insufficient_balance",
+                    MESSAGES["model_insufficient_balance"],
+                ) from None
             raise ModelCallError("model_failed", MESSAGES["model_failed"]) from None
 
         # Track token usage
