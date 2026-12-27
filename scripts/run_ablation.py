@@ -27,8 +27,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
+import re
+import shutil
 import sys
 import tempfile
 import time
@@ -39,8 +42,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from src.codebase_archive import MAX_GZIP  # noqa: E402
 from src.config import has_model_credential, settings  # noqa: E402
-from src.harness.ablation.archive import save_snapshot  # noqa: E402
+from src.harness.ablation.archive import save_snapshot, unpack_snapshot  # noqa: E402
 from src.harness.ablation.fixture import checkout_result, copy_fixture  # noqa: E402
 from src.harness.ablation.measure import measure_baseline, measure_codebase, measure_tag_api  # noqa: E402
 from src.harness.ablation.measure import task_satisfied as _satisfied  # noqa: E402
@@ -207,6 +211,16 @@ def _aggregate(runs: list[dict]) -> dict:
 
 
 def _markdown(payload: dict) -> str:
+    if payload["meta"].get("check_only"):
+        controls = payload["controls"]
+        return (
+            "# Note 与 Tag 实验预检\n\n"
+            "本次没有发起模型请求。\n\n"
+            f"- 基线测试通过 {payload['baseline']['suite']['passed']} 项\n"
+            f"- 未实现 Tag 的基线通过 {controls['before']['passed']}/2 项接口检查\n"
+            f"- 自带 Tag 的示例通过 {controls['after']['passed']}/2 项接口检查\n"
+            f"- 预检结果为{'通过' if controls['ok'] else '未通过'}\n"
+        )
     lines = [
         "# C3 消融实验",
         "",
@@ -296,6 +310,21 @@ def _write_results(payload: dict, out: Path) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _restore_snapshot(report: Path, run: dict, scratch: Path) -> Path | None:
+    """Portable reports may reference only their own verified candidate files."""
+    if not run.get("archive") or settings.SANDBOX_MODE.strip().lower() != "docker":
+        return None
+    root = report.resolve().parent
+    path = root / run["archive"]
+    if path.is_symlink() or path.resolve().parent != root / "candidates" or path.suffix != ".zip" or not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        data = stream.read(MAX_GZIP + 1)
+    if len(data) > MAX_GZIP or hashlib.sha256(data).hexdigest() != run.get("sha256"):
+        return None
+    return unpack_snapshot(data, scratch)
+
+
 def _remeasure(previous: Path, out: Path) -> int:
     """Recompute the measures for runs that already happened.
 
@@ -310,14 +339,21 @@ def _remeasure(previous: Path, out: Path) -> int:
     for run in payload["runs"]:
         if run["measure"].get("measured") is False:
             continue
-        codebase = run.get("codebase")
-        if not codebase or not Path(codebase).is_dir():
-            missing.append(f"{run['profile']}#{run['run_index']} ({codebase})")
-            continue
-        measure = measure_codebase(codebase)
-        measure["measured"] = True
-        if payload["meta"].get("intent") == TAG_SCENARIO:
-            measure["tag_api"] = measure_tag_api(codebase)
+        with tempfile.TemporaryDirectory() as temporary:
+            codebase = run.get("codebase")
+            if not codebase or not Path(codebase).is_dir():
+                restored = _restore_snapshot(previous, run, Path(temporary))
+                if restored is None:
+                    missing.append(f"{run['profile']}#{run['run_index']} (missing or unverified)")
+                    continue
+                codebase = str(restored)
+                if out.resolve().parent != previous.resolve().parent:
+                    archive = previous.resolve().parent / run["archive"]
+                    run["archive"] = _copy_candidate(archive, out.parent, archive.name)
+            measure = measure_codebase(codebase)
+            measure["measured"] = True
+            if payload["meta"].get("intent") == TAG_SCENARIO:
+                measure["tag_api"] = measure_tag_api(codebase)
         measure["tests_added"] = measure["test_functions"] - baseline_tests
         run["measure"] = measure
         print(f"re-measured {run['profile']}#{run['run_index']}", flush=True)
@@ -332,6 +368,28 @@ def _remeasure(previous: Path, out: Path) -> int:
     return 0
 
 
+def _copy_candidate(source: Path, output: Path, name: str) -> str:
+    folder = output / "candidates"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+\.zip", name) or folder.is_symlink():
+        raise ValueError("Invalid candidate output path")
+    folder.mkdir(exist_ok=True, parents=True)
+    if folder.resolve().parent != output.resolve():
+        raise ValueError("Archive folder is outside the report directory")
+    target = folder / name
+    with source.open("rb") as src, target.open("xb") as dest:
+        shutil.copyfileobj(src, dest)
+    return f"candidates/{name}"
+
+
+def _export_run(run: dict, output: Path) -> None:
+    """A portable report should never point back into a disposable container."""
+    run["codebase"] = None
+    if not run.get("archive"):
+        return
+    name = f"{run['profile']}-{run['run_index']}-{run['task_id']}.zip"
+    run["archive"] = _copy_candidate(Path(run["archive"]), output, name)
+
+
 async def _main(args: argparse.Namespace) -> int:
     if Path(args.out).suffix.lower() != ".json":
         print("Use a .json output path so the summary cannot overwrite the data.", file=sys.stderr)
@@ -339,7 +397,7 @@ async def _main(args: argparse.Namespace) -> int:
     if args.remeasure:
         return _remeasure(Path(args.remeasure), Path(args.out))
 
-    if not has_model_credential():
+    if not args.check_only and not has_model_credential():
         print("Experiment not run because no model credential is configured.", file=sys.stderr)
         return 2
     if args.max_total_tokens is not None and args.max_total_tokens <= 0:
@@ -401,12 +459,29 @@ async def _main(args: argparse.Namespace) -> int:
     }
 
     out = Path(args.out)
+    if args.portable:
+        payload["meta"]["fixture"] = "toy-repo (pre-Tag)"
+    if args.check_only or args.portable:
+        before = measure_tag_api(str(fixture), relationships=False)
+        after = measure_tag_api(str(Path(args.fixture)), relationships=False)
+        ok = (
+            baseline["lint_clean"] and baseline["mappers_ok"] is True and not baseline["many_to_many"]
+            and before["failed"] == 2 and before["exit_code"] == 1 and after["ok"]
+        )
+        payload["controls"] = {"before": before, "after": after, "ok": ok}
+        if args.check_only or not ok:
+            payload["meta"].update(check_only=True, complete=False, finished_at=datetime.now(UTC).isoformat())
+            _write_results(payload, out)
+            print(f"Preflight only. Controls passed={ok}. No model calls were made.", flush=True)
+            return 0 if ok else 3
     remaining = args.max_total_tokens
     for index in range(args.runs):
         # Rotate the starting profile so one model does not always see a cold cache.
         offset = index % len(profile_names)
         for name in profile_names[offset:] + profile_names[:offset]:
             run = await _run_one(name, index + 1, fixture, workdir, args.intent, baseline_tests, remaining)
+            if args.portable:
+                _export_run(run, out.parent)
             runs.append(run)
             payload["meta"]["finished_at"] = datetime.now(UTC).isoformat()
             payload["meta"]["complete"] = len(runs) == len(profile_names) * args.runs
@@ -416,6 +491,8 @@ async def _main(args: argparse.Namespace) -> int:
                 payload["meta"]["remaining_tokens"] = remaining
             if code in {"model_insufficient_balance", "missing_model_config", "model_usage_missing"}:
                 payload["meta"]["stop_reason"] = code
+            elif os.getenv("REQUIRE_SMOKE_RETRIEVAL") == "1" and run["outcome"]["degradations"]:
+                payload["meta"]["stop_reason"] = "retrieval_unavailable"
             elif remaining == 0 and not payload["meta"]["complete"]:
                 payload["meta"]["stop_reason"] = "experiment_budget_exhausted"
             _write_results(payload, out)
@@ -443,6 +520,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run the C3 ablation experiment.")
     parser.add_argument("--fixture", help="干净 fixture 路径（每组每次都会复制一份）")
     parser.add_argument("--pre-tag", action="store_true", help="从示例仓库副本中移除已有 Tag 功能，再跑实验")
+    parser.add_argument("--portable", action="store_true", help="把每轮 ZIP 存到报告旁的 candidates 目录")
+    parser.add_argument("--check-only", action="store_true", help="只运行基线与正反例检查，不调用模型")
     parser.add_argument("--intent", default=DEFAULT_INTENT)
     parser.add_argument("--runs", type=int, default=1, help="每个 arm 跑几次")
     parser.add_argument(
@@ -458,6 +537,8 @@ def main() -> int:
         help="不重跑，只对既有产物的 JSON 重算指标（省掉重跑的钱）",
     )
     args = parser.parse_args()
+    if (args.check_only or args.portable) and (not args.pre_tag or args.remeasure or args.intent != DEFAULT_INTENT):
+        parser.error("--check-only and --portable are for the built-in --pre-tag scenario")
     if not args.remeasure and not args.fixture:
         parser.error("--fixture is required unless --remeasure is given")
     if args.runs < 1:

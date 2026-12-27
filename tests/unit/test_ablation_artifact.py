@@ -139,7 +139,7 @@ async def test_partial_results_survive_a_stopped_experiment(tmp_path, monkeypatc
     args = argparse.Namespace(
         fixture=str(fixture), workdir=str(tmp_path / "work"), profiles="bare,full", runs=2,
         out=str(tmp_path / "report.json"), intent=run_ablation.TAG_SCENARIO, remeasure="", pre_tag=False,
-        max_total_tokens=None,
+        max_total_tokens=None, check_only=False, portable=False,
     )
     monkeypatch.setattr(settings, "ENABLE_PERSISTENCE", False)
     monkeypatch.setattr(run_ablation, "has_model_credential", lambda: True)
