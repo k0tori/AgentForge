@@ -130,6 +130,7 @@ async def test_blocking_publish_after_deadline_is_not_success(tmp_path: Path, mo
 
     class _Graph:
         async def ainvoke(self, state):
+            state["cost_tracker"].record("generator", 100, 20)
             time.sleep(0.2)
             workspace = SprintWorkspace(str(codebase), state["task_id"], 1)
             root = Path(workspace.create())
@@ -145,6 +146,8 @@ async def test_blocking_publish_after_deadline_is_not_success(tmp_path: Path, mo
     state = await run_task("edit the repo", str(codebase), "blocked-publish")
     assert state["error_code"] == "execution_timeout"
     assert state["final_verdict"] == "FAIL"
+    assert state["cost_breakdown"]["total"]["tokens"] == 120
+    assert state["structured_trace"]["summary"]["total_tokens"] == 120
     assert state["degradations"][0]["code"] == "retrieval_unavailable"
     assert SECRET not in str(state)
     listed = subprocess.run(

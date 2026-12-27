@@ -212,7 +212,8 @@ def test_plain_directory_is_not_initialized(tmp_path: Path):
     assert (repo / "README.md").read_bytes() == before
 
 
-def test_deadline_after_commit_keeps_the_branch_name(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("last_command", ["commit", "branch"])
+def test_deadline_preserves_only_a_ref_that_was_actually_created(tmp_path: Path, monkeypatch, last_command):
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "README.md").write_text("readme\n", encoding="utf-8")
@@ -227,7 +228,7 @@ def test_deadline_after_commit_keeps_the_branch_name(tmp_path: Path, monkeypatch
 
     def wrapped(cwd: Path, *args: str, check: bool = True):
         result = real_git(cwd, *args, check=check)
-        if args and args[0] == "commit" and "apply task" in " ".join(args):
+        if args and args[0] == last_command:
             hot["on"] = True
         return result
 
@@ -235,10 +236,14 @@ def test_deadline_after_commit_keeps_the_branch_name(tmp_path: Path, monkeypatch
     monkeypatch.setattr(workspace_module, "deadline_exceeded", lambda: hot["on"])
     with pytest.raises(DeadlineExceededError) as caught:
         workspace.publish()
-    assert caught.value.branch
-    assert "not an accepted result" not in str(caught.value) or caught.value.branch
-    listed = _git(repo, "branch", "--list", caught.value.branch)
-    assert caught.value.branch.split("/")[-1] in listed.stdout or caught.value.branch in listed.stdout
+    listed = _git(repo, "branch", "--list", "agentforge/*").stdout.strip()
+    if last_command == "commit":
+        assert caught.value.branch is None
+        assert not listed
+    else:
+        assert caught.value.branch == "agentforge/residual"
+        assert listed == caught.value.branch
+        assert _git(repo, "diff", "--name-only", "HEAD", listed).stdout.strip() == "ping.py"
 
 
 def test_delivery_diff_is_redacted_without_being_truncated():

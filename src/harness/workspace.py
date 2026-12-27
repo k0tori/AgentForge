@@ -22,6 +22,7 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from functools import cache
 from pathlib import Path
 
 try:  # POSIX advisory locking
@@ -32,6 +33,7 @@ except ImportError:  # pragma: no cover - Windows dev machines only
 
 from src.harness.deadline import DeadlineExceededError, deadline_exceeded
 from src.harness.publish_guard import (
+    SEED_MANIFEST,
     PublishRejectedError,
     assert_delta_is_publishable,
     assert_destination_is_safe,
@@ -43,6 +45,12 @@ from src.harness.publish_guard import (
 logger = logging.getLogger(__name__)
 _GIT_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT")
 _scope: ContextVar[tuple[Path, ExitStack] | None] = ContextVar("task_workspace_scope", default=None)
+
+
+@cache
+def _private_seeds() -> tempfile.TemporaryDirectory:
+    """For measurements outside the graph. Never mount this directory into a sandbox."""
+    return tempfile.TemporaryDirectory(prefix="agentforge_seeds_")
 
 
 @contextmanager
@@ -112,7 +120,7 @@ def _publish_lock(path: Path) -> Iterator[None]:
 
 # Names never seeded, merged, or deleted by this module.
 IGNORED_NAMES = frozenset(
-    {".git", "__pycache__", ".pytest_cache", "node_modules", ".ruff_cache", ".mypy_cache"}
+    {".git", "__pycache__", ".pytest_cache", "node_modules", ".ruff_cache", ".mypy_cache", SEED_MANIFEST}
 )
 IGNORED_SUFFIXES = (".pyc",)
 
@@ -199,6 +207,7 @@ class SprintWorkspace:
         self.task_id = task_id
         scope = _scope.get()
         parent = scope[0] if scope else Path(tempfile.gettempdir())
+        self._task_root = scope[0] if scope else None
         self.path = parent / f"{SPRINT_PREFIX}{_safe_task_name(task_id)}_{sprint}"
         self.sprint = sprint
         self.residual_branch: str | None = None
@@ -285,10 +294,13 @@ class SprintWorkspace:
         current = scan_tree(self.path)
         added, modified, deleted = tree_delta(seed, current)
         assert_delta_is_publishable(self.path, current, added, modified, deleted)
+        if not (added or modified or deleted):
+            raise PublishRejectedError("The workspace has no changes to publish.")
         worktree = Path(tempfile.mkdtemp(prefix="agentforge_publish_"))
         try:
-            _git(self.codebase_path, "worktree", "add", "-b", branch, str(worktree), "HEAD")
-            self.residual_branch = branch
+            # Materialize the result privately. A rejected change or an empty
+            # index must never leave a result ref pointing at the baseline.
+            _git(self.codebase_path, "worktree", "add", "--detach", str(worktree), "HEAD")
             head_symlinks = _head_symlink_paths(self.codebase_path)
             for relative in [*added, *modified, *deleted]:
                 assert_destination_is_safe(worktree, head_symlinks, relative)
@@ -303,9 +315,13 @@ class SprintWorkspace:
                 _add_if_trackable(worktree, relative)
             for relative in deleted:
                 _git(worktree, "rm", "--ignore-unmatch", "--", relative)
-            status = _git(worktree, "status", "--porcelain", check=False)
-            if status.stdout.strip():
-                _git(worktree, "commit", "-m", f"agentforge: apply task {self.task_id}")
+            staged = _git(worktree, "diff", "--cached", "--quiet", "--exit-code", check=False)
+            if staged.returncode == 0:
+                raise PublishRejectedError("No tracked changes would be added to the result branch.")
+            if staged.returncode != 1:
+                raise PublishRejectedError("Could not verify the staged result.")
+            _git(worktree, "commit", "-m", f"feat(workspace): 应用任务 {self.task_id} 的变更")
+            _git(worktree, "branch", "--no-track", branch, "HEAD")
             self.residual_branch = branch
             logger.info("Published sprint workspace to branch %s", branch)
             return branch
@@ -364,7 +380,10 @@ class SprintWorkspace:
     @property
     def _seed_path(self) -> Path:
         if _executor_attempt(self.path):
-            return self.path / ".agentforge-seed.json"
+            # The generator can edit the entire attempt. Keep the trusted
+            # baseline beside the origin snapshot, outside its tool roots.
+            root = self._task_root or Path(_private_seeds().name)
+            return root / f"{self.path.name}.seed.json"
         return Path(str(self.path) + ".seed.json")
 
     def _write_seed(self, manifest: dict[str, dict[str, str]]) -> None:
@@ -375,7 +394,10 @@ class SprintWorkspace:
             raise PublishRejectedError(
                 "Sprint seed manifest is missing. Refusing to guess which files the task changed."
             )
-        loaded = json.loads(self._seed_path.read_text(encoding="utf-8"))
+        try:
+            loaded = json.loads(self._seed_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise PublishRejectedError("Sprint seed manifest is unreadable.") from None
         if not isinstance(loaded, dict):
             raise PublishRejectedError("Sprint seed manifest is unreadable.")
         return loaded
@@ -495,7 +517,7 @@ def _branch_name(task_id: str) -> str:
 def _writes_git_state(args: tuple[str, ...]) -> bool:
     if not args:
         return False
-    if args[0] in {"commit", "add", "init"}:
+    if args[0] in {"commit", "add", "init", "branch", "rm"}:
         return True
     return args[0] == "worktree" and len(args) > 1 and args[1] == "add"
 

@@ -358,6 +358,14 @@ def test_a_loopless_arm_does_not_retry_a_failing_sprint():
     assert _route_and_cleanup(_cleanup_state("guides")) == "end"
 
 
+def test_a_loopless_arm_still_stops_on_an_evaluator_error():
+    from src.workflow.graph import _route_and_cleanup
+
+    for profile in ("bare", "guides", "full"):
+        state = _cleanup_state(profile, error="model failed", error_code="model_failed")
+        assert _route_and_cleanup(state) == "escalate"
+
+
 def test_the_full_arm_is_left_alone_by_the_ablation_hook():
     """The product's own routing must not be overridden when no arm is active."""
     from src.workflow.graph import _route_and_cleanup

@@ -25,6 +25,7 @@ from src.harness.ablation.profiles import FULL, AblationProfile, resolve_profile
 from src.harness.evaluation.rubric import weighted_score
 from src.harness.observability.cost import CostTracker  # noqa: I001
 from src.harness.observability.trace import ToolCallRecord, TraceCollector, TraceSummary
+from src.harness.publish_guard import PublishRejectedError
 from src.harness.safety.rule_of_two import enforce_tool_set
 from src.harness.workspace import SprintWorkspace, task_workspace_scope
 from src.llm.client import LLMClient
@@ -92,7 +93,9 @@ def _route_and_cleanup(state: AgentState) -> str:
     #   would then say "produced nothing" when it actually produced something
     #   unusable, which is a different claim.
     profile = state.get("ablation_profile")
-    if profile is not None and not profile.loop and route in ("generate", "replan", "escalate"):
+    if profile is not None and not profile.loop and not state.get("error") and route in {
+        "generate", "replan", "escalate",
+    }:
         route = "end"
 
     sprint_workspace = state.get("sprint_workspace", "")
@@ -265,6 +268,13 @@ def publish_branch(state: AgentState) -> AgentState:
             "final_verdict": "FAIL",
             "result_branch": branch,
             "residual_branch": branch,
+        }
+    except PublishRejectedError as exc:
+        logger.warning("Rejected sprint publication")
+        return {
+            **state, "error_code": exc.code, "final_verdict": "FAIL",
+            "error": "The proposed changes could not be published. Verify the Git baseline and the workspace changes.",
+            "result_branch": "", "residual_branch": exc.branch or "",
         }
     except Exception:
         logger.error("Failed to publish sprint workspace")
@@ -510,22 +520,23 @@ async def run_task(
                 final_state = await asyncio.wait_for(graph.ainvoke(initial_state), timeout=settings.TIMEOUT_SECONDS)
         except (TimeoutError, DeadlineExceededError) as exc:
             logger.error("Task %s failed with execution_timeout", task_id)
-            return failed_state(
+            final_state = failed_state(
                 task_id=task_id,
                 codebase_path=codebase_path,
                 code="execution_timeout",
                 degradations=degradations,
                 result_branch=getattr(exc, "branch", None),
             )
-        if deadline_exceeded() or final_state.get("error_code") == "execution_timeout":
-            logger.error("Task %s finished after the deadline and was not accepted", task_id)
-            return failed_state(
-                task_id=task_id,
-                codebase_path=codebase_path,
-                code="execution_timeout",
-                degradations=degradations,
-                result_branch=final_state.get("result_branch") or final_state.get("residual_branch"),
-            )
+        else:
+            if deadline_exceeded() or final_state.get("error_code") == "execution_timeout":
+                logger.error("Task %s finished after the deadline and was not accepted", task_id)
+                final_state = failed_state(
+                    task_id=task_id,
+                    codebase_path=codebase_path,
+                    code="execution_timeout",
+                    degradations=degradations,
+                    result_branch=final_state.get("result_branch") or final_state.get("residual_branch"),
+                )
     finally:
         retrieval_enabled.reset(retrieval_token)
         project_path_var.reset(project_token)

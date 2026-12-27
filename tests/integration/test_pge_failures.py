@@ -108,6 +108,7 @@ async def test_execution_timeout_fails_the_task(task_db: Path, monkeypatch):
 
     class _Slow:
         async def ainvoke(self, state):
+            state["cost_tracker"].record("planner", 17, 3)
             await asyncio.sleep(2)
             return state
 
@@ -120,6 +121,7 @@ async def test_execution_timeout_fails_the_task(task_db: Path, monkeypatch):
     assert finished["status"] == "failed"
     assert finished["error_code"] == "execution_timeout"
     assert finished["result"]["final_verdict"] == "FAIL"
+    assert finished["result"]["cost_breakdown"]["total"]["tokens"] == 20
     assert "sk-injected" not in str(finished)
 
 

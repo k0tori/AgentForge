@@ -71,6 +71,32 @@ def _script(monkeypatch, *answers):
     return chat
 
 
+async def test_no_change_never_becomes_a_successful_result_even_if_judge_passes(source, monkeypatch):
+    _script(monkeypatch, _plan("create"), AIMessage(content="done"), _judge("create", final=True))
+    state = await run_task("create a file", str(source))
+    assert state["final_verdict"] == "FAIL"
+    assert state["error_code"] == "publish_rejected"
+    assert not state["result_branch"]
+    assert _git(source, "branch", "--list", "agentforge/*") == ""
+    assert not Path(state["sprint_workspace"]).exists()
+
+
+def test_only_ignored_files_leave_no_result_ref(source):
+    (source / ".gitignore").write_text("ignored.txt\n")
+    _git(source, "add", ".gitignore")
+    _git(source, "commit", "-m", "ignore temporary file")
+    before = _git(source, "rev-parse", "HEAD")
+    with task_workspace_scope():
+        ws = SprintWorkspace(str(source), "ignored", 1)
+        tree = Path(ws.create())
+        (tree / "ignored.txt").write_text("this will not become part of a commit")
+        with pytest.raises(PublishRejectedError, match="No tracked changes"):
+            ws.publish()
+    assert _git(source, "rev-parse", "HEAD") == before
+    assert _git(source, "branch", "--list", "agentforge/*") == ""
+    assert len(_git(source, "worktree", "list").splitlines()) == 1
+
+
 @pytest.mark.parametrize("correct", [True, False])
 async def test_two_sprints_only_publish_the_combined_verified_tree(source, monkeypatch, tmp_path, correct):
     original_head = _git(source, "rev-parse", "HEAD")
@@ -195,10 +221,34 @@ def test_docker_retry_reuses_executor_assigned_directory(source, monkeypatch, tm
         assert prepared == [path]
         assert (path / "draft.py").read_text() == "value = 1"
         (path / "draft.py").unlink()
-        (path / ".agentforge-seed.json").unlink()
+        assert not (path / ".agentforge-seed.json").exists()
         path.rename(root / "removed")
         with pytest.raises(FileNotFoundError):
             generator._create_sprint_workspace(state)
+
+
+def test_docker_publication_uses_private_seed_even_if_manifest_name_is_reused(source, monkeypatch, tmp_path):
+    root = tmp_path / "attempts"
+    root.mkdir()
+    monkeypatch.setattr(settings, "SANDBOX_WORKSPACE_ROOT", str(root))
+    monkeypatch.setattr(settings, "SANDBOX_MODE", "docker")
+    attempt = root / uuid.uuid4().hex
+    attempt.mkdir()
+    monkeypatch.setattr("src.harness.sandbox.client.prepare", lambda: attempt.name)
+    with task_workspace_scope():
+        ws = SprintWorkspace(str(source), "private-seed", 1)
+        path = Path(ws.create())
+        seed = ws._seed_path
+        assert seed.is_file() and not seed.is_relative_to(root)
+        assert not (path / ".agentforge-seed.json").exists()
+        (path / ".agentforge-seed.json").write_text("{}")
+        (path / "added.py").write_text("ok = True\n")
+        publishing = SprintWorkspace(str(source), "private-seed", 2)
+        publishing.path = path
+        assert publishing._seed_path == seed
+        branch = publishing.publish()
+        assert _git(source, "diff", "--name-only", "HEAD", branch) == "added.py"
+    assert not seed.exists() and not list(path.iterdir())
 
 
 def test_preexisting_result_ref_is_never_reset(source):
