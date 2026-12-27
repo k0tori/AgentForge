@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from src.config import settings
+from src.llm.errors import MESSAGES, ModelCallError
 
 # CNY per million tokens (cached input, uncached input, output), off-peak.
 # https://api-docs.deepseek.com/zh-cn/quick_start/pricing/ (2026-12-28)
@@ -12,6 +13,8 @@ _OFF_PEAK_RATES = {
     "deepseek-flash": (0.02, 1.0, 4.0),
     "deepseek-v4-pro": (0.15, 4.5, 13.5),
 }
+for _alias in ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp"):
+    _OFF_PEAK_RATES[_alias] = _OFF_PEAK_RATES["deepseek-flash"]
 _BEIJING = timezone(timedelta(hours=8))
 
 
@@ -47,8 +50,28 @@ class CostTracker:
     """Account for every completed response in its own time window."""
 
     model: str = field(default_factory=lambda: settings.DEEPSEEK_MODEL)
+    token_budget: int = field(default_factory=lambda: settings.TASK_TOKEN_BUDGET)
     _usage: dict[str, _Usage] = field(default_factory=dict, init=False)
     _total: _Usage = field(default_factory=_Usage, init=False)
+    _incomplete: bool = field(default=False, init=False)
+
+    def require_budget(self) -> None:
+        """Check completed calls only. An in-flight response can cross the limit."""
+        if self.token_budget and self._incomplete:
+            raise ModelCallError("model_usage_missing", MESSAGES["model_usage_missing"])
+        if self.token_budget and self._total.input_tokens + self._total.output_tokens >= self.token_budget:
+            raise ModelCallError("model_budget_exhausted", MESSAGES["model_budget_exhausted"])
+
+    def record_response(self, role: str, usage: dict, provider: dict) -> None:
+        inputs = usage.get("input_tokens", provider.get("prompt_tokens"))
+        outputs = usage.get("output_tokens", provider.get("completion_tokens"))
+        if type(inputs) is not int or type(outputs) is not int or min(inputs, outputs) < 0 or inputs + outputs == 0:
+            self._incomplete = True
+            self.require_budget()
+            return
+        details = usage.get("input_token_details") or {}
+        cached = details.get("cache_read", provider.get("prompt_cache_hit_tokens", 0))
+        self.record(role, inputs, outputs, cache_read_tokens=cached if type(cached) is int else 0)
 
     def record(
         self, role: str, input_tokens: int = 0, output_tokens: int = 0, *,
@@ -74,9 +97,16 @@ class CostTracker:
     def get_breakdown(self) -> dict:
         priced = self.model in _OFF_PEAK_RATES
         breakdown = {role: usage.as_dict(priced) for role, usage in self._usage.items()}
-        breakdown["total"] = self._total.as_dict(priced)
+        breakdown["total"] = self._total.as_dict(priced and not self._incomplete)
+        if self._incomplete:
+            breakdown["total"]["usage_incomplete"] = True
+        if self.token_budget:
+            total = breakdown["total"]
+            total["budget_tokens"] = self.token_budget
+            total["remaining_tokens"] = max(0, self.token_budget - total["tokens"])
         return breakdown
 
     def reset(self) -> None:
         self._usage.clear()
         self._total = _Usage()
+        self._incomplete = False

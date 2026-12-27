@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from pydantic import NonNegativeInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -76,6 +77,9 @@ class Settings(BaseSettings):
     MAX_SPRINT_RETRIES: int = 3
     MAX_ITERATIONS: int = 10
     TOKEN_BUDGET: int = 150_000
+    # Across all roles, retries and sprints. Usage arrives after a response.
+    # Zero leaves the existing per-attempt budget as the only token limit.
+    TASK_TOKEN_BUDGET: NonNegativeInt = 0
     TIMEOUT_SECONDS: int = 300
     LLM_TIMEOUT_SECONDS: float = 30
     RETRIEVAL_TIMEOUT_SECONDS: float = 20

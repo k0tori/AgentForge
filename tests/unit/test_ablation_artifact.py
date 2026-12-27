@@ -139,6 +139,7 @@ async def test_partial_results_survive_a_stopped_experiment(tmp_path, monkeypatc
     args = argparse.Namespace(
         fixture=str(fixture), workdir=str(tmp_path / "work"), profiles="bare,full", runs=2,
         out=str(tmp_path / "report.json"), intent=run_ablation.TAG_SCENARIO, remeasure="", pre_tag=False,
+        max_total_tokens=None,
     )
     monkeypatch.setattr(settings, "ENABLE_PERSISTENCE", False)
     monkeypatch.setattr(run_ablation, "has_model_credential", lambda: True)
@@ -166,6 +167,24 @@ async def test_partial_results_survive_a_stopped_experiment(tmp_path, monkeypatc
     assert "中间结果" in Path(args.out).with_suffix(".md").read_text(encoding="utf-8")
     assert run_ablation._remeasure(Path(args.out), tmp_path / "offline.json") == 0
     assert calls == ["bare", "full", "full"]
+
+    calls.clear()
+    args.out = str(tmp_path / "limited.json")
+    args.max_total_tokens = 100
+    args.intent = "Do not persist this test-credential-value"
+    monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "test-credential-value")
+
+    async def budgeted(max_total_tokens, **kwargs):
+        calls.append(max_total_tokens)
+        return {"error_code": "publish_rejected", "cost_breakdown": {"total": {"tokens": 60}}}
+
+    monkeypatch.setattr(run_ablation, "run_task", budgeted)
+    assert await run_ablation._main(args) == 2
+    assert calls == [100, 40]
+    output = Path(args.out).read_text(encoding="utf-8")
+    assert "test-credential-value" not in output
+    assert "test-credential-value" not in Path(args.out).with_suffix(".md").read_text(encoding="utf-8")
+    assert json.loads(output)["meta"]["stop_reason"] == "experiment_budget_exhausted"
 
 
 def test_probes_reject_missing_features_without_changing_the_toy_repo(tmp_path):

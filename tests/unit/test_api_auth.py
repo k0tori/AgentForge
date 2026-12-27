@@ -40,6 +40,7 @@ def test_compose_passes_model_and_retention_settings_to_api_only():
         "LLM_TIMEOUT_SECONDS": "60",
         "MAX_ITERATIONS": "15",
         "TOKEN_BUDGET": "200000",
+        "TASK_TOKEN_BUDGET": "850000",
         "EMBEDDING_MODEL": "test-embedding",
         "EMBEDDING_DIM": "384",
         "EMBEDDING_USE_SYMBOLS": "true",

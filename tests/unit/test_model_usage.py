@@ -11,6 +11,7 @@ from src.agents.planner import PlannerAgent
 from src.config import settings
 from src.harness.observability.cost import CostTracker
 from src.llm.client import LLMClient
+from src.llm.errors import ModelCallError
 
 # Monday in Beijing. 01:00 UTC is the start of the first peak window.
 QUIET = datetime(2026, 12, 28, 0, 30, tzinfo=UTC)
@@ -54,6 +55,53 @@ def test_unknown_model_reports_tokens_without_a_guessed_price():
     tracker.record("generator", 10, 2)
     assert tracker.get_breakdown()["total"]["tokens"] == 12
     assert tracker.get_breakdown()["total"]["estimated_cost_cny"] is None
+
+
+def test_raw_provider_usage_fallback_and_flash_alias():
+    tracker = CostTracker(model="deepseek-v4-flash")
+    tracker.record_response("planner", {}, {
+        "prompt_tokens": 110, "completion_tokens": 22, "prompt_cache_hit_tokens": 60,
+    })
+    total = tracker.get_breakdown()["total"]
+    assert total["tokens"] == 132 and total["cache_read_tokens"] == 60 and total["estimated_cost_cny"] > 0
+
+
+async def test_task_budget_is_shared_by_roles_but_not_by_tasks():
+    model = AsyncMock()
+    model.chat.return_value = AIMessage(content="ok", usage_metadata={
+        "input_tokens": 20, "output_tokens": 10, "total_tokens": 30,
+    })
+    agent = PlannerAgent(model)
+    tracker = CostTracker(token_budget=50)
+    for role in ("planner", "generator"):
+        await agent.record_cost([], {"cost_tracker": tracker}, role)
+    with pytest.raises(ModelCallError) as exc:
+        await agent.record_cost([], {"cost_tracker": tracker}, "evaluator")
+    assert exc.value.code == "model_budget_exhausted"
+    assert model.chat.await_count == 2
+    total = tracker.get_breakdown()["total"]
+    assert (total["tokens"], total["budget_tokens"], total["remaining_tokens"]) == (60, 50, 0)
+    other = CostTracker(token_budget=50)
+    await agent.record_cost([], {"cost_tracker": other}, "planner")
+    assert other.get_breakdown()["total"]["remaining_tokens"] == 20
+
+
+async def test_missing_usage_stops_only_budgeted_runs_and_is_never_priced_at_zero():
+    model = AsyncMock()
+    model.chat.return_value = AIMessage(content="ok")
+    agent = PlannerAgent(model)
+    tracker = CostTracker(token_budget=100)
+    for _ in range(2):
+        with pytest.raises(ModelCallError) as exc:
+            await agent.record_cost([], {"cost_tracker": tracker}, "planner")
+        assert exc.value.code == "model_usage_missing"
+    assert model.chat.await_count == 1
+    assert tracker.get_breakdown()["total"]["usage_incomplete"]
+    tracker.reset()
+    tracker.require_budget()
+    free = CostTracker(token_budget=0)
+    await agent.record_cost([], {"cost_tracker": free}, "planner")
+    assert free.get_breakdown()["total"]["estimated_cost_cny"] is None
 
 
 @pytest.mark.parametrize("use_details", [True, False])

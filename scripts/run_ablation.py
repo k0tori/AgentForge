@@ -43,6 +43,7 @@ from src.config import has_model_credential, settings  # noqa: E402
 from src.harness.ablation.fixture import checkout_result, copy_fixture  # noqa: E402
 from src.harness.ablation.measure import measure_baseline, measure_codebase, measure_tag_api  # noqa: E402
 from src.harness.ablation.profiles import PROFILES, resolve_profile  # noqa: E402
+from src.llm.redact import sanitize_payload  # noqa: E402
 from src.workflow.graph import run_task  # noqa: E402
 
 DEFAULT_INTENT = "Add a Tag resource following existing patterns, with Note-Tag many-to-many relationship"
@@ -76,6 +77,7 @@ async def _run_one(
     workdir: Path,
     intent: str,
     baseline_tests: int,
+    max_total_tokens: int | None = None,
 ) -> dict:
     profile = resolve_profile(profile_name)
     task_id = str(uuid.uuid4())
@@ -84,7 +86,10 @@ async def _run_one(
     print(f"[{profile.name}/{run_index}] starting {task_id}", flush=True)
 
     start = time.monotonic()
-    state = await run_task(request=intent, codebase_path=str(codebase), task_id=task_id, ablation=profile.name)
+    state = await run_task(
+        request=intent, codebase_path=str(codebase), task_id=task_id, ablation=profile.name,
+        max_total_tokens=max_total_tokens,
+    )
     elapsed = time.monotonic() - start
     branch = state.get("result_branch")
     artifact = None
@@ -281,6 +286,7 @@ def _write_results(payload: dict, out: Path) -> None:
         for name in payload["meta"]["profiles"]
         if (group := [r for r in payload["runs"] if r["profile"] == name])
     }
+    payload = sanitize_payload(payload)
     out.parent.mkdir(parents=True, exist_ok=True)
     for target, content in (
         (out, json.dumps(payload, ensure_ascii=False, indent=2, default=str)),
@@ -341,6 +347,9 @@ async def _main(args: argparse.Namespace) -> int:
     if not has_model_credential():
         print("Experiment not run because no model credential is configured.", file=sys.stderr)
         return 2
+    if args.max_total_tokens is not None and args.max_total_tokens <= 0:
+        print("--max-total-tokens must be positive", file=sys.stderr)
+        return 2
 
     fixture = Path(args.fixture)
     if not fixture.is_dir():
@@ -384,6 +393,8 @@ async def _main(args: argparse.Namespace) -> int:
             "reasoning_effort": settings.DEEPSEEK_REASONING_EFFORT or "provider_default",
             "max_iterations": settings.MAX_ITERATIONS,
             "token_budget": settings.TOKEN_BUDGET,
+            "task_token_budget": settings.TASK_TOKEN_BUDGET,
+            "max_total_tokens": args.max_total_tokens,
             "timeout_seconds": settings.TIMEOUT_SECONDS,
             "intent": args.intent,
             "runs_per_profile": args.runs,
@@ -395,17 +406,26 @@ async def _main(args: argparse.Namespace) -> int:
     }
 
     out = Path(args.out)
+    remaining = args.max_total_tokens
     for index in range(args.runs):
         # Rotate the starting profile so one model does not always see a cold cache.
         offset = index % len(profile_names)
         for name in profile_names[offset:] + profile_names[:offset]:
-            run = await _run_one(name, index + 1, fixture, workdir, args.intent, baseline_tests)
+            run = await _run_one(name, index + 1, fixture, workdir, args.intent, baseline_tests, remaining)
             runs.append(run)
             payload["meta"]["finished_at"] = datetime.now(UTC).isoformat()
             payload["meta"]["complete"] = len(runs) == len(profile_names) * args.runs
+            code = run["outcome"]["error_code"]
+            if remaining is not None:
+                remaining = max(0, remaining - run["total_tokens"])
+                payload["meta"]["remaining_tokens"] = remaining
+            if code in {"model_insufficient_balance", "missing_model_config", "model_usage_missing"}:
+                payload["meta"]["stop_reason"] = code
+            elif remaining == 0 and not payload["meta"]["complete"]:
+                payload["meta"]["stop_reason"] = "experiment_budget_exhausted"
             _write_results(payload, out)
-            if run["outcome"]["error_code"] in {"model_insufficient_balance", "missing_model_config"}:
-                print("Stopping the experiment. Check the model configuration and balance.", file=sys.stderr)
+            if reason := payload["meta"].get("stop_reason"):
+                print(f"Stopping the experiment ({reason}). Partial results are in {out}.", file=sys.stderr)
                 return 2
     md = out.with_suffix(".md")
 
@@ -430,6 +450,10 @@ def main() -> int:
     parser.add_argument("--pre-tag", action="store_true", help="从示例仓库副本中移除已有 Tag 功能，再跑实验")
     parser.add_argument("--intent", default=DEFAULT_INTENT)
     parser.add_argument("--runs", type=int, default=1, help="每个 arm 跑几次")
+    parser.add_argument(
+        "--max-total-tokens", type=int,
+        help="累计用量达到此值后停止发起新请求。最后一次响应可能超过阈值。",
+    )
     parser.add_argument("--profiles", default="", help="逗号分隔，默认三个全跑")
     parser.add_argument("--workdir", default="/tmp/ablation", help="每次运行的副本放在这里")
     parser.add_argument("--out", required=True, help="输出 JSON 路径（同时产出同名 .md）")

@@ -441,6 +441,7 @@ async def run_task(
     task_id: str = "",
     *,
     ablation: str | None = None,
+    max_total_tokens: int | None = None,
 ) -> AgentState:
     """Run a complete PGE task.
 
@@ -460,6 +461,12 @@ async def run_task(
     if not task_id:
         task_id = str(uuid.uuid4())
 
+    if max_total_tokens is not None and (type(max_total_tokens) is not int or max_total_tokens <= 0):
+        raise ValueError("max_total_tokens must be positive")
+    budget = settings.TASK_TOKEN_BUDGET
+    if max_total_tokens is not None:
+        budget = min(budget, max_total_tokens) if budget else max_total_tokens
+
     profile = resolve_profile(ablation)
     logger.info("Starting task %s (ablation=%s: %s)", task_id, profile.name, profile.describes())
     try:
@@ -472,7 +479,7 @@ async def run_task(
     deadline_token = bind_deadline(settings.TIMEOUT_SECONDS)
     project_token = project_path_var.set(os.path.abspath(codebase_path))
     retrieval_token = retrieval_enabled.set(not degradations)
-    cost_tracker = CostTracker()
+    cost_tracker = CostTracker(token_budget=budget)
     started_at = time.monotonic()
     trace_collector = TraceCollector()
     trace_collector.start_trace(task_id)

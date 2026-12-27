@@ -64,6 +64,7 @@ def _environment() -> dict[str, str]:
         "DEEPSEEK_REASONING_EFFORT": settings.DEEPSEEK_REASONING_EFFORT or "low",
         "TIMEOUT_SECONDS": "510", "LLM_TIMEOUT_SECONDS": "65",
         "MAX_ITERATIONS": "12", "TOKEN_BUDGET": "180000",
+        "TASK_TOKEN_BUDGET": str(settings.TASK_TOKEN_BUDGET),
         "ENABLE_PERSISTENCE": "false", "DETERMINISTIC_EXECUTOR": "false",
         "HF_HUB_OFFLINE": "1", "EMBEDDING_MODEL": "all-MiniLM-L6-v2",
         "EMBEDDING_DIM": "384", "EMBEDDING_USE_SYMBOLS": "false",

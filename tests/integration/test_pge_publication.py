@@ -71,6 +71,23 @@ def _script(monkeypatch, *answers):
     return chat
 
 
+@pytest.mark.parametrize(("configured", "experiment"), [(20, None), (20, 100), (100, 20), (0, 20)])
+async def test_task_token_limit_survives_role_changes_and_cannot_be_raised(source, monkeypatch, configured, experiment):
+    monkeypatch.setattr(settings, "TASK_TOKEN_BUDGET", configured)
+    plan = _plan("create")
+    write = _write("added.py", "value = 1\n")
+    for call in (plan, write):
+        call.usage_metadata = {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}
+    model = _script(monkeypatch, plan, write, AIMessage(content="must never be called"))
+    result = await run_task("create a file", str(source), max_total_tokens=experiment)
+    assert result["error_code"] == "model_budget_exhausted"
+    assert result["final_verdict"] == "FAIL" and not result.get("result_branch")
+    assert result["cost_breakdown"]["total"]["tokens"] == result["cost_breakdown"]["total"]["budget_tokens"] == 20
+    assert result["structured_trace"]["summary"]["total_tokens"] == 20
+    assert model.await_count == 2
+    assert not (source / "added.py").exists() and _git(source, "branch", "--list", "agentforge/*") == ""
+
+
 async def test_no_change_never_becomes_a_successful_result_even_if_judge_passes(source, monkeypatch):
     _script(monkeypatch, _plan("create"), AIMessage(content="done"), _judge("create", final=True))
     state = await run_task("create a file", str(source))
