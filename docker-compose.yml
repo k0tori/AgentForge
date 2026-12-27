@@ -116,6 +116,16 @@ services:
       SANDBOX_EXECUTOR_SOCK: /run/agentforge/executor.sock
       SANDBOX_WORKSPACE_ROOT: /var/lib/agentforge/workspaces
       TASK_DB_PATH: /var/lib/agentforge/tasks.sqlite
+      # Model credentials belong only to the API. The executor and sandbox
+      # have no model configuration and never receive this environment.
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      ENABLE_PERSISTENCE: ${ENABLE_PERSISTENCE:-true}
+      PERSISTENCE_RETENTION_DAYS: ${PERSISTENCE_RETENTION_DAYS:-0}
+      RESULT_BUNDLE_RETENTION_DAYS: ${RESULT_BUNDLE_RETENTION_DAYS:-0}
+      RESULT_BUNDLE_MAX_TOTAL_BYTES: ${RESULT_BUNDLE_MAX_TOTAL_BYTES:-0}
+      RESULT_BUNDLE_MAX_FILE_BYTES: ${RESULT_BUNDLE_MAX_FILE_BYTES:-0}
       # Empty unless the operator sets it. The demo stays off by default.
       DETERMINISTIC_EXECUTOR: ${DETERMINISTIC_EXECUTOR:-false}
       # Local compose only. The image does not contain this value. Override API_KEY

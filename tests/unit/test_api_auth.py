@@ -1,6 +1,10 @@
 """Protected HTTP routes fail closed when API_KEY is missing or blank."""
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -23,6 +27,30 @@ def test_code_default_is_blank_and_the_image_does_not_carry_a_key():
     assert "API_KEY" not in dockerfile
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "API_KEY: ${API_KEY:-agentforge-local-dev-key}" in compose
+
+
+@pytest.mark.skipif(not shutil.which("docker"), reason="Compose configuration rendering requires the Docker CLI")
+def test_compose_passes_model_and_retention_settings_to_api_only():
+    options = {
+        "DEEPSEEK_API_KEY": "only-for-the-render-test",
+        "DEEPSEEK_BASE_URL": "https://test.invalid",
+        "DEEPSEEK_MODEL": "test-configuration",
+        "ENABLE_PERSISTENCE": "false",
+        "PERSISTENCE_RETENTION_DAYS": "9",
+        "RESULT_BUNDLE_RETENTION_DAYS": "3",
+        "RESULT_BUNDLE_MAX_TOTAL_BYTES": "2000",
+        "RESULT_BUNDLE_MAX_FILE_BYTES": "500",
+    }
+    completed = subprocess.run(
+        ["docker", "compose", "config", "--format", "json"], cwd=ROOT, check=True, capture_output=True,
+        text=True, timeout=30, env={**os.environ, **options, "API_KEY": "fixture", "COMPOSE_DISABLE_ENV_FILE": "1"},
+    )
+    services = json.loads(completed.stdout)["services"]
+    assert {name: services["api"]["environment"][name] for name in options} == options
+    for name, service in services.items():
+        if name != "api":
+            assert not set(options).intersection(service.get("environment", {}))
+            assert options["DEEPSEEK_API_KEY"] not in json.dumps(service)
 
 
 @pytest.mark.parametrize("configured", ["", "   ", "\n"])

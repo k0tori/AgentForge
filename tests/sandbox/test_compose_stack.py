@@ -40,7 +40,13 @@ def _require_compose() -> None:
 
 def _env(demo: bool) -> dict[str, str]:
     env = os.environ.copy()
-    env.pop("DEEPSEEK_API_KEY", None)
+    # Removing the variable lets Compose reload it from a developer's .env.
+    env["DEEPSEEK_API_KEY"] = ""
+    env["COMPOSE_DISABLE_ENV_FILE"] = "1"
+    env["ENABLE_PERSISTENCE"] = "true"
+    for setting in ("PERSISTENCE_RETENTION_DAYS", "RESULT_BUNDLE_RETENTION_DAYS",
+                    "RESULT_BUNDLE_MAX_TOTAL_BYTES", "RESULT_BUNDLE_MAX_FILE_BYTES"):
+        env[setting] = "0"
     env.pop("DETERMINISTIC_EXECUTOR", None)
     env.pop("API_KEY", None)
     if demo:
