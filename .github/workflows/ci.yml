@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: agentforge
@@ -17,6 +17,13 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres -d agentforge"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
           --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v4
@@ -31,16 +38,20 @@ jobs:
           pip install -e ".[dev]"
           pip install email-validator
       - name: Lint
-        run: ruff check src toy-repo/src tests
-      - name: Test AgentForge and PostgreSQL without paid calls
+        run: ruff check src toy-repo/src tests scripts/measure_retrieval.py
+      - name: Test AgentForge, pgvector and Redis without paid calls
         env:
           DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agentforge
+          REDIS_URL: redis://127.0.0.1:6379/0
+          AGENTFORGE_TEST_RETRIEVAL: "1"
+          HF_HUB_OFFLINE: "1"
         run: |
           pytest -m "not sandbox and not stack and not real_model" --junitxml=offline.xml
           python - <<'PY'
           import xml.etree.ElementTree as ET
           cases = list(ET.parse("offline.xml").iter("testcase"))
-          for prefix in ("tests.unit.", "tests.integration.", "tests.integration.test_persistence_pg", "tests.validation."):
+          for prefix in ("tests.unit.", "tests.integration.", "tests.validation.",
+                         "tests.integration.test_persistence_pg", "tests.integration.test_retrieval_pg"):
               group = [c for c in cases if c.get("classname", "").startswith(prefix)]
               executed = sum(c.find("skipped") is None for c in group)
               print(f"{prefix}: ran {executed}/{len(group)}")

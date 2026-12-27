@@ -42,6 +42,11 @@ def _env(demo: bool) -> dict[str, str]:
     env = os.environ.copy()
     # Removing the variable lets Compose reload it from a developer's .env.
     env["DEEPSEEK_API_KEY"] = ""
+    env["HF_HUB_OFFLINE"] = "1"
+    env["EMBEDDING_MODEL"] = "all-MiniLM-L6-v2"
+    env["EMBEDDING_DIM"] = "384"
+    env["EMBEDDING_USE_SYMBOLS"] = "false"
+    env["RETRIEVAL_TIMEOUT_SECONDS"] = "20"
     env["COMPOSE_DISABLE_ENV_FILE"] = "1"
     env["ENABLE_PERSISTENCE"] = "true"
     for setting in ("PERSISTENCE_RETENTION_DAYS", "RESULT_BUNDLE_RETENTION_DAYS",

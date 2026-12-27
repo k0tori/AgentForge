@@ -7,9 +7,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage
+from sqlalchemy import text
 
 from src.agents.planner import MANDATORY_CRITERIA
 from src.api.task_manager import task_manager
@@ -21,7 +23,16 @@ from src.harness.evaluation.rubric import EVAL_DIMENSIONS
 from src.llm.client import LLMClient
 from src.main import app
 from src.result_branch import install_bundle
-from src.storage.database import engine
+from src.retrieval.embeddings import embedding_generator
+from src.storage.database import async_session_factory, engine
+from src.storage.repositories import list_agent_eval_scores
+from src.storage.vector import ALLOWED_EMBEDDING_TABLES, project_revision
+
+
+def _embed(value: str) -> list[float]:
+    # Select the project's first conventions section without a model download.
+    head = [1.0, 0.0] if value.startswith("# Toy-Repo") or value == "project rules" else [0.0, 1.0]
+    return head + [0.0] * (settings.EMBEDDING_DIM - 2)
 
 
 def _replies():
@@ -36,6 +47,10 @@ def _replies():
          "def test_count() -> None:\n    assert label_count(['one', 'two', 'one']) == 2\n"),
     ]
     for name, (path, content) in zip(names, changes, strict=True):
+        if name == "helper":
+            yield AIMessage(content="", tool_calls=[{
+                "id": "rules", "name": "retrieval_search", "args": {"query": "project rules", "top_k": 1}
+            }])
         yield AIMessage(content="", tool_calls=[{
             "id": name, "name": "write_file", "args": {"path": path, "content": content}
         }])
@@ -64,7 +79,8 @@ async def verify(root: Path) -> None:
         intake = upload.json()["codebase_path"]
         with (
             patch("src.workflow.preflight.has_model_credential", return_value=True),
-            patch("src.workflow.preflight.storage_available", AsyncMock(return_value=False)),
+            patch.object(embedding_generator, "generate_embeddings", side_effect=lambda ts: [_embed(t) for t in ts]),
+            patch.object(embedding_generator, "generate_embedding", side_effect=_embed),
             patch.object(LLMClient, "chat", AsyncMock(side_effect=_replies())) as model,
         ):
             created = await api.post("tasks/", json={"intent": "count labels", "codebase": {"path": intake}})
@@ -78,14 +94,25 @@ async def verify(root: Path) -> None:
                         break
                     await asyncio.sleep(0.2)
             assert current["status"] == "completed", current
-            assert model.await_count == 7
+            assert model.await_count == 8
         assert not Path(intake).exists()
         result = current["result"]
+        assert not result["degradations"], result["degradations"]
         assert result["final_verdict"] == "PASS" and not result["demo_completed"]
         records = (await api.get(f"{path}/eval")).raise_for_status().json()["evaluations"]
         assert [row["sprint_number"] for row in records] == [1, 2], records
         trace = (await api.get(f"{path}/trace")).raise_for_status().json()["trace"]
         assert len(trace) >= 5
+        hits = [t["result"] for s in trace for t in s["tool_calls"] if t["tool"] == "retrieval_search"]
+        assert hits and "Toy-Repo" in hits[0], hits
+        async with async_session_factory() as session:
+            scores = await list_agent_eval_scores(session, UUID(tid))
+            assert scores, "retrieval contexts did not reach the metrics recorder"
+            assert await project_revision(session, intake) is None
+            for table in ALLOWED_EMBEDDING_TABLES:
+                assert not await session.scalar(
+                    text(f"SELECT count(*) FROM {table} WHERE project_path = :path"), {"path": intake}
+                )
         branch = result["result_branch"]
         bundle = (await api.get(f"{path}/bundle")).raise_for_status().content
         install_bundle(repo, branch, bundle)
@@ -98,7 +125,9 @@ async def verify(root: Path) -> None:
         assert (await api.delete(path)).status_code == 204
         assert (await api.get(f"{path}/trace")).status_code == 404
         assert not list((root / "results").glob("*.bundle"))
-        print("SCRIPTED_PGE_VERIFIED", json.dumps({"suite": measured["suite"], "sprints": len(records)}))
+        print("SCRIPTED_PGE_VERIFIED", json.dumps({
+            "suite": measured["suite"], "sprints": len(records), "retrieval_scores": len(scores),
+        }))
 
 
 async def main():
