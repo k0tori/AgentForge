@@ -201,6 +201,11 @@ class TaskManager:
         if self._store is not None:
             self._store.upsert(task)
         if _is_terminal(task.status):
+            # Once SQLite owns the final snapshot, only active streams need
+            # to hold it. Keep memory-only results until their normal TTL.
+            self._started.discard(task.task_id)
+            if self._store is not None:
+                self._tasks.pop(task.task_id, None)
             self._notify(task.task_id)
 
     def _notify(self, task_id: uuid.UUID) -> None:
@@ -215,9 +220,8 @@ class TaskManager:
     def cleanup_old_tasks(self) -> int:
         """Remove tasks completed more than CLEANUP_THRESHOLD ago.
 
-        Persisted tasks stay until the operator deletes the database file.
-        Evicting them from memory would make GET 404 while a restart loaded
-        the same row again.
+        Persisted terminal tasks are already evicted. Their rows remain
+        available for GET, retry, idempotency checks, and stream replay.
 
         Returns:
             Number of tasks removed
@@ -470,20 +474,7 @@ class TaskManager:
         existing_id, existing_hash = found
         if request_hash != existing_hash:
             raise IdempotencyConflictError(existing_id)
-        return self._remember(existing_id)
-
-    def _remember(self, task_id: str) -> TaskState | None:
-        parsed = uuid.UUID(task_id)
-        found = self._tasks.get(parsed)
-        if found is not None:
-            return found
-        if self._store is None:
-            return None
-        found = self._store.get(task_id)
-        if found is None:
-            return None
-        self._tasks[found.task_id] = found
-        return found
+        return self.get_task(uuid.UUID(existing_id))
 
     def claim_execution(self, task_id: uuid.UUID) -> bool:
         """Return True only for the first owner call that starts this task."""
@@ -507,7 +498,8 @@ class TaskManager:
             if fresh is None:
                 self._forget(task_id)
                 return None
-            self._tasks[fresh.task_id] = fresh
+            if self._owner and not _is_terminal(fresh.status):
+                self._tasks[fresh.task_id] = fresh
             return fresh
         return self._tasks.get(task_id)
 
@@ -768,12 +760,17 @@ class TaskManager:
         try:
             while True:
                 changed.clear()
-                task = self._tasks.get(task_id) if self._owner else self.get_task(task_id)
+                task = self._tasks.get(task_id) if self._owner else None
+                if task is None:
+                    task = self.get_task(task_id)
                 if task is None:
                     return
-                if after < len(task.events):
+                # Drain one snapshot without decoding every historical
+                # event and the entire diff again for each replayed event.
+                while after < len(task.events) and not changed.is_set():
                     after += 1
                     yield task.events[after - 1]
+                if changed.is_set():
                     continue
                 if _is_terminal(task.status):
                     if after == len(task.events):

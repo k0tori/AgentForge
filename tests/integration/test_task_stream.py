@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -126,3 +127,41 @@ async def test_http_resume_from_durable_event_id_after_restart(tmp_path: Path, m
                 assert (await http.get(path, headers={"Last-Event-ID": cursor})).status_code == expected
     finally:
         task_manager.use_memory()
+
+
+async def test_completed_diffs_leave_memory_and_replay_from_one_snapshot(tmp_path, monkeypatch):
+    manager = TaskManager()
+    database = str(tmp_path / "tasks.sqlite")
+    manager.bind(database)
+    try:
+        for n in range(40):
+            tid = manager.create_task("big task", idempotency_key=f"job-{n}", request_hash="same").task_id
+            assert manager.claim_execution(tid)
+            manager.set_result(tid, {"code_diff": f"{n}" + "x" * 32768})
+            assert not manager.claim_execution(tid)
+        assert not manager._tasks and not manager._started
+        manager.bind(database)
+        for n in range(40):
+            found = manager.match_idempotency(f"job-{n}", "same")
+            assert manager.get_task(found.task_id).result["code_diff"].startswith(str(n))
+        assert not manager._tasks and not manager._started
+
+        tid = manager.create_task("stream").task_id
+        slow = manager.event_stream(tid)
+        waiter = asyncio.create_task(anext(slow))
+        await asyncio.sleep(0)
+        await manager.emit_event(tid, TaskEvent(event="progress", data={"step": 0}))
+        assert (await asyncio.wait_for(waiter, 2)).data["step"] == 0
+        for step in range(1, 21):
+            await manager.emit_event(tid, TaskEvent(event="progress", data={"step": step}))
+        manager.set_result(tid, {"code_diff": "done"})
+        assert not manager._tasks
+        read = Mock(wraps=manager._store.get)
+        monkeypatch.setattr(manager._store, "get", read)
+        replay = [event async for event in slow]
+        assert [event.data["step"] for event in replay[:-1]] == list(range(1, 21))
+        assert replay[-1].event == "task_complete" and replay[-1].data["result"]["code_diff"] == "done"
+        assert read.call_count == 1
+        assert not manager._tasks and not manager._listeners
+    finally:
+        manager.use_memory()
