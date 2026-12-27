@@ -30,7 +30,7 @@ def classify_text(text: str) -> tuple[str, str]:
         return "model_timeout", MESSAGES["model_timeout"]
     if "api key" in lowered or "not sent to a model" in lowered:
         return "missing_model_config", MESSAGES["missing_model_config"]
-    if "evaluation did not pass" in lowered:
+    if "evaluation did not pass" in lowered or "max retries exceeded" in lowered:
         return "evaluation_failed", MESSAGES["evaluation_failed"]
     return "task_failed", MESSAGES["task_failed"]
 

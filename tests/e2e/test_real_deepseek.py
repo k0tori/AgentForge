@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from src.harness.ablation.fixture import checkout_result, copy_fixture
+from src.harness.ablation.measure import measure_codebase
 from src.llm.client import LLMClient
 from src.workflow.graph import build_graph, run_task
 from src.workflow.state import AgentState
@@ -49,8 +51,7 @@ def live_toy_repo(tmp_path: Path) -> Path:
     """Copy toy-repo to a temp directory so the test doesn't pollute the real codebase."""
     src = Path(__file__).parent.parent.parent / "toy-repo"
     dst = tmp_path / "toy-repo"
-    shutil.copytree(src, dst, dirs_exist_ok=True)
-    return dst
+    return copy_fixture(src, dst)
 
 
 @pytest.fixture
@@ -151,7 +152,7 @@ class TestFullPGEWithRealDeepSeek:
 
         # Determine outcome
         is_pass = verdict in ("PASS", "PASS_WITH_WARNINGS") and error is None
-        is_escalated = error is not None and "Max sprint retries exceeded" in str(error)
+        is_escalated = verdict == "FAIL" and final_state.get("error_code") == "evaluation_failed"
 
         assert is_pass or is_escalated, (
             f"Unexpected state: verdict={verdict}, error={error}"
@@ -185,17 +186,18 @@ class TestFullPGEWithRealDeepSeek:
                 f"PASS verdict but {len(failed)} criteria still FAIL"
             )
 
-            # Verify files landed in the codebase (workspace was merged)
-            new_files = list(live_toy_repo.rglob("tag*.py"))
-            assert len(new_files) > 0 or "--- /dev/null" in code_diff, (
-                "PASS verdict but no new files found in codebase or diff"
+            # Existing Tag files in the fixture are not evidence of a change.
+            branch = final_state["result_branch"]
+            checkout = checkout_result(
+                live_toy_repo, live_toy_repo.parent / "verify", final_state["task_id"], branch
             )
+            changed = subprocess.check_output(["git", "diff", "--name-only", "HEAD", branch], cwd=live_toy_repo)
+            assert changed.strip()
+            assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=live_toy_repo)
+            assert measure_codebase(str(checkout))["suite_passes"]
         else:
-            # ESCALATE: verify structured error message
-            assert "Unresolved criteria" in error
-            # At least some criteria should be documented as unresolved
             unresolved = [c for c in contract if c.get("status") == "FAIL"]
-            assert len(unresolved) > 0, "Escalated but no unresolved criteria"
+            assert unresolved or final_state.get("sensors_passed") is False
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(300)

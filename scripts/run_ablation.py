@@ -28,7 +28,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import shutil
 import sys
 import uuid
 from datetime import UTC, datetime
@@ -37,24 +36,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from src.config import settings  # noqa: E402
+from src.config import has_model_credential, settings  # noqa: E402
+from src.harness.ablation.fixture import checkout_result, copy_fixture  # noqa: E402
 from src.harness.ablation.measure import measure_baseline, measure_codebase  # noqa: E402
 from src.harness.ablation.profiles import PROFILES, resolve_profile  # noqa: E402
 from src.workflow.graph import run_task  # noqa: E402
 
 DEFAULT_INTENT = "Add a Tag resource following existing patterns, with Note-Tag many-to-many relationship"
-
-# 与 SprintWorkspace 保持一致：这些目录不参与 seed / merge。
-IGNORE = shutil.ignore_patterns(
-    ".git", "__pycache__", ".pytest_cache", "node_modules", ".ruff_cache", ".mypy_cache", "*.pyc"
-)
-
-
-def _copy_fixture(fixture: Path, target: Path) -> None:
-    if target.exists():
-        shutil.rmtree(target)
-    shutil.copytree(fixture, target, ignore=IGNORE)
-
 
 async def _run_one(
     profile_name: str,
@@ -65,17 +53,27 @@ async def _run_one(
     baseline_tests: int,
 ) -> dict:
     profile = resolve_profile(profile_name)
-    codebase = workdir / f"{profile.name}-{run_index}"
-    _copy_fixture(fixture, codebase)
-
     task_id = str(uuid.uuid4())
+    run_dir = workdir.resolve() / f"{profile.name}-{run_index}-{task_id}"
+    codebase = copy_fixture(fixture, run_dir / "source")
     print(f"[{profile.name}/{run_index}] starting {task_id}", flush=True)
 
     state = await run_task(request=intent, codebase_path=str(codebase), task_id=task_id, ablation=profile.name)
-    measure = measure_codebase(str(codebase))
-    # Reported next to suite_passes on purpose: an arm that writes no tests
-    # inherits the baseline's green suite, and "green" would then mean nothing.
-    measure["tests_added"] = measure["test_functions"] - baseline_tests
+    branch = state.get("result_branch")
+    artifact = None
+    if branch:
+        artifact = checkout_result(codebase, run_dir / "result", task_id, branch)
+        measure = measure_codebase(str(artifact))
+        measure["tests_added"] = measure["test_functions"] - baseline_tests
+    else:
+        # Do not run the unchanged baseline and attribute its passes to a failed arm.
+        measure = {
+            "suite": {"passed": 0, "failed": 0, "exit_code": None, "failed_tests": []},
+            "suite_passes": False, "lint": {"issue_count": None, "exit_code": None},
+            "lint_clean": False, "many_to_many": False, "mappers_ok": None, "conventions_ok": None,
+            "test_functions": None, "tests_added": 0, "produced_files": [],
+        }
+    measure["measured"] = artifact is not None
 
     cost = state.get("cost_breakdown") or {}
     total = cost.get("total") or {}
@@ -87,8 +85,10 @@ async def _run_one(
         "task_id": task_id,
         # Recorded so measures can be recomputed later without paying for the
         # run again — a `full` run costs more than twenty `bare` ones.
-        "codebase": str(codebase),
+        "codebase": str(artifact) if artifact else None,
         "outcome": {
+            "result_branch": branch,
+            "error_code": state.get("error_code"),
             "final_verdict": state.get("final_verdict"),
             "current_sprint": state.get("current_sprint"),
             "total_sprints": state.get("total_sprints"),
@@ -126,6 +126,7 @@ def _aggregate(runs: list[dict]) -> dict:
     count = len(runs)
     return {
         "runs": count,
+        "measured": sum(1 for r in runs if r["measure"].get("measured", True)),
         "suite_passes": sum(1 for r in runs if r["measure"]["suite_passes"]),
         "many_to_many": sum(1 for r in runs if r["measure"]["many_to_many"]),
         "mappers_ok": sum(1 for r in runs if r["measure"]["mappers_ok"] is True),
@@ -139,7 +140,7 @@ def _aggregate(runs: list[dict]) -> dict:
             1
             for r in runs
             if r["measure"]["many_to_many"]
-            and r["measure"]["mappers_ok"] is not False
+            and r["measure"]["mappers_ok"] is True
             and r["measure"]["suite_passes"]
         ),
         "avg_tests_added": round(
@@ -186,7 +187,7 @@ def _markdown(payload: dict) -> str:
     lines += [
         "",
         "`mapper` = 产物模型的 `configure_mappers()` 能否成功（在子进程里实跑）。",
-        "`达标` = 多对多存在 ∧ mapper 未失败 ∧ 套件绿。",
+        "`达标` 要求多对多关系存在、mapper 验证通过且测试套件通过。",
         "",
         "## 明细",
         "",
@@ -195,7 +196,8 @@ def _markdown(payload: dict) -> str:
         m = run["measure"]
         lines.append(
             f"- **{run['profile']} #{run['run_index']}** "
-            f"suite_passes={m['suite_passes']} (p={m['suite']['passed']} f={m['suite']['failed']} "
+            f"measured={m.get('measured', True)} suite_passes={m['suite_passes']} "
+            f"(p={m['suite']['passed']} f={m['suite']['failed']} "
             f"exit={m['suite']['exit_code']}) tests_added={m['tests_added']} "
             f"many_to_many={m['many_to_many']} mappers_ok={m['mappers_ok']} "
             f"conventions_ok={m['conventions_ok']} lint={m['lint']['issue_count']} "
@@ -222,11 +224,14 @@ def _remeasure(previous: Path, out: Path) -> int:
 
     missing: list[str] = []
     for run in payload["runs"]:
+        if run["measure"].get("measured") is False:
+            continue
         codebase = run.get("codebase")
         if not codebase or not Path(codebase).is_dir():
             missing.append(f"{run['profile']}#{run['run_index']} ({codebase})")
             continue
         measure = measure_codebase(codebase)
+        measure["measured"] = True
         measure["tests_added"] = measure["test_functions"] - baseline_tests
         run["measure"] = measure
         print(f"re-measured {run['profile']}#{run['run_index']}", flush=True)
@@ -251,6 +256,10 @@ def _remeasure(previous: Path, out: Path) -> int:
 async def _main(args: argparse.Namespace) -> int:
     if args.remeasure:
         return _remeasure(Path(args.remeasure), Path(args.out))
+
+    if not has_model_credential():
+        print("Experiment not run because no model credential is configured.", file=sys.stderr)
+        return 2
 
     fixture = Path(args.fixture)
     if not fixture.is_dir():
@@ -316,7 +325,7 @@ async def _main(args: argparse.Namespace) -> int:
     print(f"written md   = {md}")
     total_cost = sum(r["total_cost_cny"] for r in runs)
     print(f"total cost   = ¥{total_cost:.4f}")
-    return 0
+    return 0 if any(run["measure"]["measured"] for run in runs) else 1
 
 
 def _model_name() -> str:
@@ -342,6 +351,8 @@ def main() -> int:
     args = parser.parse_args()
     if not args.remeasure and not args.fixture:
         parser.error("--fixture is required unless --remeasure is given")
+    if args.runs < 1:
+        parser.error("--runs must be positive")
     return asyncio.run(_main(args))
 
 

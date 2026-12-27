@@ -38,8 +38,12 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
+from src.config import settings
+from src.harness.evaluation.evidence import suite_green
+from src.harness.workspace import SprintWorkspace
 from src.tools.code_ops import search_code
 from src.tools.test_ops import run_lint, run_tests
 
@@ -66,6 +70,7 @@ def _python_files(root: Path) -> list[Path]:
         path
         for path in root.rglob("*.py")
         if ".git" not in path.parts
+        and not path.is_symlink()
         and "__pycache__" not in path.parts
         and ".pytest_cache" not in path.parts
     ]
@@ -160,6 +165,27 @@ def mappers_configure(root: Path) -> bool | None:
     if not (root / "src" / "models").is_dir():
         return None
 
+    if settings.SANDBOX_MODE.strip().lower() != "host":
+        # The executor only accepts pytest and Ruff. Keep imports of
+        # generated application code inside an isolated pytest process.
+        workspace = SprintWorkspace(str(root), str(uuid.uuid4()), 1)
+        try:
+            tree = Path(workspace.create())
+            probe = tree / f"test_mappers_{uuid.uuid4().hex}.py"
+            with probe.open("x", encoding="utf-8") as handle:
+                handle.write(
+                    "def test_configure_mappers():\n"
+                    "    import importlib, pkgutil, src.models\n"
+                    "    for module in pkgutil.iter_modules(src.models.__path__):\n"
+                    "        importlib.import_module('src.models.' + module.name)\n"
+                    "    from sqlalchemy.orm import configure_mappers\n"
+                    "    configure_mappers()\n"
+                )
+            measured = run_tests(str(tree), test_file=probe.name, allowed_workspace=str(tree))
+            return suite_green({"tests": measured}) is True
+        finally:
+            workspace.discard()
+
     try:
         result = subprocess.run(
             [sys.executable, "-c", _MAPPER_PROBE.format(root=str(root))],
@@ -173,7 +199,7 @@ def mappers_configure(root: Path) -> bool | None:
         return False
 
     output = result.stdout + result.stderr
-    if "MAPPER-OK" in output:
+    if result.returncode == 0 and "MAPPER-OK" in output:
         return True
     return False
 
@@ -182,8 +208,13 @@ def measure_codebase(codebase_path: str) -> dict:
     """Run every objective measure against a produced codebase."""
     root = Path(codebase_path)
 
-    suite = run_tests(codebase_path, allowed_workspace=codebase_path)
-    lint = run_lint(codebase_path, allowed_workspace=codebase_path)
+    workspace = SprintWorkspace(str(root), str(uuid.uuid4()), 1)
+    try:
+        target = workspace.create()
+        suite = run_tests(target, allowed_workspace=target)
+        lint = run_lint(target, allowed_workspace=target)
+    finally:
+        workspace.discard()
 
     return {
         "test_functions": count_test_functions(root),
@@ -198,11 +229,11 @@ def measure_codebase(codebase_path: str) -> dict:
         # No failures AND a normal exit.  exit_code 4 means pytest could not
         # even collect — that is 0 failures, and counting only failures would
         # score it as a pass.
-        "suite_passes": suite["failed"] == 0 and suite["exit_code"] == 0,
+        "suite_passes": suite_green({"tests": suite}) is True,
         "many_to_many": has_many_to_many_relationship(root),
         "conventions_ok": conventions_holds(root),
         "lint": {"issue_count": lint["issue_count"], "exit_code": lint["exit_code"]},
-        "lint_clean": lint["issue_count"] == 0,
+        "lint_clean": lint["exit_code"] == 0 and lint["issue_count"] == 0,
         "produced_files": sorted(
             str(path.relative_to(root)) for path in _python_files(root)
         ),

@@ -34,6 +34,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from src.harness.workspace import SprintWorkspace  # noqa: E402
+from src.llm.redact import sanitize_payload  # noqa: E402
+from src.workflow.failures import outcome_failed  # noqa: E402
 from src.workflow.graph import run_task  # noqa: E402
 
 DEFAULT_INTENT = "Add a Tag resource following existing patterns, with Note-Tag many-to-many relationship"
@@ -54,6 +57,8 @@ async def _run(codebase: str, intent: str, task_id: str) -> dict:
             "model": _model_name(),
         },
         "outcome": {
+            "result_branch": state.get("result_branch"),
+            "error_code": state.get("error_code"),
             "final_verdict": state.get("final_verdict"),
             "retry_count": state.get("retry_count"),
             "current_sprint": state.get("current_sprint"),
@@ -89,7 +94,7 @@ def _model_name() -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run one real PGE task and dump the resulting state.")
-    parser.add_argument("--codebase", required=True, help="目标代码库路径（merge 的目标）")
+    parser.add_argument("--codebase", required=True, help="已有 HEAD 的目标 Git 仓库，结果写入独立分支")
     parser.add_argument("--intent", default=DEFAULT_INTENT, help="任务意图")
     parser.add_argument("--out", required=True, help="输出 JSON 路径")
     parser.add_argument("--task-id", default="", help="可选，便于在日志里对应")
@@ -101,20 +106,26 @@ def main() -> int:
         return 2
 
     task_id = args.task_id or str(uuid.uuid4())
+    try:
+        SprintWorkspace(str(codebase), task_id, 1)._require_existing_head()
+    except (OSError, RuntimeError) as exc:
+        print(f"Cannot publish to this repository. {exc}", file=sys.stderr)
+        return 2
     print(f"task_id  = {task_id}")
     print(f"codebase = {codebase}")
-    print(f"intent   = {args.intent}")
+    print(f"intent   = {sanitize_payload(args.intent)}")
     print("running... (真实 API 调用)")
 
     payload = asyncio.run(_run(str(codebase), args.intent, task_id))
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    out.write_text(json.dumps(sanitize_payload(payload), ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
     outcome = payload["outcome"]
     print("")
     print(f"final_verdict   = {outcome['final_verdict']}")
+    print(f"result_branch   = {outcome['result_branch']}")
     print(f"sprint          = {outcome['current_sprint']} / {outcome['total_sprints']}")
     print(f"retry_count     = {outcome['retry_count']}")
     print(f"replan_count    = {outcome['replan_count']}")
@@ -125,7 +136,7 @@ def main() -> int:
     print(f"error           = {outcome['error']}")
     print(f"cost            = {payload['cost_breakdown']}")
     print(f"written         = {out}")
-    return 0
+    return 1 if outcome_failed(outcome) or not outcome["result_branch"] else 0
 
 
 if __name__ == "__main__":
