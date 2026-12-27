@@ -120,9 +120,11 @@ def handle_next_sprint(state: AgentState) -> AgentState:
         "loop_stop_reason": "",
         "writes_completed": 0,
         "eval_feedback": None,
-        # The workspace was already merged by ``_route_and_cleanup``, so the next
-        # sprint seeds from a codebase that contains this sprint's work.
-        "sprint_workspace": "",
+        # Keep all passed sprints in the isolated tree until final publication.
+        "preserve_workspace": True,
+        "sensors_passed": True,
+        "final_verdict": None,
+        "error": None,
         "code_diff": "",
     }
 
@@ -130,14 +132,9 @@ def handle_next_sprint(state: AgentState) -> AgentState:
 def handle_replan(state: AgentState) -> AgentState:
     """Bookkeeping for a replan: send the task back to the Planner.
 
-    Re-planning is only coherent if the codebase goes back to where the task
-    began.  Earlier sprints merge as checkpoints, so without a rollback the new
-    plan would re-run Sprint 1 against an already-completed codebase: the
-    Generator would rewrite identical files, produce an empty diff, and the
-    Evaluator would have no evidence for anything (缺陷 16).
-
-    So: roll the codebase back to the task origin snapshot, reset the sprint
-    pointer and the retry budget, and hand the stalled reason to the Planner.
+    The graph discards its isolated tree before this node. The Generator
+    seeds its next attempt from the frozen origin, never rolling changes
+    back onto the developer's working tree.
     """
     stop_reason = state.get("loop_stop_reason") or "unknown"
     writes = state.get("writes_completed", 0)
@@ -146,7 +143,12 @@ def handle_replan(state: AgentState) -> AgentState:
     rolled_back = False
     if codebase_path:
         workspace = SprintWorkspace(codebase_path, state.get("task_id", "default"), 1)
-        rolled_back = workspace.restore_origin()
+        if state.get("sprint_workspace"):
+            rolled_back = workspace.origin_path().is_dir()
+        else:
+            # Legacy callers that explicitly merged checkpoints have no
+            # live sprint tree. Only those need a physical restore.
+            rolled_back = workspace.restore_origin()
 
     return {
         **state,
@@ -165,6 +167,9 @@ def handle_replan(state: AgentState) -> AgentState:
         "total_sprints": 1,
         "codebase_rolled_back": rolled_back,
         "eval_feedback": None,
+        "preserve_workspace": False,
+        "final_verdict": None,
+        "sensors_passed": True,
         "sprint_workspace": "",
         "code_diff": "",
     }

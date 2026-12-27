@@ -20,7 +20,8 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 try:  # POSIX advisory locking
@@ -41,6 +42,18 @@ from src.harness.publish_guard import (
 
 logger = logging.getLogger(__name__)
 _GIT_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT")
+_scope: ContextVar[tuple[Path, ExitStack] | None] = ContextVar("task_workspace_scope", default=None)
+
+
+@contextmanager
+def task_workspace_scope() -> Iterator[None]:
+    """Own this run's seed and attempts even if a node raises or is cancelled."""
+    with tempfile.TemporaryDirectory(prefix="agentforge_run_") as root, ExitStack() as cleanup:
+        token = _scope.set((Path(root), cleanup))
+        try:
+            yield
+        finally:
+            _scope.reset(token)
 
 
 def git_subprocess_env() -> dict[str, str]:
@@ -184,11 +197,15 @@ class SprintWorkspace:
     def __init__(self, codebase_path: str, task_id: str, sprint: int) -> None:
         self.codebase_path = Path(codebase_path)
         self.task_id = task_id
-        self.path = Path(tempfile.gettempdir()) / f"{SPRINT_PREFIX}{task_id}_{sprint}"
+        scope = _scope.get()
+        parent = scope[0] if scope else Path(tempfile.gettempdir())
+        self.path = parent / f"{SPRINT_PREFIX}{_safe_task_name(task_id)}_{sprint}"
         self.sprint = sprint
         self.residual_branch: str | None = None
 
-    def create(self, *, force_reseed: bool = True, preserve_symlinks: bool = False) -> str:
+    def create(
+        self, *, force_reseed: bool = True, preserve_symlinks: bool = False, seed_from: Path | None = None
+    ) -> str:
         """Seed: 把现有代码完整拷进 sprint workspace，Generator 在这个基础上改。
 
         Args:
@@ -210,8 +227,11 @@ class SprintWorkspace:
         elif self.path.exists():
             logger.info("Sprint workspace preserved for retry: %s", self.path)
             return str(self.path)
+        scope = _scope.get()
+        if scope is not None:
+            scope[1].callback(self.discard)
         shutil.copytree(
-            self.codebase_path,
+            seed_from or self.codebase_path,
             self.path,
             ignore=IGNORE_PATTERNS,
             symlinks=True,
@@ -267,7 +287,7 @@ class SprintWorkspace:
         assert_delta_is_publishable(self.path, current, added, modified, deleted)
         worktree = Path(tempfile.mkdtemp(prefix="agentforge_publish_"))
         try:
-            _git(self.codebase_path, "worktree", "add", "-B", branch, str(worktree), "HEAD")
+            _git(self.codebase_path, "worktree", "add", "-b", branch, str(worktree), "HEAD")
             self.residual_branch = branch
             head_symlinks = _head_symlink_paths(self.codebase_path)
             for relative in [*added, *modified, *deleted]:
@@ -379,7 +399,19 @@ class SprintWorkspace:
 
     def origin_path(self) -> Path:
         """Where the task's starting state is kept."""
-        return Path(tempfile.gettempdir()) / f"{ORIGIN_PREFIX}{self.task_id}"
+        scope = _scope.get()
+        parent = scope[0] if scope else Path(tempfile.gettempdir())
+        return parent / f"{ORIGIN_PREFIX}{_safe_task_name(self.task_id)}"
+
+    def seed_source(self) -> Path:
+        """Only a managed run owns a frozen snapshot across sprints.
+
+        A standalone Agent may be invoked with the same label for different
+        targets. It must never borrow an old temp snapshot by label.
+        """
+        if _scope.get() is None:
+            return self.codebase_path
+        return Path(self.ensure_origin_snapshot())
 
     def ensure_origin_snapshot(self) -> str:
         """Snapshot the codebase the first time this task runs. Idempotent.
@@ -390,7 +422,7 @@ class SprintWorkspace:
         origin = self.origin_path()
         if origin.exists():
             return str(origin)
-        shutil.copytree(self.codebase_path, origin, ignore=IGNORE_PATTERNS)
+        shutil.copytree(self.codebase_path, origin, ignore=IGNORE_PATTERNS, symlinks=True)
         logger.info("Task origin snapshot taken: %s -> %s", self.codebase_path, origin)
         return str(origin)
 
@@ -452,9 +484,12 @@ def published_branch_name(task_id: str) -> str:
     return _branch_name(task_id)
 
 
+def _safe_task_name(task_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", task_id).strip("-") or "task"
+
+
 def _branch_name(task_id: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", task_id).strip("-") or "task"
-    return f"agentforge/{safe}"
+    return f"agentforge/{_safe_task_name(task_id)}"
 
 
 def _writes_git_state(args: tuple[str, ...]) -> bool:

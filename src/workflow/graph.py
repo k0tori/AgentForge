@@ -26,7 +26,7 @@ from src.harness.evaluation.rubric import weighted_score
 from src.harness.observability.cost import CostTracker  # noqa: I001
 from src.harness.observability.trace import ToolCallRecord, TraceCollector, TraceSummary
 from src.harness.safety.rule_of_two import enforce_tool_set
-from src.harness.workspace import SprintWorkspace
+from src.harness.workspace import SprintWorkspace, task_workspace_scope
 from src.llm.client import LLMClient
 from src.retrieval.context import project_path_var
 from src.storage.persistence import default_recorder as persistence
@@ -37,7 +37,6 @@ from src.workflow.edges import (
     handle_replan,
     route_after_evaluate,
 )
-from src.workflow.sprints import next_sprint_id
 from src.workflow.state import AgentState, validate_or_raise
 
 logger = logging.getLogger(__name__)
@@ -104,14 +103,7 @@ def _route_and_cleanup(state: AgentState) -> str:
         workspace = SprintWorkspace(codebase_path, task_id, sprint)
         workspace.path = type(workspace.path)(sprint_workspace)
 
-        if route == "next_sprint" and next_sprint_id(state) is None:
-            # Per-step plan: this sprint PASSED, so merge it as a checkpoint and
-            # let the next sprint seed from a codebase that already contains the
-            # work.  A flat contract keeps its workspace instead — see
-            # ``handle_next_sprint``.
-            workspace.merge()
-            logger.info("Sprint %d PASSED — merged, advancing to next sprint", sprint)
-        elif route in ("escalate", "replan"):
+        if route in ("escalate", "replan"):
             # escalate: retries exhausted — give up.
             # replan:  the approach was wrong, so the partial code is worthless;
             #          start the next attempt from a clean seed.
@@ -120,7 +112,7 @@ def _route_and_cleanup(state: AgentState) -> str:
         # route == "end": the publish node owns the workspace and turns it into a
         #   result branch.  Merging here would edit the working tree, which the
         #   accepted-result contract forbids.
-        # route == "generate": keep the workspace for the next iteration.
+        # generate/next_sprint keep the same tree and original seed manifest.
 
     return route
 
@@ -473,9 +465,6 @@ async def run_task(
     trace_collector = TraceCollector()
     trace_collector.start_trace(task_id)
 
-    # Idempotent: the API layer may already have created this row.
-    await persistence.task_started(task_id=task_id, intent=request, codebase_path=codebase_path)
-
     initial_state: AgentState = {
         "request": request,
         "plan": [],
@@ -508,13 +497,15 @@ async def run_task(
         "structured_trace": {},
         "ablation_profile": profile,
     }
-    validate_or_raise(initial_state)
     try:
+        await persistence.task_started(task_id=task_id, intent=request, codebase_path=codebase_path)
+        validate_or_raise(initial_state)
         # No ablation arm means the default graph; the zero-argument call is also
         # what the fault-injection tests patch.
         graph = get_compiled_graph() if ablation is None else get_compiled_graph(profile)
         try:
-            final_state = await asyncio.wait_for(graph.ainvoke(initial_state), timeout=settings.TIMEOUT_SECONDS)
+            with task_workspace_scope():
+                final_state = await asyncio.wait_for(graph.ainvoke(initial_state), timeout=settings.TIMEOUT_SECONDS)
         except (TimeoutError, DeadlineExceededError) as exc:
             logger.error("Task %s failed with execution_timeout", task_id)
             return failed_state(

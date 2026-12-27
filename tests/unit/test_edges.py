@@ -333,7 +333,8 @@ def test_handle_next_sprint_advances_and_loads_next_criteria():
     assert result["retry_count"] == 0, "the new sprint gets a fresh retry budget"
     assert result["generator_stuck"] is False
     assert result["eval_feedback"] is None
-    assert result["sprint_workspace"] == ""
+    assert result["sprint_workspace"] == state["sprint_workspace"]
+    assert result["preserve_workspace"] is True
     assert result["code_diff"] == ""
 
 

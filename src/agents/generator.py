@@ -266,8 +266,10 @@ class GeneratorAgent(BaseAgent):
                 })
                 break
 
-        # Compute code_diff from sprint workspace
-        code_diff = self._compute_diff(sprint_workspace, codebase_path)
+        # Compare every sprint to the same input, including on replan. Reads
+        # from a changing developer checkout would contaminate the model's diff.
+        origin = SprintWorkspace(codebase_path, str(state.get("task_id", "default")), 1).seed_source()
+        code_diff = self._compute_diff(sprint_workspace, str(origin))
 
         writes_completed = self.loop_controller.writes_completed
 
@@ -325,14 +327,15 @@ class GeneratorAgent(BaseAgent):
         retry_count = state.get("retry_count", 0)
         existing = state.get("sprint_workspace") or ""
         workspace = SprintWorkspace(codebase_path, task_id, sprint)
-        # Snapshot the task's starting state before anything merges, so a later
-        # replan can roll the codebase back instead of re-running Sprint 1 against
-        # an already-completed codebase (缺陷 16).  Idempotent.
-        workspace.ensure_origin_snapshot()
-        if state.get("preserve_workspace") and existing:
+        # Docker attempt names are assigned by the executor. They cannot be
+        # reconstructed from the task ID when a sprint is retried.
+        origin = workspace.seed_source()
+        if existing and (state.get("preserve_workspace") or retry_count):
             workspace.path = Path(existing)
-            return workspace.create(force_reseed=False)
-        return workspace.create(force_reseed=(retry_count == 0))
+            if not workspace.path.is_dir():
+                raise FileNotFoundError("The previous sprint workspace is no longer available")
+            return workspace.create(force_reseed=False, seed_from=origin)
+        return workspace.create(force_reseed=(retry_count == 0), seed_from=origin)
 
     @staticmethod
     def _read_cache_key(tool_name: str, tool_args: dict) -> tuple | None:
@@ -545,6 +548,8 @@ def _iter_text_files(root: str) -> dict[str, str]:
             if fname.endswith(".pyc"):
                 continue
             full = os.path.join(dirpath, fname)
+            if os.path.islink(full) or is_secret_file(full):
+                continue
             try:
                 with open(full, encoding="utf-8") as handle:
                     found[os.path.relpath(full, root)] = handle.read()
