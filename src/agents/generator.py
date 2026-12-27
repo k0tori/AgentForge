@@ -4,6 +4,7 @@ import difflib
 import json
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from langchain_core.messages import ToolMessage
@@ -134,22 +135,25 @@ class GeneratorAgent(BaseAgent):
         retrieval_contexts_new: list[str] = []
         iteration = 0
 
-        # Reset ALL per-attempt state: budgets, repeat counts and the timeout clock
-        # must measure THIS attempt.  Carrying repeat counts across retries is what
-        # made the Generator unable to even read the files it had to fix (缺陷 14).
-        self.loop_controller.reset_for_new_loop(self.llm.total_tokens_used)
+        # A compiled graph can serve overlapping tasks. Keep the template's
+        # configured budgets but isolate the clock, repeat counts, and writes.
+        controller = replace(self.loop_controller)
+        controller.reset_for_new_loop()
+        # The client total also includes other tasks and roles. Charge only
+        # responses actually received by this attempt.
+        attempt_tokens = 0
         stop_reason = "iteration_budget"
 
         while True:
             # Check the three budgets separately so the stop reason is recorded
             # rather than silently ending the loop with no explanation.
-            if not self.loop_controller.check_iteration_budget(iteration):
+            if not controller.check_iteration_budget(iteration):
                 stop_reason = "iteration_budget"
                 break
-            if not self.loop_controller.check_token_budget(self.llm.total_tokens_used):
+            if not controller.check_token_budget(attempt_tokens):
                 stop_reason = "token_budget"
                 break
-            if not self.loop_controller.check_timeout():
+            if not controller.check_timeout():
                 stop_reason = "timeout"
                 break
 
@@ -158,6 +162,9 @@ class GeneratorAgent(BaseAgent):
             # Call LLM with tools
             tools = registry.to_langchain_tools()
             response = await self.record_cost(messages, state, role="generator", tools=tools)
+
+            usage = getattr(response, "usage_metadata", None) or {}
+            attempt_tokens += usage.get("total_tokens", 0)
 
             # If no tool calls, the LLM is done
             if not response.tool_calls:
@@ -188,7 +195,7 @@ class GeneratorAgent(BaseAgent):
                 # Check for repeated actions, then confine every path-bearing tool
                 # to the codebase or the sprint workspace.
                 action_hash = LoopController.hash_action(tool_name, tool_args)
-                if self.loop_controller.should_force_strategy_change(action_hash, tool_name):
+                if controller.should_force_strategy_change(action_hash, tool_name):
                     result_str = self._blocked_message(tool_name, tool_args)
                     blocked = True
                 else:
@@ -205,7 +212,7 @@ class GeneratorAgent(BaseAgent):
                         result_str = f"BLOCKED: {hook_result.reason}"
                         blocked = True
                     else:
-                        self.loop_controller.record_action(action_hash)
+                        controller.record_action(action_hash)
                         self._confine_tool_args(
                             tool_name, tool_args, sprint_workspace, codebase_path
                         )
@@ -228,13 +235,13 @@ class GeneratorAgent(BaseAgent):
                                     # A successful write can change anything
                                     # a later read would return: start clean.
                                     read_cache.clear()
-                        if tool_name == "write_file":
-                            self.loop_controller.register_write()
+                        if tool_name == "write_file" and not result_str.startswith("Error:"):
+                            controller.register_write()
 
                 if blocked:
-                    self.loop_controller.register_block()
+                    controller.register_block()
                 else:
-                    self.loop_controller.register_progress()
+                    controller.register_progress()
 
                 tool_calls_log.append({
                     "tool_name": tool_name,
@@ -252,13 +259,13 @@ class GeneratorAgent(BaseAgent):
             # Stalled loop: nothing but blocked calls.  Stop early instead of
             # burning the remaining budget producing nothing — the graph can then
             # replan rather than repeat an attempt that is provably not working.
-            if self.loop_controller.is_stuck():
+            if controller.is_stuck():
                 stop_reason = "stuck"
                 tool_calls_log.append({
                     "tool_name": "loop_aborted",
                     "args": {},
                     "result": (
-                        f"Loop aborted after {self.loop_controller.consecutive_blocks} "
+                        f"Loop aborted after {controller.consecutive_blocks} "
                         "consecutive blocked tool calls with no progress. "
                         "Remaining budget was deliberately not spent."
                     ),
@@ -271,7 +278,7 @@ class GeneratorAgent(BaseAgent):
         origin = SprintWorkspace(codebase_path, str(state.get("task_id", "default")), 1).seed_source()
         code_diff = self._compute_diff(sprint_workspace, str(origin))
 
-        writes_completed = self.loop_controller.writes_completed
+        writes_completed = controller.writes_completed
 
         return {
             **state,

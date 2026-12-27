@@ -16,12 +16,14 @@ than burning its whole budget producing nothing.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src.agents.generator import GeneratorAgent
 from src.config import settings
+from src.harness.workspace import task_workspace_scope
 from src.workflow.state import AgentState
 
 CONVENTIONS = "# Conventions\n\n- Use snake_case\n"
@@ -75,6 +77,66 @@ def _state(codebase: Path) -> AgentState:
         "final_verdict": None,
         "error": None,
     }
+
+
+async def test_overlapping_tasks_keep_write_counts_and_budgets_separate(tmp_path: Path):
+    source = _make_codebase(tmp_path / "source")
+    paused, resume = asyncio.Event(), asyncio.Event()
+
+    class Interleaved(_ScriptedLLM):
+        async def chat(self, messages, **kwargs):
+            if not paused.is_set():
+                if not self.responses_served:
+                    return await super().chat(messages, **kwargs)
+                paused.set()
+                await resume.wait()
+            return AIMessage(content="done")
+
+    llm = Interleaved("write_file", {"path": "first.py", "content": "answer = 42\n"})
+    agent = GeneratorAgent(llm)
+    with task_workspace_scope():
+        first = asyncio.create_task(agent.execute({**_state(source), "task_id": "first"}))
+        await asyncio.wait_for(paused.wait(), 3)
+        try:
+            second = await agent.execute({**_state(source), "task_id": "second"})
+        finally:
+            resume.set()
+        written = await first
+        assert written["writes_completed"] == 1
+        assert written["generator_stuck"] is False
+        assert second["writes_completed"] == 0
+        assert second["generator_stuck"] is True
+
+
+async def test_token_budget_charges_only_this_attempt(tmp_path: Path):
+    class Metered(_ScriptedLLM):
+        async def chat(self, messages, **kwargs):
+            message = await super().chat(messages, **kwargs)
+            message.usage_metadata = {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5}
+            return message
+
+    llm = Metered("write_file", {"path": "value.py", "content": "value = 1\n"})
+    agent = GeneratorAgent(llm)
+    agent.loop_controller.token_budget = 10
+    with task_workspace_scope():
+        result = await agent.execute(_state(_make_codebase(tmp_path / "repo")))
+    # The fake client reports 100 total tokens per request across roles.
+    assert llm.total_tokens_used == 200
+    assert result["loop_stop_reason"] == "token_budget"
+    assert result["writes_completed"] == 2
+
+
+async def test_failed_write_is_not_counted_as_progress(tmp_path: Path, monkeypatch):
+    async def fail_write(*args):
+        raise OSError("write failed")
+
+    llm = _ScriptedLLM("write_file", {"path": "value.py", "content": "value = 1\n"})
+    agent = GeneratorAgent(llm)
+    monkeypatch.setattr(agent, "_execute_tool_raw", fail_write)
+    with task_workspace_scope():
+        result = await agent.execute(_state(_make_codebase(tmp_path / "repo")))
+    assert result["writes_completed"] == 0
+    assert result["generator_stuck"] is True
 
 
 async def test_read_only_loop_stops_early_and_reports_stuck(tmp_path: Path):
