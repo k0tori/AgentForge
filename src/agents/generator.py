@@ -18,6 +18,7 @@ from src.agents.prompts.generator import (
 from src.harness.evaluation.fresh_context import build_diff_text
 from src.harness.evaluation.ragas import contexts_from_hits
 from src.harness.loop.controller import LoopController
+from src.harness.publish_guard import is_sensitive_path
 from src.harness.safety.hooks import READ_TOOLS, guard_tool_call, is_secret_file
 from src.harness.sandbox.session import sandbox_session
 from src.harness.workspace import IGNORED_NAMES, SprintWorkspace, remap_into_sprint
@@ -555,7 +556,7 @@ def _iter_text_files(root: str) -> dict[str, str]:
             if fname.endswith(".pyc"):
                 continue
             full = os.path.join(dirpath, fname)
-            if os.path.islink(full) or is_secret_file(full):
+            if os.path.islink(full) or is_secret_file(full) or is_sensitive_path(os.path.relpath(full, root)):
                 continue
             try:
                 with open(full, encoding="utf-8") as handle:

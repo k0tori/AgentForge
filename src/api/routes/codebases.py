@@ -18,11 +18,15 @@ async def create_codebase(request: Request) -> dict[str, str]:
         raise HTTPException(status_code=400, detail="invalid content length") from None
     if length is None or length < 1 or length > MAX_GZIP:
         raise HTTPException(status_code=413, detail="codebase archive is too large")
-    payload = await request.body()
-    if len(payload) != length or len(payload) > MAX_GZIP:
+    payload = bytearray()
+    async for chunk in request.stream():
+        if len(payload) + len(chunk) > length:
+            raise HTTPException(status_code=413, detail="codebase archive is too large")
+        payload.extend(chunk)
+    if len(payload) != length:
         raise HTTPException(status_code=413, detail="codebase archive is too large")
     try:
-        path = import_archive(payload)
+        path = import_archive(bytes(payload))
     except CodebaseRejectedError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     return {"codebase_path": path}

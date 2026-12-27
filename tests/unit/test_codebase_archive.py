@@ -38,6 +38,48 @@ def test_pack_rejects_a_repository_without_head(tmp_path: Path):
         pack_repository(repo)
 
 
+def test_pack_excludes_developer_state_and_credentials_but_keeps_source_edits(tmp_path):
+    root = tmp_path / "source"
+    _repo(root)
+    for name in (".env", ".aws/credentials", "credentials.json", ".venv-dev/data", ".agentforge/tasks.sqlite"):
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("excluded")
+    (root / ".env.example").write_text("example")
+    (root / "src" / "new.py").write_text("new = True")
+    with tarfile.open(fileobj=io.BytesIO(pack_repository(root)), mode="r:gz") as archive:
+        names = [name for name in archive.getnames() if not name.startswith(".git/")]
+    assert sorted(names) == [".env.example", "src/keep.py", "src/new.py"]
+
+
+@pytest.mark.parametrize("name", [".", "src/main.py", ".git", "C:/invalid.py"])
+def test_invalid_upload_does_not_inherit_servers_git_head(tmp_path, name):
+    server = tmp_path / "server"
+    _repo(server)
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        info = tarfile.TarInfo(name)
+        info.size = 1
+        archive.addfile(info, io.BytesIO(b"x"))
+    with pytest.raises(CodebaseRejectedError):
+        import_archive(buffer.getvalue(), root=server)
+    assert not list((server / ".agentforge" / "intake").iterdir())
+
+
+def test_streaming_limits_reject_conflicting_entries_and_partial_archives(tmp_path, monkeypatch):
+    root = tmp_path / "source"
+    _repo(root)
+    payload = pack_repository(root)
+    with pytest.raises(CodebaseRejectedError):
+        import_archive(payload[:len(payload) // 2], root=tmp_path)
+    monkeypatch.setattr("src.codebase_archive.MAX_ENTRIES", 1)
+    with pytest.raises(CodebaseRejectedError, match="too many entries"):
+        import_archive(payload, root=tmp_path)
+    with pytest.raises(CodebaseRejectedError, match="too many entries"):
+        pack_repository(root)
+    assert not list((tmp_path / ".agentforge" / "intake").iterdir())
+
+
 def test_pack_rejects_a_symlink(tmp_path: Path):
     repo = tmp_path / "repo"
     _repo(repo)

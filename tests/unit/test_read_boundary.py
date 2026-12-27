@@ -184,6 +184,29 @@ def test_search_code_skips_secret_files_and_symlink_escapes(tmp_path: Path):
     assert "outside" not in result
 
 
+def test_evaluator_and_diff_exclude_links_and_private_files(tmp_path: Path):
+    from src.agents.generator import _iter_text_files
+    from src.harness.evaluation.fresh_context import build_state_digest
+
+    work = tmp_path / "work"
+    private = work / "src" / ".ssh"
+    private.mkdir(parents=True)
+    (private / "data.py").write_text("private body")
+    (work / "src" / "ok.py").write_text("visible = True")
+    (work / "src" / "credentials.json").write_text("private body")
+    assert "private body" not in str(_iter_text_files(str(work)))
+    assert "private body" not in build_state_digest(str(work), 4000)
+    assert "visible = True" in build_state_digest(str(work), 4000)
+    external = tmp_path / "elsewhere.py"
+    external.write_text("external body")
+    try:
+        (work / "src" / "link.py").symlink_to(external)
+    except OSError:
+        pytest.skip("cannot create symlinks on this platform")
+    assert "external body" not in str(_iter_text_files(str(work)))
+    assert "external body" not in build_state_digest(str(work), 4000)
+
+
 def test_search_marker_passthrough_works(tmp_path: Path):
     """Regression: search_marker already passed allowed_workspace= to a
     signature that did not accept it (and declared a list return type for a

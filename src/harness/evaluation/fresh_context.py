@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.harness.publish_guard import is_sensitive_path
 from src.harness.workspace import is_ignored
 
 # ---------------------------------------------------------------------------
@@ -148,10 +149,13 @@ def build_state_digest(workspace: str, max_chars: int) -> str:
     files: list[Path] = []
     for sub in DIGEST_DIRS:
         base = root / sub
-        if not base.is_dir():
+        if base.is_symlink() or not base.is_dir():
             continue
         for path in sorted(base.rglob("*.py")):
-            if is_ignored(path.relative_to(root)):
+            relative = path.relative_to(root)
+            if path.is_symlink() or not path.is_file():
+                continue
+            if is_ignored(relative) or is_sensitive_path(relative.as_posix()):
                 continue
             files.append(path)
 
