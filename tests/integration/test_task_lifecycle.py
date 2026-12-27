@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -18,12 +19,16 @@ from src.api.task_manager import TaskManager, TaskStatus
 from src.main import app
 
 _AUTH = {"X-API-Key": "test-api-key"}
+_TOY_REPO = Path(__file__).resolve().parents[2] / "toy-repo"
 
 
 def _copy_toy_repo(*, commit: bool = True) -> Path:
     """Copy toy-repo. Publish needs a committed repo, so the default commits the copy."""
     destination = Path.cwd() / ".agentforge" / "it" / uuid.uuid4().hex
-    shutil.copytree(Path.cwd() / "toy-repo", destination, ignore=shutil.ignore_patterns(".git"))
+    shutil.copytree(
+        _TOY_REPO, destination,
+        ignore=shutil.ignore_patterns(".git", ".venv*", "venv", "__pycache__", ".*cache*", ".env"),
+    )
     if commit:
         subprocess.run(["git", "init", "-b", "main"], cwd=destination, check=True, capture_output=True)
         git = ["git", "-c", "user.email=test@local", "-c", "user.name=test", "-c", "commit.gpgsign=false"]
@@ -69,9 +74,16 @@ def task_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("src.config.settings.TASK_DB_PATH", str(database))
     monkeypatch.setattr("src.config.settings.DETERMINISTIC_EXECUTOR", True)
     monkeypatch.setattr("src.config.settings.API_KEY", _AUTH["X-API-Key"])
-    task_manager.bind(str(database))
-    yield database
-    task_manager.use_memory()
+    # A git checkout contains read-only objects on Windows. Own all test
+    # checkouts under one disposable root, including partial setup failures.
+    # Restore cwd before TemporaryDirectory handles those read-only files.
+    with tempfile.TemporaryDirectory(dir=tmp_path) as scratch, monkeypatch.context() as isolated:
+        isolated.chdir(scratch)
+        task_manager.bind(str(database))
+        try:
+            yield database
+        finally:
+            task_manager.use_memory()
 
 
 @pytest.mark.asyncio
@@ -291,6 +303,7 @@ async def test_deterministic_executor_is_disabled_unless_enabled(task_db: Path, 
 
 @pytest.mark.asyncio
 async def test_deterministic_codebase_must_stay_under_agentforge(task_db: Path):
+    (Path.cwd() / "toy-repo").mkdir()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test", headers=_AUTH) as client:
         created = await client.post(
