@@ -35,7 +35,8 @@ async def pg_factory():
             await conn.run_sync(SQLModel.metadata.create_all)
     except Exception as exc:  # pragma: no cover - depends on the environment
         await engine.dispose()
-        pytest.skip(f"PostgreSQL not reachable at {settings.DATABASE_URL}: {exc}")
+        # Connection strings and driver messages can contain credentials.
+        pytest.skip(f"PostgreSQL setup unavailable ({type(exc).__name__})")
 
     yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     await engine.dispose()

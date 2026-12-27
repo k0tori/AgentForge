@@ -56,20 +56,31 @@ def test_real_model_smoke_stays_out_of_the_default_suite() -> None:
 
 
 class _FakeItem:
-    def __init__(self) -> None:
+    def __init__(self, path: str, *, real_model: bool = False) -> None:
+        self.path = REPO_ROOT / "tests" / path
+        self.real_model = real_model
         self.markers: list[pytest.Mark] = []
+
+    def get_closest_marker(self, name: str):
+        return pytest.mark.real_model if name == "real_model" and self.real_model else None
 
     def add_marker(self, marker: pytest.Mark) -> None:
         self.markers.append(marker)
 
 
-def test_hook_skips_every_collected_item_without_a_credential(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A gate that only skips some items still bills the rest."""
+def test_only_model_tests_are_skipped_in_a_mixed_session(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "")
-    items = [_FakeItem(), _FakeItem()]
+    smoke = [
+        _FakeItem("e2e/test_real_deepseek.py", real_model=True),
+        _FakeItem("e2e/nested/test_unmarked.py"),
+        _FakeItem("integration/test_paid.py", real_model=True),
+    ]
+    offline = [_FakeItem("unit/test_state.py"), _FakeItem("integration/test_task_lifecycle.py")]
+    items = [*offline, *smoke]
     pytest_collection_modifyitems(config=None, items=items)  # type: ignore[arg-type]
 
-    for item in items:
+    assert all(not item.markers for item in offline)
+    for item in smoke:
         assert len(item.markers) == 1
         assert item.markers[0].name == "skip"
         assert item.markers[0].kwargs["reason"] == SKIP_REASON
@@ -77,6 +88,6 @@ def test_hook_skips_every_collected_item_without_a_credential(monkeypatch: pytes
 
 def test_hook_leaves_items_untouched_when_a_credential_is_present(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "already-present")
-    items = [_FakeItem()]
+    items = [_FakeItem("e2e/test_real_deepseek.py", real_model=True)]
     pytest_collection_modifyitems(config=None, items=items)  # type: ignore[arg-type]
     assert items[0].markers == []

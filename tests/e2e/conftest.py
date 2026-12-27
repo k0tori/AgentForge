@@ -12,10 +12,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from src.config import has_model_credential
 
+E2E_DIR = Path(__file__).resolve().parent
 SKIP_REASON = "real-model smoke not run: no DEEPSEEK_API_KEY is present"
 
 
@@ -32,5 +35,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if reason is None:
         return
     skip = pytest.mark.skip(reason=reason)
+    # pytest passes the entire session to this hook, including unit tests
+    # collected outside this conftest's directory. Keep the gate fail-closed
+    # for every file here, even if a new smoke test forgot its marker.
     for item in items:
-        item.add_marker(skip)
+        if item.path.resolve().is_relative_to(E2E_DIR) or item.get_closest_marker("real_model") is not None:
+            item.add_marker(skip)

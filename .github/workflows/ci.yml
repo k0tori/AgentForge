@@ -7,6 +7,17 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: agentforge
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agentforge"
+          --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,10 +32,21 @@ jobs:
           pip install email-validator
       - name: Lint
         run: ruff check src toy-repo/src tests
-      - name: Test AgentForge
-        run: pytest -m "not integration"
-      - name: M1 task lifecycle
-        run: pytest tests/integration/test_task_lifecycle.py tests/integration/test_task_processes.py tests/integration/test_pge_failures.py tests/unit/test_failure_reporting.py
+      - name: Test AgentForge and PostgreSQL without paid calls
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/agentforge
+        run: |
+          pytest -m "not sandbox and not stack and not real_model" --junitxml=offline.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = list(ET.parse("offline.xml").iter("testcase"))
+          for prefix in ("tests.unit.", "tests.integration.", "tests.integration.test_persistence_pg", "tests.validation."):
+              group = [c for c in cases if c.get("classname", "").startswith(prefix)]
+              executed = sum(c.find("skipped") is None for c in group)
+              print(f"{prefix}: ran {executed}/{len(group)}")
+              if not executed or (prefix.endswith("_pg") and executed != len(group)):
+                  raise SystemExit(f"Missing test evidence for {prefix}")
+          PY
       - name: Test toy-repo
         working-directory: toy-repo
         run: pytest
