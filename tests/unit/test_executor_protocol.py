@@ -56,21 +56,27 @@ def test_workspace_root_rejects_a_writable_parent_and_a_symlink(tmp_path: Path):
     root = tmp_path / "var" / "lib" / "agentforge" / "workspaces"
     root.mkdir(parents=True)
     root.chmod(0o755)
-    checked = assert_workspace_root(root, 10002, 10002)
+    # The fixture owner models the executor. When the suite itself runs as
+    # the API image's UID, use another UID for the simulated API.
+    api_uid = 10002 if os.geteuid() != 10002 else 10003
+    api_gid = 10002 if os.getegid() != 10002 else 10003
+    with pytest.raises(SandboxUnavailableError):
+        assert_workspace_root(root, os.geteuid(), os.getegid())
+    checked = assert_workspace_root(root, api_uid, api_gid)
     name = "ab" * 16
     (checked / name).mkdir(mode=0o700)
-    descriptor, opened = open_attempt(checked, name, 10002, 10002)
+    descriptor, opened = open_attempt(checked, name, api_uid, api_gid)
     os.close(descriptor)
     assert opened == checked / name
     link_name = "cd" * 16
     (checked / link_name).symlink_to(name)
     with pytest.raises(SandboxUnavailableError):
-        open_attempt(checked, link_name, 10002, 10002)
+        open_attempt(checked, link_name, api_uid, api_gid)
     with pytest.raises(SandboxUnavailableError):
-        open_attempt(checked, "..", 10002, 10002)
+        open_attempt(checked, "..", api_uid, api_gid)
     root.chmod(0o777)
     with pytest.raises(SandboxUnavailableError):
-        assert_workspace_root(root, 10002, 10002)
+        assert_workspace_root(root, api_uid, api_gid)
 
 
 def test_missing_or_illegal_executor_id_does_not_select_a_cleanup_domain(monkeypatch):

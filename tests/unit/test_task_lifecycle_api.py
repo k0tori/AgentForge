@@ -501,6 +501,7 @@ def test_http_batch_delete_requires_the_api_key(monkeypatch: pytest.MonkeyPatch)
 def test_http_batch_delete_persistence_failure_is_per_id(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.setattr(tasks_route.settings, "ENABLE_PERSISTENCE", True)
     bad = _task("pg will fail")
     task_manager.set_result(bad, {"final_verdict": "PASS"})
     good = _task("pg fine")

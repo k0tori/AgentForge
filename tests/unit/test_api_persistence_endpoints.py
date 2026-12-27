@@ -23,7 +23,8 @@ from src.storage import repositories as repo
 
 
 @pytest.fixture
-async def session():
+async def session(monkeypatch):
+    monkeypatch.setattr(settings, "ENABLE_PERSISTENCE", True)
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)

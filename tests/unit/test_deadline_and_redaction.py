@@ -46,7 +46,7 @@ def test_failed_task_cannot_be_rewritten_as_success(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_streamed_event_and_log_drop_the_fake_secret(tmp_path: Path, capsys):
+async def test_streamed_event_and_log_drop_the_fake_secret(tmp_path: Path, capsys, monkeypatch):
     manager = TaskManager()
     manager.bind(str(tmp_path / "tasks.sqlite"))
     task = manager.create_task("stream", str(tmp_path))
@@ -56,6 +56,11 @@ async def test_streamed_event_and_log_drop_the_fake_secret(tmp_path: Path, capsy
         events.append(event)
         break
     assert SECRET not in str(events)
+    # setup_logging replaces the root handlers. Do not leak a handler
+    # pointing at this test's temporary stdout into the rest of the suite.
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", list(root.handlers))
+    monkeypatch.setattr(root, "level", root.level)
     setup_logging()
     logging.getLogger("redaction-test").error("model said %s", SECRET)
     captured = capsys.readouterr().out
