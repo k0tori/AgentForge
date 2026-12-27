@@ -6,6 +6,7 @@ import binascii
 import hashlib
 import io
 import json
+import logging
 import stat
 import sys
 import tempfile
@@ -18,6 +19,8 @@ from src.harness.ablation.fixture import copy_fixture
 from src.harness.ablation.measure import count_test_functions, measure_codebase, measure_tag_api, task_satisfied
 from src.harness.publish_guard import is_sensitive_path
 from src.harness.workspace import _git
+
+logger = logging.getLogger(__name__)
 
 
 def save_snapshot(repo: Path, output: Path) -> str:
@@ -86,9 +89,10 @@ def main() -> int:
         data = base64.b64decode(sys.stdin.buffer.read(4 * ((MAX_GZIP + 2) // 3) + 1), validate=True)
         result = verify_snapshot(data)
     except (OSError, RuntimeError, ValueError, binascii.Error, zipfile.BadZipFile) as exc:
-        print(f"Archive verification failed ({type(exc).__name__})", file=sys.stderr)
+        logger.error("Archive verification failed (%s)", type(exc).__name__)
         return 2
-    print("ARCHIVE_CHECK " + json.dumps(result, ensure_ascii=True))
+    # Only the machine-readable result belongs on the launcher's stdout.
+    sys.stdout.write("ARCHIVE_CHECK " + json.dumps(result, ensure_ascii=True) + "\n")
     return 0
 
 

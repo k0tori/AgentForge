@@ -50,6 +50,9 @@ jobs:
           python - <<'PY'
           import xml.etree.ElementTree as ET
           cases = list(ET.parse("offline.xml").iter("testcase"))
+          xfailed = [case.get("name") for case in cases if case.find("skipped[@type='pytest.xfail']") is not None]
+          if xfailed:
+              raise SystemExit(f"Unexpected regressions marked xfail: {xfailed}")
           for prefix in ("tests.unit.", "tests.integration.", "tests.validation.",
                          "tests.integration.test_persistence_pg", "tests.integration.test_retrieval_pg"):
               group = [c for c in cases if c.get("classname", "").startswith(prefix)]

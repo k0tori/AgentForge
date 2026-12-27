@@ -104,3 +104,16 @@ def test_launcher_rejects_an_unrelated_snapshot_digest(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, "_docker", lambda *a, **k: 'ARCHIVE_CHECK {"sha256":"other","accepted":true}')
     with pytest.raises(RuntimeError, match="changed"):
         launcher._replay("container", [path])
+
+
+def test_verification_protocol_keeps_errors_out_of_the_result(monkeypatch, capsys, caplog):
+    def source(data):
+        return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8")
+
+    monkeypatch.setattr(archive.sys, "stdin", source(base64.b64encode(b"snapshot")))
+    monkeypatch.setattr(archive, "verify_snapshot", lambda data: {"accepted": data == b"snapshot"})
+    assert archive.main() == 0
+    assert capsys.readouterr().out == 'ARCHIVE_CHECK {"accepted": true}\n'
+    monkeypatch.setattr(archive.sys, "stdin", source(b"invalid!"))
+    assert archive.main() == 2
+    assert not capsys.readouterr().out and "verification failed" in caplog.text
