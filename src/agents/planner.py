@@ -76,11 +76,20 @@ def _parse_criteria(raw: object, limit: int, sprint_id: int = 1) -> list[Criteri
             continue
         if not item.get("id") or not item.get("description"):
             continue
+        check = item.get("verification")
+        verification = None
+        if isinstance(check, dict):
+            if check.get("type") in ("suite", "collects", "inspection"):
+                verification = {"type": check["type"]}
+            elif check.get("type") == "tests" and isinstance(check.get("node_ids"), list):
+                nodes = [n for n in check["node_ids"] if isinstance(n, str) and n.strip()]
+                verification = {"type": "tests", "node_ids": nodes}
         try:
             out.append(Criterion(
                 id=str(item["id"]),
                 description=str(item["description"]),
                 sprint_id=sprint_id,
+                verification=verification,
             ))
         except ValueError:
             continue
@@ -194,10 +203,10 @@ class PlannerAgent(BaseAgent):
         # FINAL sprint.  Putting them on every sprint would fail intermediate
         # sprints for leaving the project mid-flight, which is legitimate.
         final = steps[-1]
-        final.criteria = _dedupe(final.criteria + [
-            Criterion(id=m["id"], description=m["description"], sprint_id=final.id)
-            for m in MANDATORY_CRITERIA
-        ])
+        # A model-supplied criterion must not override a reserved check by ID.
+        reserved = {m["id"] for m in MANDATORY_CRITERIA}
+        final.criteria = _dedupe([c for c in final.criteria if c.id not in reserved])
+        final.criteria.extend(Criterion(**m, sprint_id=final.id) for m in MANDATORY_CRITERIA)
 
         return [step.model_dump() for step in steps]
 
@@ -216,7 +225,7 @@ class PlannerAgent(BaseAgent):
         # still tagged with its old sprint would be filtered out of the active
         # contract and never judged.
         restamped = [
-            Criterion(id=c.id, description=c.description, sprint_id=1) for c in _dedupe(merged)
+            c.model_copy(update={"sprint_id": 1}) for c in _dedupe(merged)
         ]
         return Step(
             id=1,

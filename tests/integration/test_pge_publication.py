@@ -98,6 +98,7 @@ async def test_two_sprints_only_publish_the_combined_verified_tree(source, monke
     if not correct:
         assert result["final_verdict"] == "FAIL"
         assert not result["sensors_passed"]
+        assert any(issue["criterion_id"] == "mandatory-tests-pass" for issue in result["evidence_issues"])
         assert _git(source, "branch", "--list", branch) == ""
         return
     assert result["final_verdict"] == "PASS", result.get("error")

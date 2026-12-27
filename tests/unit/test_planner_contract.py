@@ -101,6 +101,20 @@ async def test_mandatory_criteria_are_not_duplicated(tmp_path: Path):
     ids = [c["id"] for c in result["sprint_contract"]]
 
     assert len(ids) == len(set(ids)), "duplicate criterion ids"
+    actual = {c["id"]: c["verification"] for c in result["sprint_contract"]}
+    assert actual == {m["id"]: m["verification"] for m in MANDATORY_CRITERIA}
+
+
+def test_reserved_ids_cannot_replace_verification_and_bound_tests_survive_collapse():
+    plan = PlannerAgent(_JsonLLM({}))._build_plan({
+        "sprint_contract": [
+            {"id": "mandatory-tests-pass", "description": "override", "verification": {"type": "inspection"}},
+            {"id": "specific", "description": "rule", "verification": {"type": "tests", "node_ids": ["test_a::ok"]}},
+        ]
+    })
+    checks = {c["id"]: c["verification"] for c in plan[0]["criteria"]}
+    assert checks["mandatory-tests-pass"] == {"type": "suite"}
+    assert checks["specific"] == {"type": "tests", "node_ids": ["test_a::ok"]}
 
 
 async def test_mandatory_criteria_survive_the_cap(tmp_path: Path):

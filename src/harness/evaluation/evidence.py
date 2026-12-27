@@ -62,7 +62,7 @@ def _tests_sensor(sensor_results: dict) -> dict | None:
     return tests if isinstance(tests, dict) else None
 
 
-def _suite_green(sensor_results: dict) -> bool | None:
+def suite_green(sensor_results: dict) -> bool | None:
     """Whether the whole suite passed, or ``None`` when there is no measurement.
 
     ``exit_code`` is checked alongside the failure count on purpose: a
@@ -72,7 +72,9 @@ def _suite_green(sensor_results: dict) -> bool | None:
     tests = _tests_sensor(sensor_results)
     if tests is None:
         return None
-    return tests.get("failed") == 0 and tests.get("exit_code") == 0
+    # pytest can return zero when every collected test was skipped.
+    passed = tests.get("passed")
+    return type(passed) is int and passed > 0 and tests.get("failed") == 0 and tests.get("exit_code") == 0
 
 
 def check_evidence_chain(contract: list[dict], sensor_results: dict) -> list[EvidenceIssue]:
@@ -82,7 +84,7 @@ def check_evidence_chain(contract: list[dict], sensor_results: dict) -> list[Evi
     :func:`enforce_evidence_chain` for that.
     """
     issues: list[EvidenceIssue] = []
-    green = _suite_green(sensor_results)
+    green = suite_green(sensor_results)
     tests = _tests_sensor(sensor_results)
     failed_tests = set((tests or {}).get("failed_tests") or [])
 
@@ -127,12 +129,12 @@ def check_evidence_chain(contract: list[dict], sensor_results: dict) -> list[Evi
                         EvidenceIssue(cid, UNSUPPORTED, "bound to tests, but no sensor output")
                     )
             elif kind == "collects":
-                if tests is not None and tests.get("exit_code") == 4:
+                if tests is not None and tests.get("exit_code") not in (0, 1):
                     issues.append(
                         EvidenceIssue(
                             cid,
                             CONTRADICTION,
-                            "marked PASS but the suite could not even be collected (exit 4)",
+                            f"marked PASS but collection was not confirmed (exit {tests.get('exit_code')})",
                         )
                     )
             elif not evidence:

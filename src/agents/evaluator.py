@@ -11,6 +11,7 @@ from src.harness.evaluation.evidence import (
     CONTRADICTION,
     EvidenceIssue,
     enforce_evidence_chain,
+    suite_green,
 )
 from src.harness.evaluation.fresh_context import (
     FreshContextEvaluator,
@@ -84,11 +85,11 @@ def assess_sensors(sensor_results: dict) -> tuple[bool, str]:
         notes.append("Tests did not run.")
     else:
         exit_code = tests.get("exit_code", 1)
-        failed = int(tests.get("failed", 0) or 0)
-        if exit_code != 0 or failed:
+        failed = tests.get("failed")
+        if not suite_green(sensor_results):
             ok = False
             notes.append(
-                f"Tests failed (exit={exit_code}, passed={tests.get('passed', 0)}, failed={failed})."
+                f"Tests did not confirm a pass (exit={exit_code}, passed={tests.get('passed', 0)}, failed={failed})."
             )
             output = tests.get("output") or ""
             if output:
@@ -213,7 +214,9 @@ class EvaluatorAgent(BaseAgent):
             if criterion.get("id") not in active_ids:
                 updated_contract.append(criterion)
                 continue
-            c = Criterion(**criterion)
+            # A retry may change earlier passing work. Missing judgements
+            # must not inherit a previous PASS or its evidence.
+            c = Criterion(**{**criterion, "status": "FAIL", "evidence": ""})
             for eval_criterion in result.get("criteria_results", []):
                 if eval_criterion.get("id") == c.id:
                     raw_status = eval_criterion.get("status", "FAIL")
