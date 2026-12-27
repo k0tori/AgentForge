@@ -24,6 +24,8 @@ pytestmark = [pytest.mark.stack, pytest.mark.integration]
 
 ROOT = Path(__file__).resolve().parents[2]
 KEY = "agentforge-local-dev-key"
+API_PORT = int(os.getenv("AGENTFORGE_API_PORT") or "8000")
+BASE_URL = f"http://127.0.0.1:{API_PORT}"
 DOCUMENTED = ("docker", "compose", "up", "-d", "--build")
 
 
@@ -63,7 +65,7 @@ def _http(method: str, path: str, body: dict | None = None, key: str | None = KE
     headers = {"Content-Type": "application/json"}
     if key is not None:
         headers["X-API-Key"] = key
-    request = urllib.request.Request(f"http://127.0.0.1:8000{path}", data=data, headers=headers, method=method)
+    request = urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.status, response.read().decode()
@@ -648,7 +650,7 @@ def _import_noncompleted_bundle(env: dict[str, str], task: dict, info: dict) -> 
                 sys.executable, "-m", "src.cli",
                 "--import-task", str(task["task_id"]),
                 "--codebase", str(repo),
-                "--api-url", "http://127.0.0.1:8000",
+                "--api-url", BASE_URL,
                 "--api-key", KEY,
             ],
             cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, env=env,
@@ -696,7 +698,7 @@ def _submit_cli_result(env: dict[str, str]) -> dict[str, str]:
             [
                 sys.executable, "-m", "src.cli", "Add a kept helper before the API is recreated",
                 "--codebase", str(repo),
-                "--api-url", "http://127.0.0.1:8000",
+                "--api-url", BASE_URL,
                 "--api-key", KEY,
                 "--change-path", "src/kept.py",
                 "--change-content", 'def kept() -> str:\n    return "yes"\n',
@@ -733,7 +735,7 @@ def _import_restored_bundle(env: dict[str, str], persisted: dict[str, str]) -> N
                 sys.executable, "-m", "src.cli",
                 "--import-task", persisted["task_id"],
                 "--codebase", str(repo),
-                "--api-url", "http://127.0.0.1:8000",
+                "--api-url", BASE_URL,
                 "--api-key", KEY,
             ],
             cwd=ROOT, capture_output=True, text=True, timeout=60, check=False, env=env,
@@ -812,7 +814,7 @@ def _http_bytes(path: str, key: str | None = KEY) -> tuple[int, bytes]:
     headers = {}
     if key is not None:
         headers["X-API-Key"] = key
-    request = urllib.request.Request(f"http://127.0.0.1:8000{path}", headers=headers, method="GET")
+    request = urllib.request.Request(f"{BASE_URL}{path}", headers=headers, method="GET")
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.status, response.read()
@@ -839,7 +841,7 @@ def _cli_on_host_repository(project: str, env: dict[str, str]) -> None:
             [
                 sys.executable, "-m", "src.cli", "Add a ping helper without a model",
                 "--codebase", str(repo),
-                "--api-url", "http://127.0.0.1:8000",
+                "--api-url", BASE_URL,
                 "--api-key", "wrong-key",
                 "--push",
                 "--change-path", "src/ping.py",
@@ -856,7 +858,7 @@ def _cli_on_host_repository(project: str, env: dict[str, str]) -> None:
             [
                 sys.executable, "-m", "src.cli", "Add a ping helper without a model",
                 "--codebase", str(repo),
-                "--api-url", "http://127.0.0.1:8000",
+                "--api-url", BASE_URL,
                 "--api-key", "",
                 "--change-path", "src/ping.py",
                 "--change-content", "def ping() -> str:\n    return \"pong\"\n",
@@ -872,7 +874,7 @@ def _cli_on_host_repository(project: str, env: dict[str, str]) -> None:
             [
                 sys.executable, "-m", "src.cli", "Add a ping helper without a model",
                 "--codebase", str(repo),
-                "--api-url", "http://127.0.0.1:8000",
+                "--api-url", BASE_URL,
                 "--api-key", KEY,
                 "--change-path", "src/ping.py",
                 "--change-content", "def ping() -> str:\n    return \"pong\"\n",
@@ -924,7 +926,7 @@ def _cli_on_host_repository(project: str, env: dict[str, str]) -> None:
                 sys.executable, "-m", "src.cli",
                 "--import-task", body["task_id"],
                 "--codebase", str(repo),
-                "--api-url", "http://127.0.0.1:8000",
+                "--api-url", BASE_URL,
                 "--api-key", KEY,
                 "--push",
             ],
@@ -946,7 +948,7 @@ def _cli_on_host_repository(project: str, env: dict[str, str]) -> None:
             [
                 sys.executable, "-m", "src.cli", "Add a second helper without a model",
                 "--codebase", str(repo),
-                "--api-url", "http://127.0.0.1:8000",
+                "--api-url", BASE_URL,
                 "--api-key", KEY,
                 "--push",
                 "--change-path", "src/pong.py",
@@ -994,7 +996,7 @@ def _cli_on_host_repository(project: str, env: dict[str, str]) -> None:
                 sys.executable, "-m", "src.cli",
                 "--import-task", pushed_body["task_id"],
                 "--codebase", str(repo),
-                "--api-url", "http://127.0.0.1:8000",
+                "--api-url", BASE_URL,
                 "--api-key", KEY,
                 "--push",
             ],
@@ -1059,7 +1061,7 @@ def _local_refs(repo: Path) -> str:
 
 def _read_sse(path: str) -> str:
     """Read the terminal SSE payload. A closed stream is not a host fallback."""
-    conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=20)
+    conn = http.client.HTTPConnection("127.0.0.1", API_PORT, timeout=20)
     try:
         conn.request("GET", path, headers={"X-API-Key": KEY, "Accept": "text/event-stream"})
         response = conn.getresponse()

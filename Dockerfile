@@ -7,12 +7,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml ./
+
+# Keep expensive CPU wheels cached across code-only rebuilds.
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
+    && python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > /tmp/requirements.txt \
+    && pip install --no-cache-dir -r /tmp/requirements.txt
+
 COPY src ./src
 COPY toy-repo ./toy-repo
-
-# Install CPU torch before the project so sentence-transformers does not pull CUDA wheels.
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
-    && pip install --no-cache-dir .
+RUN pip install --no-cache-dir --no-deps . && pip check
 
 ENV TOY_REPO_PATH=/app/toy-repo \
     TASK_DB_PATH=/var/lib/agentforge/tasks.sqlite \

@@ -1,7 +1,12 @@
 # Minimal image for untrusted pytest/ruff. No Docker client, no agent code, no secrets.
 FROM python:3.12-slim-bookworm
 
-RUN pip install --no-cache-dir "pytest>=8.0.0" "ruff>=0.8.0" \
+# Pre-install the bundled demo's test dependencies at build time. Never
+# install dependencies from user submissions inside the offline sandbox.
+COPY toy-repo/pyproject.toml /tmp/toy.toml
+RUN python -c 'import tomllib; p = tomllib.load(open("/tmp/toy.toml", "rb"))["project"]; print(*p["dependencies"], *p["optional-dependencies"]["dev"], sep="\n")' > /tmp/requirements.txt \
+    && pip install --no-cache-dir -r /tmp/requirements.txt \
+    && pip check \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin sandbox
 
 WORKDIR /workspace

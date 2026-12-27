@@ -1,5 +1,12 @@
 .git
-.venv
+.venv*
+.env*
+.agentforge
+.coverage*
+.ruff_cache
+.github
+.workbuddy-ai
+**/.git
 venv
 **/__pycache__
 **/*.pyc

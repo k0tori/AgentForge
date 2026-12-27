@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import textwrap
 import time
@@ -119,6 +120,25 @@ def test_container_runs_pytest_without_host_secrets_or_socket(tmp_path: Path, mo
     )
     assert leftover.stdout.strip() == ""
     assert os.environ["DEEPSEEK_API_KEY"] == "host-only-secret"
+
+
+def test_offline_sandbox_runs_the_bundled_toy_suite(tmp_path: Path, monkeypatch):
+    """Validate the same dependencies and command used by the real evaluator."""
+    _require_docker()
+    _build_image()
+    monkeypatch.setattr("src.config.settings.SANDBOX_IMAGE", IMAGE)
+    source = Path(__file__).resolve().parents[2] / "toy-repo"
+    workspace = shutil.copytree(
+        source, tmp_path / "workspace", ignore=shutil.ignore_patterns(".venv*", ".*cache*", "__pycache__", ".env")
+    )
+    result = execute_in_docker(
+        ["python", "-m", "pytest", "-v", "--tb=short"],
+        workspace=str(workspace),
+        timeout=90,
+        attempt_id=f"toy-{uuid.uuid4().hex[:8]}",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "passed" in result.stdout
 
 
 def test_deadline_kills_the_running_container(tmp_path: Path, monkeypatch):
