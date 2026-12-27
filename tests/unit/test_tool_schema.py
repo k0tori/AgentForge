@@ -50,6 +50,26 @@ def test_integer_parameters_are_declared_as_integers():
 
 def test_string_parameters_are_still_strings():
     assert _properties("read_file")["path"]["type"] == "string"
+    assert _properties("read_file")["offset"]["type"] == "integer"
+    for name in ("read_file", "list_directory", "search_code"):
+        assert "allowed_workspace" not in _properties(name)
+
+
+async def test_read_pages_cover_unicode_source_and_enforce_the_same_boundary(tmp_path):
+    from src.tools.file_ops import READ_PAGE_CHARS, read_file
+
+    content = "计算" * (READ_PAGE_CHARS // 2) + "done"
+    path = tmp_path / "file.py"
+    path.write_text(content, encoding="utf-8")
+    assert read_file(str(path)) == content
+    first = await registry.execute("read_file", path=str(path), allowed_workspace=str(tmp_path))
+    assert first.startswith(content[:READ_PAGE_CHARS]) and f"offset={READ_PAGE_CHARS}" in first
+    last = await registry.execute("read_file", path=str(path), offset=str(READ_PAGE_CHARS))
+    assert last == "done"
+    with pytest.raises(ValueError, match="offset"):
+        await registry.execute("read_file", path=str(path), offset=-1)
+    with pytest.raises(PermissionError):
+        await registry.execute("read_file", path=str(path), allowed_workspace=str(tmp_path / "nested"), offset=5)
 
 
 def test_every_tool_schema_matches_its_signature():

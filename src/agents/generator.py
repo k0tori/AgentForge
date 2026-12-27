@@ -7,10 +7,11 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 
 from src.agents.base import BaseAgent
 from src.agents.prompts.generator import (
+    BARE_SYSTEM_PROMPT,
     GENERATOR_RETRY_PROMPT,
     GENERATOR_SYSTEM_PROMPT,
     GENERATOR_USER_PROMPT,
@@ -18,7 +19,7 @@ from src.agents.prompts.generator import (
 from src.harness.evaluation.fresh_context import build_diff_text
 from src.harness.evaluation.ragas import contexts_from_hits
 from src.harness.loop.controller import LoopController
-from src.harness.publish_guard import is_sensitive_path
+from src.harness.publish_guard import SEED_MANIFEST, is_sensitive_path
 from src.harness.safety.hooks import READ_TOOLS, guard_tool_call, is_secret_file
 from src.harness.sandbox.session import sandbox_session
 from src.harness.workspace import IGNORED_NAMES, SprintWorkspace, remap_into_sprint
@@ -80,32 +81,27 @@ class GeneratorAgent(BaseAgent):
             except FileNotFoundError:
                 conventions = "No conventions found."
 
-        # Build prompt.  An ablation arm without a Planner gets no contract at
-        # all — and saying so explicitly is the honest condition, rather than
-        # handing it an empty list it might read as "nothing to satisfy".
+        # A planner-less run has no step description. Its only task definition
+        # is the original request, with the same workspace and tool boundaries.
         if profile is not None and not profile.planner:
-            contract_text = "(no acceptance contract — implement the request as you judge best)"
+            system = BARE_SYSTEM_PROMPT.format(sprint_workspace=sprint_workspace)
+            user = state["request"]
         else:
-            contract_text = json.dumps(contract, indent=2)
-        eval_feedback_section = ""
-        if eval_feedback:
-            eval_feedback_section = GENERATOR_RETRY_PROMPT.format(eval_feedback=eval_feedback)
-
-        system = GENERATOR_SYSTEM_PROMPT.format(
-            sprint_workspace=sprint_workspace,
-            sprint_contract=contract_text,
-            conventions=self._truncate(conventions),
-            eval_feedback_section=eval_feedback_section,
-        )
-        user = GENERATOR_USER_PROMPT.format(
-            sprint_number=current_sprint,
-            sprint_goal=sprint_goal,
-            # The original codebase path is deliberately NOT passed: the prompt
-            # used to hand the Generator concrete read_file() examples pointing
-            # into it, and measurement showed that is where the majority of its
-            # reads went (缺陷 19).  The workspace is a complete copy, so nothing
-            # is lost.
-            sprint_workspace=sprint_workspace,
+            feedback = GENERATOR_RETRY_PROMPT.format(eval_feedback=eval_feedback) if eval_feedback else ""
+            system = GENERATOR_SYSTEM_PROMPT.format(
+                sprint_workspace=sprint_workspace,
+                sprint_contract=json.dumps(contract, indent=2),
+                conventions=self._truncate(conventions),
+                eval_feedback_section=feedback,
+            )
+            user = GENERATOR_USER_PROMPT.format(
+                sprint_number=current_sprint,
+                sprint_goal=sprint_goal,
+                sprint_workspace=sprint_workspace,
+            )
+        system += (
+            f"\nYou have at most {self.loop_controller.max_iterations} model turns in this attempt. "
+            "Group independent tool calls in the same turn. Reserve turns for writing and testing."
         )
 
         # Workspace manifest: the file list is harness-known context, not
@@ -224,7 +220,7 @@ class GeneratorAgent(BaseAgent):
                             raw_result = None
                             try:
                                 raw_result = await self._execute_tool_raw(tool_name, tool_args)
-                                result_str = str(raw_result)[: self.MAX_RESULT_CHARS]
+                                result_str = self._tool_result(tool_name, raw_result)
                             except Exception as e:
                                 result_str = f"Error: {e}"
                             if tool_name == "retrieval_search" and raw_result is not None:
@@ -256,6 +252,13 @@ class GeneratorAgent(BaseAgent):
                     content=result_str,
                     tool_call_id=tc["id"],
                 ))
+
+            remaining = controller.max_iterations - iteration
+            if remaining > 0 and not controller.writes_completed and iteration == controller.max_iterations // 2:
+                messages.append(HumanMessage(content=(
+                    f"Harness update: {remaining} turns left, no files written. "
+                    "Use the information already collected. Write the implementation now and reserve time for tests."
+                )))
 
             # Stalled loop: nothing but blocked calls.  Stop early instead of
             # burning the remaining budget producing nothing — the graph can then
@@ -355,7 +358,7 @@ class GeneratorAgent(BaseAgent):
         ``2`` for `max_depth` share one entry.
         """
         if tool_name == "read_file":
-            return (tool_name, str(tool_args.get("path", "")))
+            return (tool_name, str(tool_args.get("path", "")), str(tool_args.get("offset", 0)))
         if tool_name == "list_directory":
             return (tool_name, str(tool_args.get("path", "")), str(tool_args.get("max_depth", 3)))
         if tool_name == "search_code":
@@ -437,6 +440,8 @@ class GeneratorAgent(BaseAgent):
         """
         if tool_name in READ_TOOLS:
             tool_args["allowed_workspace"] = (sprint_workspace, codebase_path)
+        elif tool_name in {"run_tests", "run_lint"}:
+            tool_args["allowed_workspace"] = sprint_workspace
 
     @staticmethod
     def _resolve_tool_paths(tool_args: dict, sprint_workspace: str, codebase_path: str = "") -> None:
@@ -481,11 +486,21 @@ class GeneratorAgent(BaseAgent):
         """Execute a tool and return its raw result (no stringification)."""
         return await registry.execute(tool_name, **tool_args)
 
+    @classmethod
+    def _tool_result(cls, tool_name: str, result: object) -> str:
+        text = str(result)
+        # read_file already caps its own pages. Keep the continuation marker.
+        if tool_name == "read_file" or len(text) <= cls.MAX_RESULT_CHARS:
+            return text
+        marker = "\n[Output truncated]\n"
+        half = (cls.MAX_RESULT_CHARS - len(marker)) // 2
+        return text[:half] + marker + text[-half:]
+
     async def _execute_tool(self, tool_name: str, tool_args: dict) -> str:
         """Execute a tool and return the result string."""
         try:
             result = await self._execute_tool_raw(tool_name, tool_args)
-            return str(result)[:self.MAX_RESULT_CHARS]
+            return self._tool_result(tool_name, result)
         except Exception as e:
             return f"Error: {e}"
 
@@ -553,7 +568,7 @@ def _iter_text_files(root: str) -> dict[str, str]:
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in _DIFF_SKIP_DIRS and not d.startswith(".")]
         for fname in files:
-            if fname.endswith(".pyc"):
+            if fname.endswith(".pyc") or fname == SEED_MANIFEST:
                 continue
             full = os.path.join(dirpath, fname)
             if os.path.islink(full) or is_secret_file(full) or is_sensitive_path(os.path.relpath(full, root)):

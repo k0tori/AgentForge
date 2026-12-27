@@ -157,8 +157,25 @@ async def test_manifest_omitted_in_no_guides_ablation_arm(tmp_path: Path):
     llm = _SequenceLLM([None])
     agent = GeneratorAgent(llm)
     bare = PROFILES[0]
-    await agent.execute(_state(codebase, ablation_profile=bare))
-    assert "Workspace files (already known" not in llm.prompts[0]
+    request = "Add a resource named LabNotebook with a starred flag"
+    await agent.execute(_state(codebase, ablation_profile=bare, request=request))
+    prompt = llm.prompts[0]
+    assert request in prompt
+    assert "Workspace files (already known" not in prompt
+    assert "Use snake_case" not in prompt
+    assert "do the thing" not in prompt
+    assert "CONVENTIONS.md" not in prompt
+
+
+def test_docker_seed_metadata_cannot_appear_as_a_code_change(tmp_path: Path):
+    source = _make_codebase(tmp_path / "source")
+    workspace = _make_codebase(tmp_path / "workspace")
+    (workspace / ".agentforge-seed.json").write_text('{"x": "harness-only"}', encoding="utf-8")
+    agent = GeneratorAgent(_SequenceLLM([]))
+    assert agent._compute_diff(str(workspace), str(source)) == "(no changes)"
+    (workspace / "added.py").write_text("new = 1\n", encoding="utf-8")
+    diff = agent._compute_diff(str(workspace), str(source))
+    assert "added.py" in diff and ".agentforge-seed.json" not in diff and "harness-only" not in diff
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +185,8 @@ async def test_manifest_omitted_in_no_guides_ablation_arm(tmp_path: Path):
 
 def test_read_cache_key_normalises_argument_types():
     key = GeneratorAgent._read_cache_key
+    assert key("read_file", {"path": "/a.py", "offset": 4}) != key("read_file", {"path": "/a.py"})
+    assert key("read_file", {"path": "/a.py", "offset": "0"}) == key("read_file", {"path": "/a.py"})
     assert key("read_file", {"path": "/a.py"}) == key("read_file", {"path": "/a.py"})
     assert key("list_directory", {"path": "/d", "max_depth": "2"}) == key(
         "list_directory", {"path": "/d", "max_depth": 2}
@@ -177,6 +196,23 @@ def test_read_cache_key_normalises_argument_types():
     )
     assert key("write_file", {"path": "/a.py"}) is None
     assert key("run_tests", {"path": "/d"}) is None
+
+
+async def test_read_only_attempt_gets_a_budget_reminder(tmp_path):
+    repo = _make_codebase(tmp_path / "toy")
+    llm = _SequenceLLM([{"tool": "read_file", "args": {"path": "src/models/note.py"}}, None])
+    prompts = []
+    reply = llm.chat
+
+    async def capture(messages, **kwargs):
+        prompts.append(messages[-1].content)
+        return await reply(messages, **kwargs)
+
+    llm.chat = capture
+    agent = GeneratorAgent(llm)
+    agent.loop_controller.max_iterations = 2
+    await agent.execute(_state(repo))
+    assert "no files written" in prompts[1]
 
 
 async def test_identical_read_is_served_from_cache(tmp_path: Path, monkeypatch):

@@ -233,6 +233,11 @@ def test_generator_confine_overrides_model_supplied_roots():
     GeneratorAgent._confine_tool_args("write_file", write_args, "/ws", "/cb")
     assert "allowed_workspace" not in write_args
 
+    for tool in ("run_tests", "run_lint"):
+        args = {"path": "/ws", "allowed_workspace": "/"}
+        GeneratorAgent._confine_tool_args(tool, args, "/ws", "/cb")
+        assert args["allowed_workspace"] == "/ws"
+
 
 def test_disclosure_read_entry_point_cannot_escape_repo(tmp_path: Path):
     repo = tmp_path / "repo"

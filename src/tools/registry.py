@@ -121,7 +121,7 @@ class ToolDefinition:
         required: list[str] = []
 
         for param_name, param in sig.parameters.items():
-            if param_name in ("self", "cls"):
+            if param_name in ("self", "cls", "allowed_workspace"):
                 continue
 
             annotation = hints.get(param_name, param.annotation)

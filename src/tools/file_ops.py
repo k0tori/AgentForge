@@ -9,6 +9,8 @@ from src.harness.safety.hooks import (
 )
 from src.tools.registry import registry
 
+READ_PAGE_CHARS = 6000
+
 
 def _enforce_read_boundary(path: str, allowed_workspace) -> None:
     """Raise PermissionError when `pre_read_hook` rejects the read (缺陷 20)."""
@@ -34,6 +36,20 @@ def read_file(path: str, allowed_workspace: str | tuple[str, ...] | None = None)
         return p.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         return f"[Binary file: {path} - cannot read as text]"
+
+
+def _read_file_page(
+    path: str, offset: int = 0, allowed_workspace: str | tuple[str, ...] | None = None,
+) -> str:
+    """Bound model reads in characters while keeping complete reads for internal callers."""
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("offset must be a non-negative character index")
+    content = read_file(path, allowed_workspace=allowed_workspace)
+    end = offset + READ_PAGE_CHARS
+    page = content[offset:end]
+    if end < len(content):
+        page += f"\n[File continues. Call read_file on this path with offset={end}.]"
+    return page
 
 
 def list_directory(
@@ -91,8 +107,8 @@ def write_file(path: str, content: str) -> str:
 # the registry looks them up by name and refuses to register an unannotated tool.
 registry.register(
     name="read_file",
-    func=read_file,
-    description="Read a file and return its content as a string.",
+    func=_read_file_page,
+    description="Read file contents. When a continuation is shown, pass its zero-based character offset.",
 )
 
 registry.register(
