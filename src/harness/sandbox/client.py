@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from src.config import settings
 from src.harness.deadline import DeadlineExceededError, deadline_exceeded
+from src.harness.sandbox.commands import interrupt_with
 from src.harness.sandbox.errors import SandboxUnavailableError
 from src.harness.sandbox.protocol import (
     MAX_RESPONSE_BYTES,
@@ -74,8 +75,10 @@ def _transact(payload: dict, timeout: float) -> dict:
     sock.settimeout(timeout)
     try:
         sock.connect(settings.SANDBOX_EXECUTOR_SOCK)
-        send_frame(sock, payload)
-        raw = read_frame(sock, MAX_RESPONSE_BYTES)
+        # The executor owns container cleanup on client disconnect.
+        with interrupt_with(lambda: sock.shutdown(socket.SHUT_RDWR)):
+            send_frame(sock, payload)
+            raw = read_frame(sock, MAX_RESPONSE_BYTES)
     except (ProtocolError, OSError) as exc:
         if deadline_exceeded():
             raise DeadlineExceededError("PGE deadline exceeded while a sandbox command was running") from exc

@@ -99,5 +99,6 @@ def test_docker_mode_does_not_fall_back_to_the_host(monkeypatch, tmp_path: Path)
         raise AssertionError("untrusted command ran on the host")
 
     monkeypatch.setattr("src.tools.test_ops.subprocess.run", host_run)
+    monkeypatch.setattr("src.tools.test_ops.subprocess.Popen", host_run)
     with pytest.raises(SandboxUnavailableError):
         run_tests(str(tmp_path), allowed_workspace=str(tmp_path))

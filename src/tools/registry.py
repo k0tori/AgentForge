@@ -219,6 +219,10 @@ class ToolRegistry:
         arguments = _coerce_arguments(tool.func, kwargs)
         if inspect.iscoroutinefunction(tool.func):
             return await tool.func(**arguments)
+        if name in {"run_tests", "run_lint"}:
+            from src.harness.sandbox.commands import run_sensor
+
+            return await run_sensor(tool.func, **arguments)
         return tool.func(**arguments)
 
 

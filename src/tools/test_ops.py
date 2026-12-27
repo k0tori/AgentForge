@@ -9,6 +9,7 @@ from src.config import settings
 from src.harness.safety.hooks import is_within_workspace
 from src.harness.sandbox import runtime as sandbox_runtime
 from src.harness.sandbox.client import run as run_in_executor
+from src.harness.sandbox.commands import interrupt_with
 from src.harness.sandbox.errors import SandboxUnavailableError
 from src.harness.sandbox.protocol import NAME_RE
 from src.tools.registry import registry
@@ -59,14 +60,20 @@ def _invoke(kind: str, workspace: Path, timeout: int, target: str = "") -> objec
             host_argv = [
                 sys.executable, "-m", "ruff", "check", "--no-cache", "--output-format=concise", "."
             ]
-        return subprocess.run(
+        with subprocess.Popen(
             host_argv,
             cwd=str(workspace),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-            check=False,
-        )
+        ) as process, interrupt_with(process.kill):
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            return subprocess.CompletedProcess(host_argv, process.returncode, stdout, stderr)
     if mode != "docker":
         raise SandboxUnavailableError(
             f"Unknown SANDBOX_MODE={settings.SANDBOX_MODE!r}. Use 'docker' or the explicit 'host' opt-in."

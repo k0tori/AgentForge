@@ -20,6 +20,7 @@ from src.harness.evaluation.fresh_context import (
 )
 from src.harness.evaluation.provenance import attribute_failures, format_for_generator
 from src.harness.evaluation.rubric import compute_verdict, weighted_score
+from src.harness.sandbox.commands import run_sensor
 from src.harness.sandbox.session import sandbox_session
 from src.tools.file_ops import read_file
 from src.tools.test_ops import run_lint, run_tests
@@ -404,8 +405,8 @@ class EvaluatorAgent(BaseAgent):
         """
         results = {}
         try:
-            results["tests"] = run_tests(sprint_workspace, allowed_workspace=sprint_workspace)
-            results["lint"] = run_lint(sprint_workspace, allowed_workspace=sprint_workspace)
+            results["tests"] = await run_sensor(run_tests, sprint_workspace, allowed_workspace=sprint_workspace)
+            results["lint"] = await run_sensor(run_lint, sprint_workspace, allowed_workspace=sprint_workspace)
         except Exception as e:
             results["error"] = str(e)
         return results
