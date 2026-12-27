@@ -73,7 +73,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install test dependencies
-        run: pip install pydantic-settings pytest
+        run: pip install pydantic-settings pytest "pytest-asyncio>=0.24"
       - name: Real Docker sandbox
         run: |
           docker compose version
@@ -87,9 +87,21 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install test dependencies
-        run: pip install pytest
+        run: pip install pydantic-settings pytest "pytest-asyncio>=0.24"
       - name: Documented compose stack
         run: pytest tests/sandbox/test_compose_stack.py -m stack -s
+      - name: Check portable ablation with no paid calls
+        env:
+          DEEPSEEK_API_KEY: ""
+        run: |
+          python scripts/run_live_smoke.py --check-only --ablation-out "$RUNNER_TEMP/af-check"
+          python - <<'PY'
+          import json, os, pathlib
+          doc = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "af-check/report.json").read_text())
+          assert doc["meta"]["check_only"] and doc["runs"] == [] and doc["controls"]["ok"]
+          assert doc["baseline"]["suite"]["passed"] == 15
+          print("ABLATION_CONTROLS_OK", doc["controls"]["before"]["passed"], doc["controls"]["after"]["passed"])
+          PY
 
   # Real-model smoke is its own job on purpose: it must never be read as part of
   # the deterministic closed loop, and it must not run at all without a
