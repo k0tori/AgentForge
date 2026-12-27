@@ -73,9 +73,13 @@ class BaseAgent(ABC):
         tracker = state.get("cost_tracker")
         if tracker and hasattr(response, "usage_metadata") and response.usage_metadata:
             usage = response.usage_metadata
+            details = usage.get("input_token_details") or {}
+            provider_usage = (getattr(response, "response_metadata", None) or {}).get("token_usage") or {}
+            cached = details.get("cache_read", provider_usage.get("prompt_cache_hit_tokens", 0))
             tracker.record(
                 role=role,
                 input_tokens=usage.get("input_tokens", 0),
                 output_tokens=usage.get("output_tokens", 0),
+                cache_read_tokens=cached if isinstance(cached, int) else 0,
             )
         return response

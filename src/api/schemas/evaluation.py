@@ -32,4 +32,4 @@ class EvaluationReport(BaseModel):
 class CostBreakdown(BaseModel):
     role: str
     tokens: int
-    estimated_cost_cny: float
+    estimated_cost_cny: float | None

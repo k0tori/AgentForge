@@ -1,50 +1,82 @@
+"""Per-role token counters and estimates for the configured DeepSeek model."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
-# DeepSeek pricing (approximate, per 1M tokens)
-DEEPSEEK_INPUT_PRICE_CNY = 1.0   # ¥1 per 1M input tokens
-DEEPSEEK_OUTPUT_PRICE_CNY = 2.0  # ¥2 per 1M output tokens
+from src.config import settings
+
+# CNY per million tokens (cached input, uncached input, output), off-peak.
+# https://api-docs.deepseek.com/zh-cn/quick_start/pricing/ (2026-12-28)
+_OFF_PEAK_RATES = {
+    "deepseek-flash": (0.02, 1.0, 4.0),
+    "deepseek-v4-pro": (0.15, 4.5, 13.5),
+}
+_BEIJING = timezone(timedelta(hours=8))
+
+
+def _peak_period(at: datetime) -> bool:
+    """Weekday peak estimate. A public holiday can still be billed off-peak."""
+    local = at.astimezone(_BEIJING)
+    return local.weekday() < 5 and (9 <= local.hour < 12 or 14 <= local.hour < 18)
+
+
+@dataclass
+class _Usage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    calls: int = 0
+    peak_calls: int = 0
+    cost_cny: float = 0.0
+
+    def as_dict(self, priced: bool) -> dict:
+        return {
+            "tokens": self.input_tokens + self.output_tokens,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "calls": self.calls,
+            "peak_calls": self.peak_calls,
+            "estimated_cost_cny": round(self.cost_cny, 8) if priced else None,
+        }
 
 
 @dataclass
 class CostTracker:
-    """Tracks token usage per agent role and estimates cost in CNY."""
+    """Account for every completed response in its own time window."""
 
-    _usage: dict[str, dict[str, int]] = field(default_factory=dict)
+    model: str = field(default_factory=lambda: settings.DEEPSEEK_MODEL)
+    _usage: dict[str, _Usage] = field(default_factory=dict, init=False)
+    _total: _Usage = field(default_factory=_Usage, init=False)
 
-    def record(self, role: str, input_tokens: int = 0, output_tokens: int = 0) -> None:
-        """Record token usage for an agent role."""
-        if role not in self._usage:
-            self._usage[role] = {"input_tokens": 0, "output_tokens": 0}
-        self._usage[role]["input_tokens"] += input_tokens
-        self._usage[role]["output_tokens"] += output_tokens
+    def record(
+        self, role: str, input_tokens: int = 0, output_tokens: int = 0, *,
+        cache_read_tokens: int = 0, at: datetime | None = None,
+    ) -> None:
+        # The input count already includes cached tokens.
+        cached = max(0, min(input_tokens, cache_read_tokens))
+        peak = _peak_period(at or datetime.now(_BEIJING))
+        rates = _OFF_PEAK_RATES.get(self.model)
+        cost = 0.0
+        if rates:
+            hit, miss, output = rates
+            base = cached * hit + (input_tokens - cached) * miss + output_tokens * output
+            cost = base * (2 if peak else 1) / 1_000_000
+        for usage in (self._usage.setdefault(role, _Usage()), self._total):
+            usage.calls += 1
+            usage.peak_calls += int(peak)
+            usage.input_tokens += input_tokens
+            usage.output_tokens += output_tokens
+            usage.cache_read_tokens += cached
+            usage.cost_cny += cost
 
     def get_breakdown(self) -> dict:
-        """Return cost breakdown matching section 6.3 format."""
-        breakdown = {}
-        total_tokens = 0
-        total_cost = 0.0
-
-        for role, usage in self._usage.items():
-            input_tok = usage["input_tokens"]
-            output_tok = usage["output_tokens"]
-            tokens = input_tok + output_tok
-            cost = (input_tok * DEEPSEEK_INPUT_PRICE_CNY + output_tok * DEEPSEEK_OUTPUT_PRICE_CNY) / 1_000_000
-
-            breakdown[role] = {
-                "tokens": tokens,
-                "estimated_cost_cny": round(cost, 4),
-            }
-            total_tokens += tokens
-            total_cost += cost
-
-        breakdown["total"] = {
-            "tokens": total_tokens,
-            "estimated_cost_cny": round(total_cost, 4),
-        }
+        priced = self.model in _OFF_PEAK_RATES
+        breakdown = {role: usage.as_dict(priced) for role, usage in self._usage.items()}
+        breakdown["total"] = self._total.as_dict(priced)
         return breakdown
 
     def reset(self) -> None:
-        """Reset all usage counters."""
         self._usage.clear()
+        self._total = _Usage()

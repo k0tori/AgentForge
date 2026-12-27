@@ -9,7 +9,6 @@ from langchain_openai import ChatOpenAI
 
 from src.config import has_model_credential, settings
 from src.llm.errors import MESSAGES, ModelCallError
-from src.llm.redact import sanitize
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +54,7 @@ class LLMClient:
             api_key=settings.DEEPSEEK_API_KEY or "missing",
             base_url=settings.DEEPSEEK_BASE_URL,
             temperature=settings.TEMPERATURE,
+            reasoning_effort=settings.DEEPSEEK_REASONING_EFFORT or None,
             max_tokens=4096,
             timeout=settings.LLM_TIMEOUT_SECONDS,
             max_retries=0,
@@ -68,6 +68,12 @@ class LLMClient:
                 return await func(*args, **kwargs)
             except Exception as e:
                 last_exception = e
+                status = _http_status(e)
+                # Retrying an invalid request, expired key or empty balance
+                # cannot fix it. Avoid logging provider bodies or prompts.
+                if status is not None and 400 <= status < 500 and status not in {408, 409, 429}:
+                    raise
+                reason = f"HTTP {status}" if status is not None else type(e).__name__
                 if attempt < self._max_retries - 1:
                     delay = min(self._base_delay * (2 ** attempt), self._max_delay)
                     logger.warning(
@@ -75,14 +81,14 @@ class LLMClient:
                         attempt + 1,
                         self._max_retries,
                         delay,
-                        sanitize(str(e)),
+                        reason,
                     )
                     await asyncio.sleep(delay)
                 else:
                     logger.error(
                         "LLM call failed after %d attempts: %s",
                         self._max_retries,
-                        sanitize(str(e)),
+                        reason,
                     )
         raise last_exception
 
