@@ -18,6 +18,7 @@ from src.api.routes.tasks import shutdown_workers
 from src.api.task_manager import WorkerBusyError, task_manager
 from src.config import settings
 from src.logging_config import setup_logging
+from src.retrieval.indexer import sweep_upload_indexes
 from src.storage.cache import close_redis
 from src.storage.database import engine, init_db
 from src.storage.persistence import default_recorder as persistence
@@ -75,11 +76,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         try:
             from src.retrieval.indexer import index_all
             result = await index_all()
+            app.state.retrieval_ready = any(result.values())
             logger.info("RAG indexing complete: %s", result)
         except Exception:
             logger.warning("RAG indexing failed; retrieval is degraded for this process")
 
     app.state.index_task = None
+    app.state.retrieval_ready = False
     try:
         try:
             await init_db()
@@ -88,6 +91,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         else:
             try:
                 await init_vector_tables()
+                await sweep_upload_indexes(task_manager.has_codebase)
                 app.state.index_task = asyncio.create_task(_index_background())
             except Exception:
                 logger.warning("Vector storage unavailable. Task API remains available")

@@ -55,6 +55,18 @@ _TOKEN = re.compile(r"^[0-9a-f]{32}$")
 _TASK_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
+def is_intake_path(path: str) -> bool:
+    """Recognize a canonical upload identifier even after settlement removed its files.
+
+    This is for storage keys only. Filesystem operations must use locate_intake_token.
+    """
+    candidate = Path(path)
+    return (
+        candidate.parent == Path.cwd().resolve() / ".agentforge" / "intake"
+        and _TOKEN.fullmatch(candidate.name) is not None
+    )
+
+
 def settle_intake(
     *,
     task_id: str,

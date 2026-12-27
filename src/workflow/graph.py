@@ -28,7 +28,8 @@ from src.harness.observability.trace import ToolCallRecord, TraceCollector, Trac
 from src.harness.safety.rule_of_two import enforce_tool_set
 from src.harness.workspace import SprintWorkspace, task_workspace_scope
 from src.llm.client import LLMClient
-from src.retrieval.context import project_path_var
+from src.retrieval.context import project_path_var, retrieval_enabled
+from src.retrieval.indexer import discard_upload_index
 from src.storage.persistence import default_recorder as persistence
 from src.tools.registry import registry
 from src.workflow.edges import (
@@ -460,6 +461,7 @@ async def run_task(
     degradations = await assess_retrieval(codebase_path)
     deadline_token = bind_deadline(settings.TIMEOUT_SECONDS)
     project_token = project_path_var.set(os.path.abspath(codebase_path))
+    retrieval_token = retrieval_enabled.set(not degradations)
     cost_tracker = CostTracker()
     started_at = time.monotonic()
     trace_collector = TraceCollector()
@@ -525,8 +527,11 @@ async def run_task(
                 result_branch=final_state.get("result_branch") or final_state.get("residual_branch"),
             )
     finally:
+        retrieval_enabled.reset(retrieval_token)
         project_path_var.reset(project_token)
         reset_deadline(deadline_token)
+        if not degradations:
+            await discard_upload_index(os.path.abspath(codebase_path))
 
     final_state["degradations"] = degradations
     final_state = _settle_outcome(final_state)

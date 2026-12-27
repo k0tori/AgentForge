@@ -5,14 +5,20 @@ merges results sorted by cosine similarity.
 """
 from __future__ import annotations
 
-import logging
+import asyncio
+import os
 
+from src.config import settings
+from src.intake_lifecycle import is_intake_path
 from src.retrieval.embeddings import embedding_generator
 from src.storage.cache import get_retrieval_cache, set_retrieval_cache
 from src.storage.database import async_session_factory
-from src.storage.vector import search_similar
+from src.storage.vector import project_revision, search_similar
 
-logger = logging.getLogger(__name__)
+
+async def _current_revision(project_path: str) -> str | None:
+    async with async_session_factory() as session:
+        return await project_revision(session, project_path)
 
 
 async def search(query: str, top_k: int = 5, project_path: str | None = None) -> list[dict]:
@@ -27,26 +33,34 @@ async def search(query: str, top_k: int = 5, project_path: str | None = None) ->
         Each dict contains: id, content, similarity, chunk_type, chunk_name,
         file_path, source_table.
     """
-    # The cache layer owns key derivation and failure fallback: a dead
-    # Redis reads as a miss here, never as an exception (see storage.cache).
-    cached = await get_retrieval_cache(query, top_k=top_k, project_path=project_path)
-    if cached is not None:
-        logger.info("Search '%s' cache hit (%d results)", query[:50], len(cached))
-        return cached
+    if top_k <= 0:
+        return []
+    project_path = project_path or os.path.abspath(settings.TOY_REPO_PATH)
+    revision = await _current_revision(project_path)
+    if revision is None:
+        return []
+    # Uploaded copies have a single owner and disappear on settlement. Do
+    # not leave their source text behind in a shared cache after that point.
+    cacheable = not is_intake_path(project_path)
+    if cacheable:
+        cached = await get_retrieval_cache(query, top_k=top_k, project_path=project_path, revision=revision)
+        if cached is not None:
+            return cached
 
-    # 1. Generate query embedding
-    query_embedding = embedding_generator.generate_embedding(query)
+    query_embedding = await asyncio.to_thread(embedding_generator.generate_embedding, query)
 
-    # 2. Search both tables
+    # A concurrent rebuild cannot mix two versions of the same repository.
+    # Never hold the connection during Redis calls or embedding inference.
     async with async_session_factory() as session:
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         code_results = await search_similar(
             session, "code_embeddings", query_embedding, top_k=top_k, project_path=project_path
         )
         practice_results = await search_similar(
-            session, "best_practice_embeddings", query_embedding, top_k=top_k
+            session, "best_practice_embeddings", query_embedding, top_k=top_k, project_path=project_path
         )
 
-    # 3. Normalize and tag results with source table
+    # Normalize and tag results with source table.
     normalized: list[dict] = []
     for r in code_results:
         normalized.append({
@@ -69,11 +83,8 @@ async def search(query: str, top_k: int = 5, project_path: str | None = None) ->
             "source_table": "best_practice_embeddings",
         })
 
-    # 4. Sort by similarity descending, return top_k
     normalized.sort(key=lambda x: x["similarity"], reverse=True)
     results = normalized[:top_k]
-
-    logger.info("Search '%s' returned %d results (code=%d, practice=%d)",
-                query[:50], len(results), len(code_results), len(practice_results))
-    await set_retrieval_cache(query, results, top_k=top_k, project_path=project_path)
+    if cacheable:
+        await set_retrieval_cache(query, results, top_k=top_k, project_path=project_path, revision=revision)
     return results

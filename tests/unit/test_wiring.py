@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -56,13 +57,15 @@ def test_cli_parses_request_and_codebase():
 
 @pytest.mark.asyncio
 async def test_search_uses_cache_without_embedding(monkeypatch):
-    async def cached(query: str, *, top_k: int, project_path):
+    async def cached(query: str, *, top_k: int, project_path, revision):
         assert query == "where is the user model"
+        assert (top_k, project_path, revision) == (3, "/tmp/repo", "v42")
         return [{"id": "1", "content": "cached chunk", "similarity": 0.9}]
 
     def explode(_text: str):
         raise AssertionError("cache hit must not embed")
 
+    monkeypatch.setattr("src.retrieval.search._current_revision", AsyncMock(return_value="v42"))
     monkeypatch.setattr("src.retrieval.search.get_retrieval_cache", cached)
     monkeypatch.setattr("src.retrieval.search.embedding_generator.generate_embedding", explode)
     results = await search("where is the user model", top_k=3, project_path="/tmp/repo")

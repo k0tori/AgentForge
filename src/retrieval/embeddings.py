@@ -6,6 +6,7 @@ is only loaded when first needed, not at import time.
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass, field
 
 from src.config import settings
@@ -19,15 +20,19 @@ class EmbeddingGenerator:
 
     _model: object | None = field(default=None, init=False, repr=False)
     _model_name: str = field(default_factory=lambda: settings.EMBEDDING_MODEL, init=False)
+    _load_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def _ensure_model(self) -> None:
         """Load the model on first use."""
         if self._model is not None:
             return
-        logger.info("Loading embedding model: %s", self._model_name)
-        from sentence_transformers import SentenceTransformer
-        self._model = SentenceTransformer(self._model_name)
-        logger.info("Embedding model loaded (dim=%d)", self.get_dimension())
+        with self._load_lock:
+            if self._model is not None:
+                return
+            logger.info("Loading embedding model: %s", self._model_name)
+            from sentence_transformers import SentenceTransformer
+            self._model = SentenceTransformer(self._model_name)
+            logger.info("Embedding model loaded (dim=%d)", self.get_dimension())
 
     def get_dimension(self) -> int:
         """Return the embedding dimension."""

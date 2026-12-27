@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import json
-import logging
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
 from src.storage.database import async_session_factory
-
-logger = logging.getLogger(__name__)
 
 # Allowlist of tables that accept embeddings — prevents SQL injection via table name
 ALLOWED_EMBEDDING_TABLES = frozenset({"code_embeddings", "best_practice_embeddings"})
@@ -20,10 +17,10 @@ CODE_TABLE_COLUMNS = frozenset({
     "content", "embedding", "metadata", "created_at", "updated_at",
 })
 PRACTICE_TABLE_COLUMNS = frozenset({
-    "id", "category", "title", "content", "embedding", "source", "created_at",
+    "id", "project_path", "category", "title", "content", "embedding", "source", "created_at",
 })
 CODE_INSERT_FIELDS = frozenset({"project_path", "file_path", "chunk_type", "chunk_name"})
-PRACTICE_INSERT_FIELDS = frozenset({"category", "title", "source"})
+PRACTICE_INSERT_FIELDS = frozenset({"project_path", "category", "title", "source"})
 
 
 def embedding_type_ddl() -> str:
@@ -47,10 +44,10 @@ def insert_statement(table: str, extra: dict) -> tuple[str, list[str]]:
 
     if table == "code_embeddings":
         columns = ["content", "embedding", "metadata"]
-        values = [":content", ":embedding::vector", ":metadata::jsonb"]
+        values = [":content", "CAST(:embedding AS vector)", "CAST(:metadata AS jsonb)"]
     else:
         columns = ["content", "embedding"]
-        values = [":content", ":embedding::vector"]
+        values = [":content", "CAST(:embedding AS vector)"]
 
     for key in extra:
         columns.append(key)
@@ -60,41 +57,27 @@ def insert_statement(table: str, extra: dict) -> tuple[str, list[str]]:
     return sql, columns
 
 
-def build_search_sql(table: str, *, filter_project: bool) -> str:
-    """SELECT only columns that exist on `table`, filling the other shape with NULL."""
+def build_search_sql(table: str) -> str:
+    """Rank exactly within one repository, including small or newly created indexes."""
     _validate_table_name(table)
     if table == "code_embeddings":
-        where = "WHERE project_path = :project_path" if filter_project else ""
-        return f"""
-            SELECT id, content, metadata, file_path, chunk_type, chunk_name, project_path,
-                   NULL::varchar AS category, NULL::text AS title, NULL::text AS source,
-                   1 - (embedding <=> :query::vector) AS similarity
-            FROM code_embeddings
-            {where}
-            ORDER BY embedding <=> :query::vector
-            LIMIT :limit
+        columns = """
+            metadata, file_path, chunk_type, chunk_name, project_path,
+            NULL::varchar AS category, NULL::text AS title, NULL::text AS source
         """
-    return """
-        SELECT id, content, NULL::jsonb AS metadata, NULL::text AS file_path,
-               NULL::varchar AS chunk_type, NULL::text AS chunk_name, NULL::text AS project_path,
-               category, title, source,
-               1 - (embedding <=> :query::vector) AS similarity
-        FROM best_practice_embeddings
-        ORDER BY embedding <=> :query::vector
+    else:
+        columns = """
+            NULL::jsonb AS metadata, NULL::text AS file_path,
+            NULL::varchar AS chunk_type, NULL::text AS chunk_name, project_path,
+            category, title, source
+        """
+    return f"""
+        SELECT id, content, {columns}, 1 - (embedding <=> CAST(:query AS vector)) AS similarity
+        FROM {table}
+        WHERE project_path = :project_path AND embedding IS NOT NULL
+        ORDER BY similarity DESC NULLS LAST, id
         LIMIT :limit
     """
-
-
-async def _try_execute(session: AsyncSession, sql: str, label: str) -> None:
-    """Run optional DDL in a savepoint so a failure does not abort table creation."""
-    await session.execute(text("SAVEPOINT vec_idx"))
-    try:
-        await session.execute(text(sql))
-    except Exception as exc:
-        await session.execute(text("ROLLBACK TO SAVEPOINT vec_idx"))
-        logger.debug("Skipping %s: %s", label, exc)
-    else:
-        await session.execute(text("RELEASE SAVEPOINT vec_idx"))
 
 
 async def init_vector_tables() -> None:
@@ -102,6 +85,12 @@ async def init_vector_tables() -> None:
     vector_type = embedding_type_ddl()
     async with async_session_factory() as session:
         await session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        await session.execute(text("""
+            CREATE TABLE IF NOT EXISTS retrieval_projects (
+                project_path TEXT PRIMARY KEY,
+                revision UUID NOT NULL DEFAULT gen_random_uuid()
+            )
+        """))
         await session.execute(text(f"""
             CREATE TABLE IF NOT EXISTS code_embeddings (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -119,6 +108,7 @@ async def init_vector_tables() -> None:
         await session.execute(text(f"""
             CREATE TABLE IF NOT EXISTS best_practice_embeddings (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                project_path TEXT NOT NULL,
                 category VARCHAR(50) NOT NULL,
                 title TEXT NOT NULL,
                 content TEXT NOT NULL,
@@ -127,19 +117,46 @@ async def init_vector_tables() -> None:
                 created_at TIMESTAMPTZ DEFAULT NOW()
             )
         """))
-        await _try_execute(
-            session,
-            "CREATE INDEX IF NOT EXISTS idx_code_embeddings_ivfflat "
-            "ON code_embeddings USING ivfflat (embedding vector_cosine_ops)",
-            "ivfflat index for code_embeddings",
-        )
-        await _try_execute(
-            session,
-            "CREATE INDEX IF NOT EXISTS idx_best_practice_ivfflat "
-            "ON best_practice_embeddings USING ivfflat (embedding vector_cosine_ops)",
-            "ivfflat index for best_practice_embeddings",
-        )
+        # Legacy conventions have no verifiable owner. Leave those rows unassigned
+        # and invisible until each repository is indexed from its own files.
+        await session.execute(text(
+            "ALTER TABLE best_practice_embeddings ADD COLUMN IF NOT EXISTS project_path TEXT"
+        ))
+        for table in ALLOWED_EMBEDDING_TABLES:
+            await session.execute(text(f"CREATE INDEX IF NOT EXISTS idx_{table}_project ON {table} (project_path)"))
         await session.commit()
+
+
+async def rotate_revision(session: AsyncSession, project_path: str) -> None:
+    """Serialize writers on the project row and publish a new cache namespace on commit."""
+    await session.execute(text("""
+        INSERT INTO retrieval_projects (project_path) VALUES (:path)
+        ON CONFLICT (project_path) DO UPDATE SET revision = gen_random_uuid()
+    """), {"path": project_path})
+
+
+async def project_revision(session: AsyncSession, project_path: str) -> str | None:
+    revision = await session.scalar(
+        text("SELECT revision FROM retrieval_projects WHERE project_path = :path"),
+        {"path": project_path},
+    )
+    return str(revision) if revision is not None else None
+
+
+async def check_vector_storage(session: AsyncSession) -> None:
+    """Validate both search statements, including the vector type, without reading project data."""
+    dimensions = await session.scalars(text("""
+        SELECT format_type(atttypid, atttypmod)
+        FROM pg_attribute
+        WHERE attrelid IN ('code_embeddings'::regclass, 'best_practice_embeddings'::regclass)
+          AND attname = 'embedding' AND NOT attisdropped
+    """))
+    if dimensions.all() != [embedding_type_ddl().lower()] * 2:
+        raise ValueError("Storage does not match the configured embedding dimension")
+    await project_revision(session, "")
+    probe = [1.0] + [0.0] * (settings.EMBEDDING_DIM - 1)
+    for table in ALLOWED_EMBEDDING_TABLES:
+        await search_similar(session, table, probe, project_path="", top_k=0)
 
 
 def _validate_table_name(table: str) -> None:
@@ -162,7 +179,7 @@ async def insert_embedding(
     """Insert an embedding into the specified table.
 
     Extra columns (project_path, file_path, chunk_type, chunk_name for code_embeddings;
-    category, title, source for best_practice_embeddings) can be passed via kwargs.
+    project_path, category, title, source for best_practice_embeddings) can be passed via kwargs.
     """
     expected_dim = int(settings.EMBEDDING_DIM)
     if len(embedding) != expected_dim:
@@ -190,35 +207,36 @@ async def delete_by_project_path(
 
 async def delete_best_practice_embeddings(
     session: AsyncSession,
-    source: str | None = None,
+    project_path: str,
 ) -> int:
-    """Delete best_practice_embeddings, optionally limited to one source document."""
-    if source is None:
-        result = await session.execute(text("DELETE FROM best_practice_embeddings"))
-    else:
-        result = await session.execute(
-            text("DELETE FROM best_practice_embeddings WHERE source = :source"),
-            {"source": source},
-        )
+    """Remove only this repository's conventions."""
+    result = await session.execute(
+        text("DELETE FROM best_practice_embeddings WHERE project_path = :path"),
+        {"path": project_path},
+    )
     return result.rowcount
+
+
+async def delete_project_index(session: AsyncSession, project_path: str) -> None:
+    """Retire the cache revision and both collections in the caller's transaction."""
+    await session.execute(text("DELETE FROM retrieval_projects WHERE project_path = :path"), {"path": project_path})
+    await delete_by_project_path(session, project_path)
+    await delete_best_practice_embeddings(session, project_path)
 
 
 async def search_similar(
     session: AsyncSession,
     table: str,
     query_embedding: list[float],
+    *,
+    project_path: str,
     top_k: int = 5,
-    project_path: str | None = None,
 ) -> list[dict]:
     """Search for similar embeddings using cosine distance."""
     embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"
-    filter_project = bool(project_path) and table == "code_embeddings"
-    params: dict = {"query": embedding_str, "limit": top_k}
-    if filter_project:
-        params["project_path"] = project_path
     result = await session.execute(
-        text(build_search_sql(table, filter_project=filter_project)),
-        params,
+        text(build_search_sql(table)),
+        {"query": embedding_str, "limit": top_k, "project_path": project_path},
     )
     rows = result.fetchall()
     return [

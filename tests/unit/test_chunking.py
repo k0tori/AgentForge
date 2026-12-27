@@ -175,6 +175,27 @@ class TestChunkDirectory:
         assert sections[1][0] == "Rules"
         assert "Be strict" in sections[1][1]
 
+    @pytest.mark.parametrize("fence", ["```", "~~~~"])
+    def test_comments_inside_fenced_examples_stay_with_their_rule(self, fence):
+        source = f"# Models\n{fence}python\n# Example\nclass Item: pass\n{fence}\n#not-a-heading\n  ## Tests\nRun."
+        sections = split_markdown_sections(source)
+        assert [title for title, _ in sections] == ["Models", "Tests"]
+        assert "# Example\nclass Item: pass" in sections[0][1]
+        assert "#not-a-heading" in sections[0][1]
+
+    def test_ignores_secret_names_and_linked_sources(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "id_rsa.py").write_text("secret_value = 1", encoding="utf-8")
+        assert chunk_directory(str(repo)) == []
+        outside = tmp_path / "outside.py"
+        outside.write_text("outside = 2", encoding="utf-8")
+        try:
+            (repo / "linked.py").symlink_to(outside)
+        except OSError:
+            pytest.skip("cannot create symlinks on this platform")
+        assert chunk_directory(str(repo)) == []
+
     def test_skips_pycache(self, tmp_dir):
         _write_file(tmp_dir, "mod.py", "def f(): pass")
         _write_file(tmp_dir, "__pycache__/cached.py", "def c(): pass")

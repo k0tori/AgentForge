@@ -82,6 +82,10 @@ def test_retrieval_cache_key_is_deterministic_and_sensitive_to_inputs():
     assert base != cache.retrieval_cache_key("where is note", top_k=3, project_path="/repo")
     assert base != cache.retrieval_cache_key("where is note", top_k=5, project_path="/other")
     assert base != cache.retrieval_cache_key("where is tag", top_k=5, project_path="/repo")
+    assert base != cache.retrieval_cache_key("where is note", top_k=5, project_path="/repo", revision="v2")
+    assert cache.retrieval_cache_key("5|query", top_k=3, project_path="/repo") != cache.retrieval_cache_key(
+        "query", top_k=5, project_path="/repo|3"
+    )
 
 
 @pytest.mark.parametrize("bad", ["", "   ", "has space", "has:colon", " leading", "trailing "])

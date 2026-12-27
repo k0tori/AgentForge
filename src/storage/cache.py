@@ -12,8 +12,8 @@ Every key is ``agentforge:v{VERSION}:<pattern>``:
 Pattern                       Purpose                       TTL
 ============================  ============================  ==========
 ``task:{task_id}:state``      task state snapshot           24h
-``retrieval:cache:{sha256}``  retrieval results ((query,      30min
-                              top_k, project_path) hashed)
+``retrieval:cache:{sha256}``  query, depth, project,        30min
+                              index revision (hashed)
 ============================  ============================  ==========
 
 The design doc (12.3) also reserves ``task:{id}:context`` (1h) and
@@ -89,14 +89,14 @@ def task_state_key(task_id: str) -> str:
     return f"{_prefix()}:task:{_validate_segment(task_id, 'task_id')}:state"
 
 
-def retrieval_cache_key(query: str, *, top_k: int, project_path: str | None) -> str:
+def retrieval_cache_key(query: str, *, top_k: int, project_path: str | None, revision: str = "") -> str:
     """Redis key for a retrieval result set.
 
-    The digest covers every input that changes the result — project,
-    depth, and query — so different depths or codebases never collide.
+    The revision comes from PostgreSQL. Rebuilding while Redis is offline
+    must invalidate old entries too. JSON preserves field boundaries.
     """
     digest = hashlib.sha256(
-        f"{project_path or ''}|{top_k}|{query}".encode()
+        json.dumps([project_path, revision, top_k, query], separators=(",", ":")).encode()
     ).hexdigest()
     return f"{_prefix()}:retrieval:cache:{digest}"
 
@@ -177,10 +177,10 @@ async def set_task_state(task_id: str, state: dict) -> None:
 
 
 async def get_retrieval_cache(
-    query: str, *, top_k: int, project_path: str | None
+    query: str, *, top_k: int, project_path: str | None, revision: str = ""
 ) -> list[dict] | None:
     """Get cached retrieval results for a query (TTL 30min)."""
-    return await cache_get(retrieval_cache_key(query, top_k=top_k, project_path=project_path))
+    return await cache_get(retrieval_cache_key(query, top_k=top_k, project_path=project_path, revision=revision))
 
 
 async def set_retrieval_cache(
@@ -189,10 +189,11 @@ async def set_retrieval_cache(
     *,
     top_k: int,
     project_path: str | None,
+    revision: str = "",
 ) -> None:
     """Cache retrieval results for a query (TTL 30min)."""
     await cache_set(
-        retrieval_cache_key(query, top_k=top_k, project_path=project_path),
+        retrieval_cache_key(query, top_k=top_k, project_path=project_path, revision=revision),
         results,
         ttl=RETRIEVAL_TTL_SECONDS,
     )

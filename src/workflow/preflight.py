@@ -6,7 +6,7 @@ import asyncio
 from src.config import has_model_credential, settings
 from src.harness.sandbox import runtime as sandbox_runtime
 from src.llm.errors import MESSAGES
-from src.retrieval.indexer import index_all, storage_available
+from src.retrieval.indexer import index_all
 from src.workflow.failures import TaskFailureError
 
 
@@ -37,13 +37,9 @@ async def assess_retrieval(codebase_path: str) -> list[dict[str, str]]:
     """Report retrieval degradation. Never raises, and does not include the database URL."""
     note = {"code": "retrieval_unavailable", "message": MESSAGES["retrieval_unavailable"]}
     try:
-        available = await asyncio.wait_for(storage_available(), timeout=3)
-    except TimeoutError:
-        return [note]
-    if not available:
-        return [note]
-    try:
-        await asyncio.wait_for(index_all(codebase_path), timeout=settings.RETRIEVAL_TIMEOUT_SECONDS)
+        counts = await asyncio.wait_for(index_all(codebase_path), timeout=settings.RETRIEVAL_TIMEOUT_SECONDS)
+        if not any(counts.values()):
+            return [note]
     except Exception:
         return [note]
     return []

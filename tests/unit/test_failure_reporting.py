@@ -10,6 +10,8 @@ from src.config import settings
 from src.llm.client import LLMClient
 from src.llm.errors import MESSAGES, ModelCallError
 from src.llm.redact import sanitize
+from src.retrieval.context import retrieval_enabled
+from src.tools.retrieval_ops import retrieval_search
 from src.workflow.failures import classify_text, outcome_failed
 from src.workflow.graph import run_task
 from src.workflow.preflight import assess_retrieval, require_pge_ready
@@ -58,7 +60,7 @@ async def test_retrieval_outage_is_a_degradation(monkeypatch):
     async def down() -> bool:
         return False
 
-    monkeypatch.setattr("src.workflow.preflight.storage_available", down)
+    monkeypatch.setattr("src.retrieval.indexer.storage_available", down)
     notes = await assess_retrieval("toy-repo")
     assert notes[0]["code"] == "retrieval_unavailable"
     assert "://" not in notes[0]["message"]
@@ -74,11 +76,14 @@ async def test_retrieval_degradation_still_allows_pass(monkeypatch):
 
     class _Graph:
         async def ainvoke(self, state):
+            assert not retrieval_enabled.get()
+            assert await retrieval_search("do not query a previous index") == []
             return {**state, "final_verdict": "PASS", "error": None}
 
-    monkeypatch.setattr("src.workflow.preflight.storage_available", down)
+    monkeypatch.setattr("src.retrieval.indexer.storage_available", down)
     monkeypatch.setattr("src.workflow.graph.get_compiled_graph", lambda: _Graph())
     state = await run_task("say hello", "toy-repo", "retrieval-task")
+    assert retrieval_enabled.get()
     assert state["final_verdict"] == "PASS"
     assert not state.get("error")
     assert state["degradations"][0]["code"] == "retrieval_unavailable"

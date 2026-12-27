@@ -135,7 +135,7 @@ async def test_retrieval_degradation_is_visible_on_get(task_db: Path, monkeypatc
         async def ainvoke(self, state):
             return {**state, "final_verdict": "PASS", "error": None}
 
-    monkeypatch.setattr("src.workflow.preflight.storage_available", down)
+    monkeypatch.setattr("src.retrieval.indexer.storage_available", down)
     monkeypatch.setattr("src.workflow.graph.get_compiled_graph", lambda: _Pass())
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test", timeout=5, headers=_AUTH) as client:

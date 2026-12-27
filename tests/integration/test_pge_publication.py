@@ -39,7 +39,7 @@ def source(tmp_path, monkeypatch):
     _git(repo, "commit", "-m", "base")
     (repo / "notes.txt").write_text("uncommitted")
     monkeypatch.setattr("src.workflow.preflight.has_model_credential", lambda: True)
-    monkeypatch.setattr("src.workflow.preflight.storage_available", AsyncMock(return_value=False))
+    monkeypatch.setattr("src.retrieval.indexer.storage_available", AsyncMock(return_value=False))
     monkeypatch.setattr(settings, "MAX_SPRINT_RETRIES", 1)
     return repo
 

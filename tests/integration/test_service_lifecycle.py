@@ -19,6 +19,8 @@ async def test_shutdown_drains_workers_releases_lock_and_preserves_terminal_rows
     monkeypatch.setattr(main, "init_db", AsyncMock(side_effect=OSError if database == "offline" else None))
     vectors = AsyncMock(side_effect=OSError if database == "no_vectors" else None)
     monkeypatch.setattr(main, "init_vector_tables", vectors)
+    sweep = AsyncMock()
+    monkeypatch.setattr(main, "sweep_upload_indexes", sweep)
     monkeypatch.setattr("src.retrieval.indexer.index_all", AsyncMock(return_value={}))
     monkeypatch.setattr(main, "close_redis", AsyncMock())
     monkeypatch.setattr(main, "engine", AsyncMock())
@@ -51,8 +53,10 @@ async def test_shutdown_drains_workers_releases_lock_and_preserves_terminal_rows
         assert not tasks._running_tasks and not tasks._background_tasks
         if database == "available":
             assert index is not None and index.done()
+            sweep.assert_awaited_once()
         else:
             assert index is None
+            sweep.assert_not_awaited()
         main.close_redis.assert_awaited_once()
         main.engine.dispose.assert_awaited_once()
         assert task_manager.database_path is None

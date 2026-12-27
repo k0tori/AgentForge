@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from src.harness.safety.hooks import pre_read_hook
 
 
 @dataclass
@@ -153,6 +156,9 @@ def chunk_file(file_path: str, project_root: str | None = None) -> list[CodeChun
     Returns:
         List of CodeChunk objects.
     """
+    path = Path(file_path)
+    if path.is_symlink() or not path.is_file() or pre_read_hook(file_path, project_root).exit_code:
+        return []
     try:
         with open(file_path, encoding="utf-8") as f:
             source = f.read()
@@ -261,6 +267,7 @@ def split_markdown_sections(text: str) -> list[tuple[str, str]]:
     sections: list[tuple[str, list[str]]] = []
     title = "Overview"
     buffer: list[str] = []
+    fence = ""
 
     def _flush() -> None:
         body = "\n".join(buffer).strip()
@@ -268,10 +275,18 @@ def split_markdown_sections(text: str) -> list[tuple[str, str]]:
             sections.append((title, body))
 
     for line in text.splitlines():
-        if line.startswith("#"):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            buffer.append(line)
+        elif marker:
+            fence = marker[1]
+            buffer.append(line)
+        elif re.match(r"^ {0,3}#{1,6}(?:\s|$)", line):
             _flush()
             buffer = [line]
-            title = line.lstrip("#").strip() or title
+            title = line.lstrip().lstrip("#").strip() or title
         else:
             buffer.append(line)
     _flush()
