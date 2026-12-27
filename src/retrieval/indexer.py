@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 from collections.abc import Callable
@@ -22,6 +24,7 @@ from src.storage.vector import (
     delete_project_index,
     insert_embedding,
     rotate_revision,
+    snapshot_matches,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,16 +53,18 @@ async def _replace(
     *,
     chunks: list[CodeChunk] | None = None,
     sections: list[tuple[str, str]] | None = None,
+    content_hash: str | None = None,
 ) -> None:
     """None leaves that collection alone. An empty list removes all its previous rows."""
-    texts = [c.content for c in chunks or []] + [body for _, body in sections or []]
-    vectors = await asyncio.to_thread(embedding_generator.generate_embeddings, texts) if texts else []
-    if len(vectors) != len(texts):
+    documents = [(c.file_path, c.chunk_name, c.content) for c in chunks or []]
+    documents.extend(("CONVENTIONS.md", title, body) for title, body in sections or [])
+    vectors = await asyncio.to_thread(embedding_generator.generate_index_embeddings, documents) if documents else []
+    if len(vectors) != len(documents):
         raise ValueError("Embedding count does not match the number of source chunks")
 
     # Finish expensive work before acquiring a database connection or a row lock.
     async with async_session_factory.begin() as session:
-        await rotate_revision(session, project_path)
+        await rotate_revision(session, project_path, content_hash)
         if chunks == [] and sections == []:
             await delete_project_index(session, project_path)
             return
@@ -103,15 +108,33 @@ async def index_conventions(directory: str | None = None, project_path: str | No
     return len(sections)
 
 
+def _snapshot(root: str) -> tuple[list[CodeChunk], list[tuple[str, str]], str]:
+    """Hash precisely what is indexed, including source locations and section headings."""
+    chunks = chunk_directory(root)
+    sections = _read_conventions(root)
+    digest = hashlib.sha256()
+    for chunk in chunks:
+        digest.update(json.dumps(vars(chunk), sort_keys=True).encode())
+    digest.update(json.dumps(sections).encode())
+    return chunks, sections, digest.hexdigest()
+
+
 async def index_all(directory: str | None = None) -> dict[str, int]:
     """Publish both collections and their cache revision in one transaction."""
     if not await storage_available():
         return {"code_chunks": 0, "conventions": 0}
     root = _directory(directory)
-    chunks = await asyncio.to_thread(chunk_directory, root)
-    sections = await asyncio.to_thread(_read_conventions, root)
-    await _replace(root, chunks=chunks, sections=sections)
-    return {"code_chunks": len(chunks), "conventions": len(sections)}
+    chunks, sections, digest = await asyncio.to_thread(_snapshot, root)
+    counts = {"code_chunks": len(chunks), "conventions": len(sections)}
+    async with async_session_factory() as session:
+        current = await snapshot_matches(session, root, digest, len(chunks), len(sections))
+    if current:
+        # A restart can leave a valid index but no usable query encoder.
+        if await asyncio.to_thread(embedding_generator.get_dimension) != settings.EMBEDDING_DIM:
+            raise ValueError("Embedding model dimension differs from storage")
+        return counts
+    await _replace(root, chunks=chunks, sections=sections, content_hash=digest)
+    return counts
 
 
 async def discard_upload_index(project_path: str) -> None:

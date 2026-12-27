@@ -249,7 +249,7 @@ def chunk_directory(directory: str) -> list[CodeChunk]:
 
     for root, dirs, files in os.walk(directory):
         # Skip hidden directories and __pycache__
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _SKIP_DIRS]
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in _SKIP_DIRS)
         for fname in sorted(files):
             if not fname.endswith(".py"):
                 continue

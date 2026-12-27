@@ -40,6 +40,7 @@ def _embed(value: str) -> list[float]:
 
 @pytest.fixture
 async def services(monkeypatch):
+    monkeypatch.setattr(settings, "EMBEDDING_USE_SYMBOLS", False)
     scope = f"rag_{uuid4().hex}"
     engine = create_async_engine(
         settings.DATABASE_URL, connect_args={"server_settings": {"search_path": scope + ",public"}}
@@ -50,6 +51,7 @@ async def services(monkeypatch):
         monkeypatch.setattr(module, "async_session_factory", factory)
     monkeypatch.setattr(cache, "CACHE_NAMESPACE", scope)
     monkeypatch.setattr(cache, "_redis", client)
+    monkeypatch.setattr(embedding_generator, "get_dimension", lambda: settings.EMBEDDING_DIM)
     monkeypatch.setattr(embedding_generator, "generate_embeddings", lambda texts: [_embed(t) for t in texts])
     monkeypatch.setattr(embedding_generator, "generate_embedding", Mock(side_effect=_embed))
     try:
@@ -157,6 +159,40 @@ async def test_concurrent_rebuilds_do_not_duplicate_rows(services, tmp_path):
     repo = _repo(tmp_path, "parallel")
     await asyncio.gather(*(indexer.index_all(str(repo)) for _ in range(4)))
     assert await _hits(repo) == ["parallel_function", "parallel rules"]
+
+
+async def test_switching_embedding_profile_requires_a_full_rebuild(services, tmp_path, monkeypatch):
+    root = _repo(tmp_path, "profile")
+    await indexer.index_all(str(root))
+    assert len(await _hits(root)) == 2
+    monkeypatch.setattr(settings, "EMBEDDING_USE_SYMBOLS", True)
+    assert await search.search("find a function", project_path=str(root)) == []
+    with pytest.raises(ValueError, match="index_all"):
+        await indexer.index_directory(str(root))
+    await indexer.index_all(str(root))
+    assert await _hits(root) == ["profile_function", "profile rules"]
+    monkeypatch.setattr(settings, "EMBEDDING_MODEL", "a-different-model")
+    assert await search.search("find a function", project_path=str(root)) == []
+
+
+async def test_unchanged_snapshot_reuses_vectors_but_detects_edits_and_missing_rows(services, tmp_path, monkeypatch):
+    repo = _repo(tmp_path, "stable")
+    embed = Mock(wraps=embedding_generator.generate_embeddings)
+    monkeypatch.setattr(embedding_generator, "generate_embeddings", embed)
+    expected = {"code_chunks": 1, "conventions": 1}
+    for _ in range(2):
+        assert await indexer.index_all(str(repo)) == expected
+        assert len(await _hits(repo)) == 2
+    assert embed.call_count == 1
+    assert embedding_generator.generate_embedding.call_count == 1
+    async with services.begin() as session:
+        await vector.delete_by_project_path(session, str(repo))
+    assert await indexer.index_all(str(repo)) == expected
+    assert embed.call_count == 2
+    (repo / "CONVENTIONS.md").write_text("# New rule", encoding="utf-8")
+    assert await indexer.index_all(str(repo)) == expected
+    assert embed.call_count == 3
+    assert await _hits(repo) == ["stable_function", "New rule"]
 
 
 async def test_private_indexes_have_no_redis_copy_and_recovery_only_cleans_owned_uploads(

@@ -6,12 +6,23 @@ is only loaded when first needed, not at import time.
 from __future__ import annotations
 
 import logging
+import math
+import re
 import threading
 from dataclasses import dataclass, field
 
 from src.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def _symbol_text(path: str, name: str) -> str:
+    """Split Python identifiers into words and keep their project-relative path."""
+    if not path.endswith(".py"):
+        return name
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name.replace("_", " ").replace(".", " "))
+    path = path.replace("\\", "/")
+    return f"{words.lower().strip()} ({path})"
 
 
 @dataclass
@@ -72,6 +83,23 @@ class EmbeddingGenerator:
         # type: ignore[union-attr]
         vectors = self._model.encode(texts, normalize_embeddings=True, batch_size=32, show_progress_bar=False)
         return [v.tolist() for v in vectors]
+
+    def generate_index_embeddings(self, documents: list[tuple[str, str, str]]) -> list[list[float]]:
+        """Embed (path, name, content) triples. Keep one normalized vector per document."""
+        contents = [body for _, _, body in documents]
+        if not settings.EMBEDDING_USE_SYMBOLS:
+            return self.generate_embeddings(contents)
+        symbols = [_symbol_text(path, name) for path, name, _ in documents]
+        vectors = self.generate_embeddings(contents + symbols)
+        n = len(documents)
+        if len(vectors) != 2 * n:
+            raise ValueError("Expected a content and symbol embedding for every document")
+        result = []
+        for body, symbol in zip(vectors[:n], vectors[n:], strict=True):
+            combined = [x + y for x, y in zip(body, symbol, strict=True)]
+            length = math.hypot(*combined)
+            result.append([v / length for v in combined] if length else body)
+        return result
 
 
 # Module-level singleton — lazy, only loads on first call

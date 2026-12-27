@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     # Embedding
     EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
     EMBEDDING_DIM: int = 384
+    # Blend names/paths and content when using a model suited to short phrases.
+    EMBEDDING_USE_SYMBOLS: bool = False
 
     # Loop Controller
     MAX_SPRINT_RETRIES: int = 3

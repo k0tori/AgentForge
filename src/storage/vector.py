@@ -88,6 +88,8 @@ async def init_vector_tables() -> None:
         await session.execute(text("""
             CREATE TABLE IF NOT EXISTS retrieval_projects (
                 project_path TEXT PRIMARY KEY,
+                embedding_profile TEXT NOT NULL,
+                content_hash TEXT,
                 revision UUID NOT NULL DEFAULT gen_random_uuid()
             )
         """))
@@ -127,18 +129,46 @@ async def init_vector_tables() -> None:
         await session.commit()
 
 
-async def rotate_revision(session: AsyncSession, project_path: str) -> None:
+def _embedding_profile() -> str:
+    return json.dumps([settings.EMBEDDING_MODEL, settings.EMBEDDING_DIM, settings.EMBEDDING_USE_SYMBOLS])
+
+
+async def snapshot_matches(
+    session: AsyncSession, project_path: str, content_hash: str, code_count: int, practice_count: int,
+) -> bool:
+    """Reuse only an intact full index built with these embedding settings."""
+    return bool(await session.scalar(text("""
+        SELECT EXISTS (
+            SELECT 1 FROM retrieval_projects
+            WHERE project_path = :path AND embedding_profile = :profile AND content_hash = :digest
+              AND (SELECT count(*) FROM code_embeddings WHERE project_path = :path) = :code_count
+              AND (SELECT count(*) FROM best_practice_embeddings WHERE project_path = :path) = :practice_count
+        )
+    """), {
+        "path": project_path, "profile": _embedding_profile(), "digest": content_hash,
+        "code_count": code_count, "practice_count": practice_count,
+    }))
+
+
+async def rotate_revision(session: AsyncSession, project_path: str, content_hash: str | None) -> None:
     """Serialize writers on the project row and publish a new cache namespace on commit."""
-    await session.execute(text("""
-        INSERT INTO retrieval_projects (project_path) VALUES (:path)
-        ON CONFLICT (project_path) DO UPDATE SET revision = gen_random_uuid()
-    """), {"path": project_path})
+    revision = await session.scalar(text("""
+        INSERT INTO retrieval_projects (project_path, embedding_profile, content_hash)
+        VALUES (:path, :profile, :digest)
+        ON CONFLICT (project_path) DO UPDATE
+        SET revision = gen_random_uuid(), embedding_profile = EXCLUDED.embedding_profile,
+            content_hash = EXCLUDED.content_hash
+        WHERE EXCLUDED.content_hash IS NOT NULL OR retrieval_projects.embedding_profile = EXCLUDED.embedding_profile
+        RETURNING revision
+    """), {"path": project_path, "profile": _embedding_profile(), "digest": content_hash})
+    if revision is None:
+        raise ValueError("Embedding settings changed. Rebuild code and conventions together with index_all().")
 
 
 async def project_revision(session: AsyncSession, project_path: str) -> str | None:
     revision = await session.scalar(
-        text("SELECT revision FROM retrieval_projects WHERE project_path = :path"),
-        {"path": project_path},
+        text("SELECT revision FROM retrieval_projects WHERE project_path = :path AND embedding_profile = :profile"),
+        {"path": project_path, "profile": _embedding_profile()},
     )
     return str(revision) if revision is not None else None
 

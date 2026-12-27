@@ -35,6 +35,11 @@ def test_compose_passes_model_and_retention_settings_to_api_only():
         "DEEPSEEK_API_KEY": "only-for-the-render-test",
         "DEEPSEEK_BASE_URL": "https://test.invalid",
         "DEEPSEEK_MODEL": "test-configuration",
+        "EMBEDDING_MODEL": "test-embedding",
+        "EMBEDDING_DIM": "384",
+        "EMBEDDING_USE_SYMBOLS": "true",
+        "RETRIEVAL_TIMEOUT_SECONDS": "25",
+        "HF_HUB_OFFLINE": "1",
         "ENABLE_PERSISTENCE": "false",
         "PERSISTENCE_RETENTION_DAYS": "9",
         "RESULT_BUNDLE_RETENTION_DAYS": "3",
@@ -46,6 +51,7 @@ def test_compose_passes_model_and_retention_settings_to_api_only():
         text=True, timeout=30, env={**os.environ, **options, "API_KEY": "fixture", "COMPOSE_DISABLE_ENV_FILE": "1"},
     )
     services = json.loads(completed.stdout)["services"]
+    assert services["api"]["environment"]["HF_HOME"] == "/var/lib/agentforge/huggingface"
     assert {name: services["api"]["environment"][name] for name in options} == options
     for name, service in services.items():
         if name != "api":

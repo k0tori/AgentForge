@@ -53,6 +53,9 @@ async def search(query: str, top_k: int = 5, project_path: str | None = None) ->
     # Never hold the connection during Redis calls or embedding inference.
     async with async_session_factory() as session:
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        if await project_revision(session, project_path) != revision:
+            # The project was retired or rebuilt during inference.
+            return []
         code_results = await search_similar(
             session, "code_embeddings", query_embedding, top_k=top_k, project_path=project_path
         )
