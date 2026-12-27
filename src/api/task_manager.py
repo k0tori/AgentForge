@@ -155,14 +155,19 @@ class TaskManager:
         self._owner = owner
         if not owner:
             return 0
-        for task in store.load_all():
-            self._tasks[task.task_id] = task
-        return self.mark_interrupted()
+        try:
+            for task in store.load_active():
+                self._tasks[task.task_id] = task
+            return self.mark_interrupted()
+        except Exception:
+            self.use_memory()
+            raise
 
     def mark_interrupted(self) -> int:
         """Fail closed on tasks that were still executing when the previous owner stopped."""
         from src.harness.workspace import published_branch_name
 
+        self._require_owner()
         count = 0
         for task in list(self._tasks.values()):
             if task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):

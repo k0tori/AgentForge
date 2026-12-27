@@ -14,11 +14,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from src.api.routes.codebases import router as codebases_router
 from src.api.routes.health import router as health_router
 from src.api.routes.tasks import router as tasks_router
+from src.api.routes.tasks import shutdown_workers
 from src.api.task_manager import WorkerBusyError, task_manager
 from src.config import settings
 from src.logging_config import setup_logging
 from src.storage.cache import close_redis
-from src.storage.database import init_db
+from src.storage.database import engine, init_db
 from src.storage.persistence import default_recorder as persistence
 from src.storage.vector import init_vector_tables
 
@@ -70,18 +71,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.info("Startup bundle sweep removed expired=%s orphans=%s", swept["expired"], swept["orphans"])
     except Exception:
         logger.warning("Startup bundle sweep failed; tasks continue without it", exc_info=True)
-    try:
-        await init_db()
-        await init_vector_tables()
-    except Exception:
-        logger.warning("Postgres init failed; retrieval is unavailable. Task API remains available")
-        app.state.index_task = None
-        logger.info("AgentForge application started without vector storage")
-        yield
-        logger.info("Shutting down AgentForge application")
-        await close_redis()
-        return
-
     async def _index_background() -> None:
         try:
             from src.retrieval.indexer import index_all
@@ -90,22 +79,41 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception:
             logger.warning("RAG indexing failed; retrieval is degraded for this process")
 
-    app.state.index_task = asyncio.create_task(_index_background())
+    app.state.index_task = None
     try:
-        expired_ids = task_manager.expired_terminal_task_ids()
-        if expired_ids:
-            removed = await persistence.cleanup_expired_records(expired_ids)
-            if removed:
-                logger.info("Startup side-channel sweep removed records for %d expired tasks", removed)
-    except Exception:
-        logger.warning("Startup side-channel sweep failed; tasks continue without it", exc_info=True)
-    logger.info("AgentForge application started")
-    yield
-    index_task = getattr(app.state, "index_task", None)
-    if index_task is not None:
-        index_task.cancel()
-    logger.info("Shutting down AgentForge application")
-    await close_redis()
+        try:
+            await init_db()
+        except Exception:
+            logger.warning("Postgres init failed. Task API remains available without vector storage")
+        else:
+            try:
+                await init_vector_tables()
+                app.state.index_task = asyncio.create_task(_index_background())
+            except Exception:
+                logger.warning("Vector storage unavailable. Task API remains available")
+            try:
+                expired_ids = task_manager.expired_terminal_task_ids()
+                if expired_ids:
+                    removed = await persistence.cleanup_expired_records(expired_ids)
+                    if removed:
+                        logger.info("Startup side-channel sweep removed records for %d expired tasks", removed)
+            except Exception:
+                logger.warning("Startup side-channel sweep failed; tasks continue without it", exc_info=True)
+        logger.info("AgentForge application started")
+        yield
+    finally:
+        logger.info("Shutting down AgentForge application")
+        try:
+            if app.state.index_task is not None:
+                app.state.index_task.cancel()
+                await asyncio.gather(app.state.index_task, return_exceptions=True)
+            await shutdown_workers()
+        finally:
+            task_manager.use_memory()
+            try:
+                await close_redis()
+            finally:
+                await engine.dispose()
 
 
 app = FastAPI(

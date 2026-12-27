@@ -54,6 +54,8 @@ class SqliteTaskStore:
         if "options_json" not in columns:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN options_json TEXT")
         self._conn.execute("CREATE INDEX IF NOT EXISTS tasks_codebase_path ON tasks(codebase_path)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created_at)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS tasks_status_created ON tasks(status, created_at)")
         self._conn.commit()
 
     @property
@@ -104,9 +106,13 @@ class SqliteTaskStore:
         with self._lock:
             self._conn.close()
 
-    def load_all(self) -> list[TaskState]:
+    def load_active(self) -> list[TaskState]:
+        """Only unfinished tasks require recovery. Historical diffs are loaded on demand."""
         with self._lock:
-            rows = self._conn.execute(f"SELECT {_COLUMNS} FROM tasks").fetchall()
+            rows = self._conn.execute(
+                f"SELECT {_COLUMNS} FROM tasks WHERE status IN (?, ?)",
+                (TaskStatus.PENDING.value, TaskStatus.RUNNING.value),
+            ).fetchall()
         return [_row_to_state(row) for row in rows]
 
     def upsert(self, task: TaskState) -> None:

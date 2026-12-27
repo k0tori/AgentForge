@@ -70,6 +70,7 @@ router = APIRouter(prefix="/tasks", tags=["tasks"])
 _background_tasks: set[asyncio.Task] = set()
 #: Live handles by task id, so POST /tasks/{id}/cancel can reach the worker.
 _running_tasks: dict[uuid.UUID, asyncio.Task] = {}
+_interrupting: set[uuid.UUID] = set()
 _CANCEL_WAIT_SECONDS = 30.0
 _TERMINAL_STATUSES = frozenset(
     {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED}
@@ -91,6 +92,22 @@ def _spawn(task_id: uuid.UUID, intent: str, codebase_path: str, options: dict) -
 
     bg_task.add_done_callback(_done)
     return True
+
+
+async def shutdown_workers() -> None:
+    """Drain workers before releasing ownership of the task database."""
+    workers = dict(_running_tasks)
+    _interrupting.update(workers)
+    try:
+        for handle in workers.values():
+            if not handle.done() and not handle.cancelling():
+                handle.cancel()
+        if workers:
+            await asyncio.gather(*workers.values(), return_exceptions=True)
+        # Includes claimed rows whose coroutine never started.
+        task_manager.mark_interrupted()
+    finally:
+        _interrupting.difference_update(workers)
 
 
 def _capture_origin_snapshot(task_id: uuid.UUID, codebase_path: str) -> None:
@@ -319,6 +336,8 @@ async def _execute_task(
                     TaskEvent(event="step_update", data={"agent": "evaluator", "step": "complete"}),
                 )
 
+        if task_id in _interrupting:
+            return
         trace = result.get("execution_trace", [])
         summary = result.get("execution_trace_summary")
         if summary is None:
@@ -350,9 +369,10 @@ async def _execute_task(
         task_manager.set_result(task_id, public)
 
     except asyncio.CancelledError:
-        # Cancel raced either the cancel endpoint (which is awaiting this
-        # task) or a shutdown. Record cancelled exactly once — the manager
-        # ignores terminal rows — then let the cancellation stand.
+        # The shutdown path settles all unfinished rows after the workers
+        # have stopped. Only a user cancellation should record cancelled.
+        if task_id in _interrupting:
+            raise
         executor_name = (options or {}).get("executor", "pge")
         task_manager.set_cancelled(
             task_id, executor=executor_name if isinstance(executor_name, str) else "pge"
