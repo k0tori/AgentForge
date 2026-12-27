@@ -200,12 +200,12 @@ def test_cli_output_redacts_a_fake_secret(monkeypatch, capsys, tmp_path: Path):
             body = '{"codebase_path": "/app/.agentforge/intake/abc"}'
             status = 201
         elif url.endswith("/tasks/"):
-            body = '{"task_id": "cli-secret", "status": "pending", "sse_url": "/x"}'
+            body = '{"task_id": "11111111-1111-1111-1111-111111111111", "status": "pending", "sse_url": "/x"}'
             status = 202
         else:
             body = json.dumps(
                 {
-                    "task_id": "cli-secret",
+                    "task_id": "11111111-1111-1111-1111-111111111111",
                     "status": "failed",
                     "error": f"provider returned {SECRET}",
                     "error_code": "model_failed",
