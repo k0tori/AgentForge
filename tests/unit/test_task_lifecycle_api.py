@@ -942,6 +942,84 @@ def _wait_for_status(task_id: uuid.UUID, timeout: float = 10.0) -> TaskStatus:
     raise AssertionError(f"task {task_id} did not reach a terminal status")
 
 
+@pytest.mark.parametrize("durable", [True, False])
+def test_an_upload_is_claimed_once_but_replay_survives_settlement(client, tmp_path, monkeypatch, durable):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("src.config.settings.DETERMINISTIC_EXECUTOR", True)
+    database = str(tmp_path / "tasks.sqlite")
+    if durable:
+        task_manager.bind(database)
+    token = tmp_path / ".agentforge" / "intake" / uuid.uuid4().hex
+    _git_repo(token, {"foo.py": "a = 1\n"})
+    spawned = []
+    monkeypatch.setattr(tasks_route, "_spawn", lambda *args: spawned.append(args))
+    body = {
+        "intent": "demo",
+        "codebase": {"path": str(token)},
+        "options": {"executor": "deterministic", "idempotency_key": "once"},
+    }
+    first = client.post("/api/v1/tasks/", json=body)
+    assert first.status_code == 202
+    tid = uuid.UUID(first.json()["task_id"])
+    assert client.post("/api/v1/tasks/", json=body).json()["task_id"] == str(tid)
+    second = {**body, "options": {"executor": "pge"}}
+    assert client.post("/api/v1/tasks/", json=second).status_code == 409
+    assert token.exists()
+    task_manager.set_cancelled(tid)
+    assert not token.exists()
+    if durable:
+        task_manager.bind(database)
+    replay = client.post("/api/v1/tasks/", json=body)
+    assert replay.status_code == 202
+    assert replay.json()["task_id"] == str(tid)
+    assert replay.json()["status"] == "cancelled"
+    assert client.post("/api/v1/tasks/", json={**body, "intent": "changed"}).status_code == 409
+    assert client.post("/api/v1/tasks/", json=second).status_code == 409
+    assert len(spawned) == 1
+
+
+def test_retry_keeps_a_retained_intake_and_rolls_back_unclaimed_copies(client, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    database = str(tmp_path / "tasks.sqlite")
+    task_manager.bind(database)
+    root = tmp_path / ".agentforge" / "intake"
+    token = root / uuid.uuid4().hex
+    _git_repo(token, {"foo.py": "a = 1\n"})
+    tid = _task(codebase_path=str(token), options={"executor": "deterministic"})
+    assert save_origin_snapshot(str(tid), str(token), database_path=database)
+    with monkeypatch.context() as patch:
+        patch.setattr(task_manager, "_settle_intake", lambda task: None)
+        task_manager.set_error(tid, "retained")
+    (token / "leftover").write_text("old task only")
+    path = f"/api/v1/tasks/{tid}/retry"
+    monkeypatch.setattr("src.config.settings.DETERMINISTIC_EXECUTOR", False)
+    assert client.post(path).status_code == 403
+    assert list(root.iterdir()) == [token]
+    monkeypatch.setattr("src.config.settings.DETERMINISTIC_EXECUTOR", True)
+    task_manager.bind(database, owner=False)
+    assert client.post(path).status_code == 503
+    assert list(root.iterdir()) == [token]
+    task_manager.bind(database)
+    with monkeypatch.context() as patch:
+        def fail_create(**kwargs):
+            raise sqlite3.OperationalError("test write failure")
+
+        patch.setattr(task_manager, "create_task", fail_create)
+        assert client.post(path).status_code == 503
+    assert list(root.iterdir()) == [token]
+    monkeypatch.setattr(tasks_route, "_spawn", lambda *args: None)
+    response = client.post(path)
+    assert response.status_code == 202
+    new_id = uuid.UUID(response.json()["task_id"])
+    fresh = Path(task_manager.get_task(new_id).codebase_path)
+    assert fresh != token and (fresh / "foo.py").is_file()
+    assert not (fresh / "leftover").exists()
+    task_manager.set_cancelled(new_id)
+    assert not fresh.exists()
+    assert (token / "leftover").read_text() == "old task only"
+    _remove_token(token)
+
+
 def test_http_retry_rebuilds_a_settled_intake_from_the_origin_snapshot(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import sqlite3
 import uuid
 from contextlib import aclosing
 from pathlib import Path
@@ -34,6 +35,7 @@ from src.api.task_manager import (
     TaskDeletionError,
     TaskEvent,
     TaskNotDeletableError,
+    TaskState,
     TaskStatus,
     WorkerBusyError,
     task_manager,
@@ -43,7 +45,13 @@ from src.harness.deadline import DeadlineExceededError
 from src.harness.observability.replay import DEFAULT_MAX_CALLS, ReplayEngine
 from src.harness.publish_guard import PublishRejectedError
 from src.harness.workspace import published_branch_name
-from src.intake_lifecycle import load_task_bundle, materialize_origin_snapshot, save_origin_snapshot
+from src.intake_lifecycle import (
+    discard_rebuilt_intake,
+    load_task_bundle,
+    locate_intake_token,
+    materialize_origin_snapshot,
+    save_origin_snapshot,
+)
 from src.llm.errors import MESSAGES
 from src.llm.redact import sanitize
 from src.result_branch import BundleRejectedError
@@ -127,13 +135,13 @@ def _list_item(task) -> TaskListItem:
 
 def _validate_codebase_path(path: str) -> str:
     """Validate codebase path to prevent path traversal attacks."""
-    if "\x00" in path:
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
         raise HTTPException(status_code=400, detail="Invalid path")
-    resolved = Path(path).resolve()
     cwd = Path.cwd().resolve()
     try:
+        resolved = Path(path).resolve()
         resolved.relative_to(cwd)
-    except ValueError:
+    except (OSError, RuntimeError, ValueError):
         raise HTTPException(status_code=400, detail="Path must be within project directory") from None
     return str(resolved)
 
@@ -183,43 +191,72 @@ def _sse_payload(data: object) -> str:
     return json.dumps(data, default=str)
 
 
-@router.post("/", response_model=TaskCreateResponse, status_code=202)
-async def create_task(request: TaskCreateRequest) -> TaskCreateResponse:
-    """Create a new task and start PGE execution."""
+def _created(task: TaskState) -> TaskCreateResponse:
+    return TaskCreateResponse(
+        task_id=task.task_id,
+        status=task.status.value,
+        sse_url=f"/api/v1/tasks/{task.task_id}/stream",
+    )
+
+
+async def _before_create() -> None:
+    try:
+        task_manager.require_owner()
+    except WorkerBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
     task_manager.cleanup_old_tasks()
     task_manager.cleanup_expired_bundles()
     expired_record_ids = task_manager.expired_terminal_task_ids()
     if expired_record_ids:
         await persistence.cleanup_expired_records(expired_record_ids)
 
-    # Validate and create task in manager
-    codebase_path = request.codebase.get("path", "./toy-repo")
-    codebase_path = _validate_codebase_path(codebase_path)
 
-    options = request.options or {}
+def _check_executor(options: dict) -> None:
     executor = options.get("executor", "pge")
     if executor not in ("pge", "deterministic"):
         raise HTTPException(status_code=400, detail="executor must be pge or deterministic")
+    if executor == "deterministic" and not settings.DETERMINISTIC_EXECUTOR:
+        raise HTTPException(
+            status_code=403,
+            detail="deterministic executor is disabled; set DETERMINISTIC_EXECUTOR=1 to run the demo",
+        )
+
+
+@router.post("/", response_model=TaskCreateResponse, status_code=202)
+async def create_task(request: TaskCreateRequest) -> TaskCreateResponse:
+    """Create a new task and start PGE execution."""
+    original = request.codebase.get("path", "./toy-repo")
+    codebase_path = _validate_codebase_path(original)
+
+    options = request.options or {}
+    _check_executor(options)
     idempotency_key = options.get("idempotency_key")
     if idempotency_key is not None and not isinstance(idempotency_key, str):
         raise HTTPException(status_code=400, detail="idempotency_key must be a string")
     if isinstance(idempotency_key, str) and not idempotency_key.strip():
         raise HTTPException(status_code=400, detail="idempotency_key must be non-empty")
-    if executor == "deterministic":
-        if not settings.DETERMINISTIC_EXECUTOR:
-            raise HTTPException(
-                status_code=403,
-                detail="deterministic executor is disabled; set DETERMINISTIC_EXECUTOR=1 to run the demo",
-            )
-        _assert_deterministic_codebase(request.codebase.get("path", "./toy-repo"), codebase_path)
-
+    await _before_create()
     stored_options = {key: value for key, value in options.items() if key != "idempotency_key"}
+    fingerprint = _request_hash(request.intent, codebase_path, options)
     try:
+        # No await between lookup and insert: the single owner claims an
+        # intake exactly once. A replay must not re-snapshot a consumed path.
+        if idempotency_key:
+            existing = task_manager.match_idempotency(idempotency_key, fingerprint)
+            if existing is not None:
+                return _created(existing)
+        if Path(codebase_path).is_relative_to(Path.cwd().resolve() / ".agentforge" / "intake"):
+            if locate_intake_token(codebase_path) is None:
+                raise HTTPException(status_code=409, detail="upload is not available; upload a fresh copy")
+            if task_manager.has_codebase(codebase_path):
+                raise HTTPException(status_code=409, detail="upload already belongs to a task; upload a fresh copy")
+        if options.get("executor") == "deterministic":
+            _assert_deterministic_codebase(original, codebase_path)
         task = task_manager.create_task(
             intent=request.intent,
             codebase_path=codebase_path,
             idempotency_key=idempotency_key,
-            request_hash=_request_hash(request.intent, codebase_path, options),
+            request_hash=fingerprint,
             options=stored_options,
         )
     except IdempotencyConflictError as exc:
@@ -229,14 +266,12 @@ async def create_task(request: TaskCreateRequest) -> TaskCreateResponse:
         ) from None
     except WorkerBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="Task database unavailable") from None
     _capture_origin_snapshot(task.task_id, codebase_path)
     _spawn(task.task_id, request.intent, codebase_path, options)
 
-    return TaskCreateResponse(
-        task_id=task.task_id,
-        status=task.status.value,
-        sse_url=f"/api/v1/tasks/{task.task_id}/stream",
-    )
+    return _created(task)
 
 
 async def _execute_task(
@@ -460,47 +495,41 @@ async def retry_task(task_id: uuid.UUID) -> TaskCreateResponse:
             status_code=409,
             detail=f"task is {task.status.value}; only failed, interrupted or cancelled tasks can be retried",
         )
+    options = dict(task.options or {})
+    options.setdefault("executor", "pge")
+    _check_executor(options)
+    await _before_create()
     candidate = Path(task.codebase_path)
-    if not candidate.is_absolute():
-        candidate = Path.cwd() / candidate
-    codebase_for_new = task.codebase_path
-    if not candidate.is_dir():
-        # The original path is gone — for an uploaded intake that is the
-        # normal terminal settlement. Rebuild a fresh intake copy from
-        # the origin snapshot taken at creation instead of giving up;
-        # only when no usable snapshot exists is this a 409.
-        rebuilt = materialize_origin_snapshot(
-            str(task.task_id), database_path=task_manager.database_path or ""
-        )
+    rebuilt = None
+    # Never let a retry settle a previous task's only remaining copy.
+    # A failed bundle export can leave the original intake on disk.
+    if not candidate.is_dir() or locate_intake_token(task.codebase_path) is not None:
+        rebuilt = materialize_origin_snapshot(str(task.task_id), database_path=task_manager.database_path or "")
         if rebuilt is None:
             raise HTTPException(
                 status_code=409,
                 detail="codebase is no longer available to retry from this task",
             )
-        codebase_for_new = str(rebuilt)
-    options = dict(task.options) if isinstance(task.options, dict) else {"executor": "pge"}
-    options.setdefault("executor", "pge")
-    if options.get("executor") == "deterministic" and not settings.DETERMINISTIC_EXECUTOR:
-        raise HTTPException(
-            status_code=403,
-            detail="deterministic executor is disabled; set DETERMINISTIC_EXECUTOR=1 to run the demo",
-        )
     try:
+        original = str(rebuilt or candidate)
+        codebase_for_new = _validate_codebase_path(original)
+        if options["executor"] == "deterministic":
+            _assert_deterministic_codebase(original, codebase_for_new)
         new_task = task_manager.create_task(
             intent=task.intent,
             codebase_path=codebase_for_new,
             request_hash=_request_hash(task.intent, codebase_for_new, options),
             options=options,
         )
-    except WorkerBusyError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except Exception as exc:
+        if rebuilt is not None:
+            discard_rebuilt_intake(rebuilt)
+        if isinstance(exc, (sqlite3.Error, WorkerBusyError)):
+            raise HTTPException(status_code=503, detail="Task database unavailable") from None
+        raise
     _capture_origin_snapshot(new_task.task_id, codebase_for_new)
     _spawn(new_task.task_id, task.intent, codebase_for_new, options)
-    return TaskCreateResponse(
-        task_id=new_task.task_id,
-        status=new_task.status.value,
-        sse_url=f"/api/v1/tasks/{new_task.task_id}/stream",
-    )
+    return _created(new_task)
 
 
 async def _delete_one_task(task_id: uuid.UUID, session: AsyncSession) -> tuple[str, str]:

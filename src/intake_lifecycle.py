@@ -247,7 +247,7 @@ def materialize_origin_snapshot(
         return None
     base = root or Path.cwd()
     intake = base / ".agentforge" / "intake"
-    if intake.is_symlink():
+    if (base / ".agentforge").is_symlink() or intake.is_symlink():
         return None
     try:
         intake.mkdir(parents=True, exist_ok=True)
@@ -273,7 +273,7 @@ def materialize_origin_snapshot(
             raise BundleRejectedError("could not check out the origin snapshot")
         if _git_out(token, "rev-parse", "HEAD") != tip:
             raise BundleRejectedError("rebuilt codebase does not match the origin snapshot")
-    except (BundleRejectedError, OSError):
+    except (BundleRejectedError, OSError, subprocess.TimeoutExpired):
         logger.warning("Origin snapshot for task %s could not be rebuilt", task_id)
         try:
             _remove_token(token)
@@ -284,6 +284,13 @@ def materialize_origin_snapshot(
         if bundle_name:
             Path(bundle_name).unlink(missing_ok=True)
     return token.resolve()
+
+
+def discard_rebuilt_intake(path: Path) -> None:
+    """Roll back a fresh retry copy if the new task row could not be created."""
+    token = locate_intake_token(str(path))
+    if token is not None:
+        _remove_token(token)
 
 
 def delete_task_artifacts(

@@ -53,6 +53,7 @@ class SqliteTaskStore:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN error_code TEXT")
         if "options_json" not in columns:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN options_json TEXT")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS tasks_codebase_path ON tasks(codebase_path)")
         self._conn.commit()
 
     @property
@@ -124,7 +125,7 @@ class SqliteTaskStore:
             task.request_hash,
             json.dumps(task.options) if task.options is not None else None,
         )
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO tasks (
@@ -143,7 +144,6 @@ class SqliteTaskStore:
                 """,
                 payload,
             )
-            self._conn.commit()
 
     def find_by_idempotency_key(self, key: str) -> tuple[str, str | None] | None:
         with self._lock:
@@ -162,6 +162,11 @@ class SqliteTaskStore:
                 (task_id,),
             ).fetchone()
         return None if row is None else _row_to_state(row)
+
+    def has_codebase(self, path: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM tasks WHERE codebase_path = ? LIMIT 1", (path,)).fetchone()
+        return row is not None
 
     def list_tasks(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0
@@ -213,19 +218,17 @@ class SqliteTaskStore:
 
     def delete(self, task_id: str) -> bool:
         """Remove one task row. True when a row was actually removed."""
-        with self._lock:
+        with self._lock, self._conn:
             cursor = self._conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
-            self._conn.commit()
             return cursor.rowcount == 1
 
     def try_claim(self, task_id: str) -> bool:
         """Move pending -> running once. A second caller in this process gets False."""
-        with self._lock:
+        with self._lock, self._conn:
             cursor = self._conn.execute(
                 "UPDATE tasks SET status = ? WHERE task_id = ? AND status = ?",
                 (TaskStatus.RUNNING.value, task_id, TaskStatus.PENDING.value),
             )
-            self._conn.commit()
             return cursor.rowcount == 1
 
 

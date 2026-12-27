@@ -421,8 +421,8 @@ class TaskManager:
     ) -> TaskState:
         """Create a task, or return the existing row when the key and body match."""
         self._require_owner()
-        if idempotency_key and self._store is not None:
-            existing = self._match_idempotency(idempotency_key, request_hash)
+        if idempotency_key:
+            existing = self.match_idempotency(idempotency_key, request_hash)
             if existing is not None:
                 return existing
         task_id = uuid.uuid4()
@@ -437,18 +437,28 @@ class TaskManager:
         self._tasks[task_id] = task
         try:
             self._persist(task)
-        except sqlite3.IntegrityError:
+        except sqlite3.Error as exc:
             self._forget(task_id)
-            if idempotency_key and self._store is not None:
-                existing = self._match_idempotency(idempotency_key, request_hash)
+            if idempotency_key and isinstance(exc, sqlite3.IntegrityError):
+                existing = self.match_idempotency(idempotency_key, request_hash)
                 if existing is not None:
                     return existing
             raise
         return task
 
-    def _match_idempotency(self, key: str, request_hash: str | None) -> TaskState | None:
+    def has_codebase(self, path: str) -> bool:
+        """An uploaded directory belongs to one task until that row is deleted."""
+        if self._store is not None:
+            return self._store.has_codebase(path)
+        return any(task.codebase_path == path for task in self._tasks.values())
+
+    def match_idempotency(self, key: str, request_hash: str | None) -> TaskState | None:
+        """Look up before checking the filesystem: settlement consumes intake paths."""
         if self._store is None:
-            return None
+            match = next((t for t in self._tasks.values() if t.idempotency_key == key), None)
+            if match is not None and match.request_hash != request_hash:
+                raise IdempotencyConflictError(str(match.task_id))
+            return match
         found = self._store.find_by_idempotency_key(key)
         if found is None:
             return None
