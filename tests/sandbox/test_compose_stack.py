@@ -149,6 +149,18 @@ def test_documented_compose_up_serves_demo_and_keeps_tasks():
         )
         assert "docker.sock" in exec_mounts.stdout
 
+        # Keep the offline PGE path distinct from the deterministic demo
+        # and the separately gated real-model smoke.
+        probe = subprocess.run(
+            ["docker", "compose", "-p", project, "-f", str(ROOT / "docker-compose.yml"),
+             "exec", "-T", "api", "python", "-"],
+            input=Path(__file__).with_name("compose_pge.py").read_text(encoding="utf-8"),
+            capture_output=True, text=True, timeout=300, check=False, cwd=ROOT, env=plain_env,
+        )
+        assert probe.returncode == 0, probe.stderr[-2000:] + probe.stdout[-3000:]
+        assert "SCRIPTED_PGE_VERIFIED" in probe.stdout
+        print(next(line for line in probe.stdout.splitlines() if line.startswith("SCRIPTED_PGE_VERIFIED")))
+
         denied = _http(
             "POST",
             "/api/v1/tasks/",
