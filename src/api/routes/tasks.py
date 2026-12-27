@@ -5,9 +5,11 @@ import hashlib
 import json
 import logging
 import uuid
+from contextlib import aclosing
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
@@ -304,11 +306,11 @@ async def _execute_task(
         if selected != "deterministic" and outcome_failed(result):
             message = sanitize(str(result.get("error") or result.get("note") or "The task failed."))
             code = result.get("error_code") or "task_failed"
-            task_manager.set_error(task_id, message, code=code, result=public)
             await task_manager.emit_event(
                 task_id,
                 TaskEvent(event="error", data={"error": message, "error_code": code}),
             )
+            task_manager.set_error(task_id, message, code=code, result=public)
             return
         task_manager.set_result(task_id, public)
 
@@ -359,6 +361,10 @@ async def _execute_task(
             code, message = "demo_rejected", sanitize(str(exc))
         else:
             code, message = classify_exception(exc)
+        await task_manager.emit_event(
+            task_id,
+            TaskEvent(event="error", data={"error": message, "error_code": code}),
+        )
         task_manager.set_error(task_id, message, code=code, result={
             "final_verdict": "FAIL",
             "error_code": code,
@@ -367,10 +373,6 @@ async def _execute_task(
             "demo_completed": False,
             "note": message,
         })
-        await task_manager.emit_event(
-            task_id,
-            TaskEvent(event="error", data={"error": message, "error_code": code}),
-        )
 
 
 @router.get("/", response_model=TaskListResponse)
@@ -649,18 +651,27 @@ async def get_task_bundle(task_id: uuid.UUID) -> Response:
 
 
 @router.get("/{task_id}/stream")
-async def stream_task(task_id: uuid.UUID):
-    """Stream task execution events via SSE."""
+async def stream_task(task_id: uuid.UUID, last_event_id: Annotated[int, Header(ge=0)] = 0):
+    """Follow a task, resuming after the one-based Last-Event-ID on reconnect."""
     task = task_manager.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    terminal = task.status in _TERMINAL_STATUSES
+    if last_event_id > len(task.events) + int(terminal):
+        raise HTTPException(status_code=400, detail="Last-Event-ID is ahead of this task")
+    if terminal and last_event_id == len(task.events) + 1:
+        # HTTP 204 tells an EventSource client to stop reconnecting.
+        return Response(status_code=204)
 
     async def event_generator():
-        async for event in task_manager.event_stream(task_id):
-            yield {
-                "event": event.event,
-                "data": _sse_payload(event.data),
-            }
+        cursor = last_event_id
+        async with aclosing(task_manager.event_stream(task_id, after=cursor)) as stream:
+            async for event in stream:
+                frame = {"event": event.event, "data": _sse_payload(event.data)}
+                if event.event != "heartbeat":
+                    cursor += 1
+                    frame["id"] = str(cursor)
+                yield frame
 
     return EventSourceResponse(event_generator())
 

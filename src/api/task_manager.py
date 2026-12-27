@@ -1,6 +1,6 @@
 """Task manager for tracking task execution.
 
-Durable rows live in SQLite. The process cache is only for the live SSE queue.
+Durable rows live in SQLite. Live SSE subscribers read the same event history.
 In-memory TTL cleanup applies when no database is bound.
 """
 
@@ -110,7 +110,7 @@ class TaskManager:
 
     def __init__(self) -> None:
         self._tasks: dict[uuid.UUID, TaskState] = {}
-        self._event_queues: dict[uuid.UUID, asyncio.Queue[TaskEvent]] = {}
+        self._listeners: dict[uuid.UUID, set[asyncio.Event]] = {}
         self._store = None
         self._started: set[uuid.UUID] = set()
         self._owner = True
@@ -129,7 +129,9 @@ class TaskManager:
             self._store.close()
             self._store = None
         self._tasks.clear()
-        self._event_queues.clear()
+        for task_id in list(self._listeners):
+            self._notify(task_id)
+        self._listeners.clear()
         self._started = set()
         self._owner = True
 
@@ -155,7 +157,6 @@ class TaskManager:
             return 0
         for task in store.load_all():
             self._tasks[task.task_id] = task
-            self._event_queues[task.task_id] = asyncio.Queue()
         return self.mark_interrupted()
 
     def mark_interrupted(self) -> int:
@@ -194,6 +195,17 @@ class TaskManager:
     def _persist(self, task: TaskState) -> None:
         if self._store is not None:
             self._store.upsert(task)
+        if _is_terminal(task.status):
+            self._notify(task.task_id)
+
+    def _notify(self, task_id: uuid.UUID) -> None:
+        for listener in self._listeners.get(task_id, ()):
+            listener.set()
+
+    def _forget(self, task_id: uuid.UUID) -> None:
+        self._tasks.pop(task_id, None)
+        self._started.discard(task_id)
+        self._notify(task_id)
 
     def cleanup_old_tasks(self) -> int:
         """Remove tasks completed more than CLEANUP_THRESHOLD ago.
@@ -216,8 +228,7 @@ class TaskManager:
                     to_remove.append(task_id)
 
         for task_id in to_remove:
-            del self._tasks[task_id]
-            self._event_queues.pop(task_id, None)
+            self._forget(task_id)
 
         if to_remove:
             logger.info("Cleaned up %d old tasks", len(to_remove))
@@ -424,12 +435,10 @@ class TaskManager:
             options=dict(options) if isinstance(options, dict) else None,
         )
         self._tasks[task_id] = task
-        self._event_queues[task_id] = asyncio.Queue()
         try:
             self._persist(task)
         except sqlite3.IntegrityError:
-            self._tasks.pop(task_id, None)
-            self._event_queues.pop(task_id, None)
+            self._forget(task_id)
             if idempotency_key and self._store is not None:
                 existing = self._match_idempotency(idempotency_key, request_hash)
                 if existing is not None:
@@ -459,7 +468,6 @@ class TaskManager:
         if found is None:
             return None
         self._tasks[found.task_id] = found
-        self._event_queues[found.task_id] = asyncio.Queue()
         return found
 
     def claim_execution(self, task_id: uuid.UUID) -> bool:
@@ -482,10 +490,9 @@ class TaskManager:
         if self._store is not None:
             fresh = self._store.get(str(task_id))
             if fresh is None:
-                self._tasks.pop(task_id, None)
+                self._forget(task_id)
                 return None
             self._tasks[fresh.task_id] = fresh
-            self._event_queues.setdefault(fresh.task_id, asyncio.Queue())
             return fresh
         return self._tasks.get(task_id)
 
@@ -541,15 +548,9 @@ class TaskManager:
             )
         except (OSError, ValueError) as exc:
             raise TaskDeletionError(str(exc)) from exc
-        if self._store is not None and not self._store.delete(str(task_id)):
-            self._tasks.pop(task_id, None)
-            self._event_queues.pop(task_id, None)
-            self._started.discard(task_id)
-            return False
-        self._tasks.pop(task_id, None)
-        self._event_queues.pop(task_id, None)
-        self._started.discard(task_id)
-        return True
+        deleted = self._store is None or self._store.delete(str(task_id))
+        self._forget(task_id)
+        return deleted
 
     def record_branch(self, task_id: uuid.UUID, branch: str) -> None:
         """Remember a branch that git already created while the task is still running.
@@ -733,54 +734,56 @@ class TaskManager:
             data=sanitize_payload(event.data) if isinstance(event.data, dict) else {},
             timestamp=event.timestamp,
         )
-        if task_id in self._tasks:
-            self._tasks[task_id].events.append(safe)
-            self._persist(self._tasks[task_id])
-        if task_id in self._event_queues:
-            await self._event_queues[task_id].put(safe)
-
-    async def event_stream(self, task_id: uuid.UUID):
-        """Yield SSE events for a task."""
         task = self._tasks.get(task_id)
-        if task is None:
+        if task is None or _is_terminal(task.status):
             return
-        if _is_terminal(task.status):
-            yield TaskEvent(
-                event="task_complete",
-                data={
-                    "task_id": str(task_id),
-                    "status": task.status.value,
-                    "result": task.result,
-                    "error": task.error,
-                    "error_code": task.error_code,
-                },
-            )
-            return
+        task.events.append(safe)
+        self._persist(task)
+        self._notify(task_id)
 
-        queue = self._event_queues[task_id]
-        while True:
-            try:
-                event = await asyncio.wait_for(queue.get(), timeout=30.0)
-                yield event
-            except TimeoutError:
-                # Send heartbeat
-                yield TaskEvent(event="heartbeat", data={"task_id": str(task_id)})
+    async def event_stream(self, task_id: uuid.UUID, *, after: int = 0):
+        """Replay the durable prefix, then follow changes from this subscriber's cursor.
 
-            # Check if task is done
-            task = self._tasks.get(task_id)
-            if task and _is_terminal(task.status):
-                # Yield final event
-                yield TaskEvent(
-                    event="task_complete",
-                data={
-                    "task_id": str(task_id),
-                    "status": task.status.value,
-                    "result": task.result,
-                    "error": task.error,
-                    "error_code": task.error_code,
-                },
-            )
-            break
+        Only a wakeup bit is buffered per connection. The terminal snapshot
+        occupies the next position after the last persisted progress event.
+        """
+        changed = asyncio.Event()
+        listeners = self._listeners.setdefault(task_id, set())
+        listeners.add(changed)
+        try:
+            while True:
+                changed.clear()
+                task = self._tasks.get(task_id) if self._owner else self.get_task(task_id)
+                if task is None:
+                    return
+                if after < len(task.events):
+                    after += 1
+                    yield task.events[after - 1]
+                    continue
+                if _is_terminal(task.status):
+                    if after == len(task.events):
+                        yield TaskEvent(
+                            event="task_complete",
+                            data={
+                                "task_id": str(task_id),
+                                "status": task.status.value,
+                                "result": task.result,
+                                "error": task.error,
+                                "error_code": task.error_code,
+                            },
+                        )
+                    return
+
+                # A read-only process cannot receive this owner's local wakeups.
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=30.0 if self._owner else 0.5)
+                except TimeoutError:
+                    if self._owner:
+                        yield TaskEvent(event="heartbeat", data={"task_id": str(task_id)})
+        finally:
+            listeners.discard(changed)
+            if not listeners and self._listeners.get(task_id) is listeners:
+                del self._listeners[task_id]
 
 
 # Global task manager instance
