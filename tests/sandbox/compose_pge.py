@@ -18,7 +18,7 @@ from src.api.task_manager import task_manager
 from src.codebase_archive import pack_repository
 from src.config import settings
 from src.harness.ablation.fixture import checkout_result, copy_fixture
-from src.harness.ablation.measure import measure_codebase
+from src.harness.ablation.measure import measure_codebase, measure_tag_api
 from src.harness.evaluation.rubric import EVAL_DIMENSIONS
 from src.llm.client import LLMClient
 from src.main import app
@@ -122,11 +122,17 @@ async def verify(root: Path) -> None:
         measured = measure_codebase(str(checkout))
         assert measured["suite_passes"] and measured["lint_clean"] and measured["mappers_ok"], measured
         assert measured["suite"]["passed"] >= 26
+        crud = measure_tag_api(str(checkout), relationships=False)
+        assert crud["ok"], crud
+        links = measure_tag_api(str(checkout))
+        assert not links["ok"] and links["passed"] == 2 and links["failed"] == 3, links
+        assert not list(checkout.glob("checks_*"))
         assert (await api.delete(path)).status_code == 204
         assert (await api.get(f"{path}/trace")).status_code == 404
         assert not list((root / "results").glob("*.bundle"))
         print("SCRIPTED_PGE_VERIFIED", json.dumps({
             "suite": measured["suite"], "sprints": len(records), "retrieval_scores": len(scores),
+            "tag_crud": crud["passed"], "missing_relationships": links["failed"],
         }))
 
 

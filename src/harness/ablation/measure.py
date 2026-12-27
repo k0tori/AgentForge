@@ -36,6 +36,7 @@ so "green" can never be read without "and here is how much it tested".
 from __future__ import annotations
 
 import ast
+import shutil
 import subprocess
 import sys
 import uuid
@@ -152,8 +153,45 @@ def count_test_functions(root: Path) -> int:
     """
     total = 0
     for path in _python_files(root):
-        total += path.read_text(encoding="utf-8", errors="replace").count("def test_")
+        if not (path.name.startswith("test_") or path.name.endswith("_test.py")):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        scopes: list[ast.Module | ast.ClassDef] = [tree]
+        scopes.extend(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name.startswith("Test"))
+        total += sum(
+            isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_")
+            for scope in scopes for item in scope.body
+        )
     return total
+
+
+def measure_tag_api(codebase_path: str, *, relationships: bool = True) -> dict:
+    """Install held-out checks only in a fresh verification workspace."""
+    workspace = SprintWorkspace(codebase_path, str(uuid.uuid4()), 1)
+    probes = Path(__file__).with_name("probes")
+    try:
+        root = Path(workspace.create())
+        target = root / f"checks_{uuid.uuid4().hex}"
+        target.mkdir()
+        shutil.copyfile(probes / "client.py", target / "conftest.py")
+        shutil.copyfile(probes / "crud.py", target / "test_crud.py")
+        if relationships:
+            shutil.copyfile(probes / "links.py", target / "test_links.py")
+        result = run_tests(str(root), test_file=target.name, allowed_workspace=str(root))
+    finally:
+        workspace.discard()
+    expected = 5 if relationships else 2
+    return {
+        "ok": suite_green({"tests": result}) is True and result["passed"] == expected,
+        "expected": expected,
+        "passed": result["passed"],
+        "failed": result["failed"],
+        "exit_code": result["exit_code"],
+        "failed_tests": [name.removeprefix(target.name + "/") for name in result["failed_tests"]],
+    }
 
 
 def mappers_configure(root: Path) -> bool | None:

@@ -28,7 +28,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
+import tempfile
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,11 +41,33 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from src.config import has_model_credential, settings  # noqa: E402
 from src.harness.ablation.fixture import checkout_result, copy_fixture  # noqa: E402
-from src.harness.ablation.measure import measure_baseline, measure_codebase  # noqa: E402
+from src.harness.ablation.measure import measure_baseline, measure_codebase, measure_tag_api  # noqa: E402
 from src.harness.ablation.profiles import PROFILES, resolve_profile  # noqa: E402
 from src.workflow.graph import run_task  # noqa: E402
 
 DEFAULT_INTENT = "Add a Tag resource following existing patterns, with Note-Tag many-to-many relationship"
+TAG_SCENARIO = (
+    "Add a Tag resource following the existing Note patterns and project conventions. "
+    "Implement POST and GET on /api/v1/tags/ and GET, PUT and DELETE on /api/v1/tags/{tag_id}, "
+    "with unique non-empty names, duplicate rejection (409) and missing tag handling (404). "
+    "Add a real SQLModel link table and bidirectional many-to-many relationship between notes and tags. "
+    "Use POST and DELETE on /api/v1/notes/{note_id}/tags/{tag_id} to attach and detach, "
+    "and GET /api/v1/notes/{note_id}/tags/ to list a note's tags. "
+    "Mutating one note must not alter another note's associations. "
+    "Add regression tests for CRUD and link behavior. Keep existing tests passing and leave Ruff clean."
+)
+
+
+def _successful_writes(state: dict) -> int:
+    """The state counter resets every attempt. The trace covers every sprint."""
+    timeline = (state.get("structured_trace") or {}).get("timeline")
+    if timeline is None:
+        return int(state.get("writes_completed") or 0)
+    return sum(
+        call.get("tool") == "write_file" and str(call.get("result") or "").startswith("Written ")
+        for step in timeline for call in step.get("tool_calls", [])
+    )
+
 
 async def _run_one(
     profile_name: str,
@@ -58,13 +83,21 @@ async def _run_one(
     codebase = copy_fixture(fixture, run_dir / "source")
     print(f"[{profile.name}/{run_index}] starting {task_id}", flush=True)
 
+    start = time.monotonic()
     state = await run_task(request=intent, codebase_path=str(codebase), task_id=task_id, ablation=profile.name)
+    elapsed = time.monotonic() - start
     branch = state.get("result_branch")
     artifact = None
-    if branch:
+    # A late commit may still be inspectable. An execution error cannot be
+    # scored as a delivered artifact even if a residual ref is present.
+    if branch and not state.get("residual_branch") and (
+        not state.get("error_code") or (not profile.loop and state["error_code"] == "evaluation_failed")
+    ):
         artifact = checkout_result(codebase, run_dir / "result", task_id, branch)
         measure = measure_codebase(str(artifact))
         measure["tests_added"] = measure["test_functions"] - baseline_tests
+        if intent == TAG_SCENARIO:
+            measure["tag_api"] = measure_tag_api(str(artifact))
     else:
         # Do not run the unchanged baseline and attribute its passes to a failed arm.
         measure = {
@@ -74,6 +107,8 @@ async def _run_one(
             "test_functions": None, "tests_added": 0, "produced_files": [],
         }
     measure["measured"] = artifact is not None
+    if intent == TAG_SCENARIO:
+        measure.setdefault("tag_api", None)
 
     cost = state.get("cost_breakdown") or {}
     total = cost.get("total") or {}
@@ -83,9 +118,9 @@ async def _run_one(
         "profile_label": profile.label,
         "run_index": run_index,
         "task_id": task_id,
-        # Recorded so measures can be recomputed later without paying for the
-        # run again — a `full` run costs more than twenty `bare` ones.
+        # Keep the result checkout so the measures can be recomputed for free.
         "codebase": str(artifact) if artifact else None,
+        "duration_seconds": round(elapsed, 3),
         "outcome": {
             "result_branch": branch,
             "error_code": state.get("error_code"),
@@ -95,14 +130,15 @@ async def _run_one(
             "retry_count": state.get("retry_count"),
             "replan_count": state.get("replan_count"),
             "loop_stop_reason": state.get("loop_stop_reason"),
-            "writes_completed": state.get("writes_completed"),
+            "writes_completed": _successful_writes(state),
+            "degradations": [d["code"] for d in state.get("degradations") or []],
             "generator_stuck": state.get("generator_stuck"),
             "error": state.get("error"),
         },
         "measure": measure,
         "cost": cost,
         "total_tokens": total.get("tokens", 0),
-        "total_cost_cny": total.get("estimated_cost_cny", 0.0),
+        "total_cost_cny": total.get("estimated_cost_cny"),
     }
 
     print(
@@ -113,10 +149,28 @@ async def _run_one(
         f"mappers_ok={measure['mappers_ok']} "
         f"conventions_ok={measure['conventions_ok']} "
         f"verdict={state.get('final_verdict')} "
-        f"cost=¥{summary['total_cost_cny']}",
+        f"estimated_cost_cny={summary['total_cost_cny']}",
         flush=True,
     )
     return summary
+
+
+def _cost_total(runs: list[dict]) -> float | None:
+    costs = [row.get("total_cost_cny") for row in runs]
+    return None if any(c is None for c in costs) else sum(costs)
+
+
+def _satisfied(measure: dict) -> bool:
+    structural = (
+        measure.get("measured", True) and measure["many_to_many"] and measure["mappers_ok"] is True
+        and measure["suite_passes"]
+    )
+    if "tag_api" not in measure:
+        return structural
+    return bool(
+        structural and measure["lint_clean"] and measure["conventions_ok"] is True
+        and measure["tests_added"] > 0 and (measure["tag_api"] or {}).get("ok")
+    )
 
 
 def _aggregate(runs: list[dict]) -> dict:
@@ -124,6 +178,7 @@ def _aggregate(runs: list[dict]) -> dict:
     if not runs:
         return {}
     count = len(runs)
+    total_cost = _cost_total(runs)
     return {
         "runs": count,
         "measured": sum(1 for r in runs if r["measure"].get("measured", True)),
@@ -136,18 +191,17 @@ def _aggregate(runs: list[dict]) -> dict:
         # A composite is reported but never as the headline: the pilot showed
         # the arms differ in *which* measures they satisfy, and collapsing that
         # into one number would hide the interesting part.
-        "task_satisfied": sum(
-            1
-            for r in runs
-            if r["measure"]["many_to_many"]
-            and r["measure"]["mappers_ok"] is True
-            and r["measure"]["suite_passes"]
-        ),
+        "task_satisfied": sum(_satisfied(r["measure"]) for r in runs),
+        "tag_api_passed": sum(bool((r["measure"].get("tag_api") or {}).get("ok")) for r in runs),
         "avg_tests_added": round(
             sum(r["measure"]["tests_added"] for r in runs) / count, 1
         ),
-        "avg_cost_cny": round(sum(r["total_cost_cny"] for r in runs) / count, 4),
+        "avg_cost_cny": round(total_cost / count, 6) if total_cost is not None else None,
         "avg_tokens": int(sum(r["total_tokens"] for r in runs) / count),
+        "avg_seconds": (
+            round(sum(r["duration_seconds"] for r in runs) / count, 2)
+            if all("duration_seconds" in r for r in runs) else None
+        ),
         "avg_writes": round(sum(r["outcome"]["writes_completed"] or 0 for r in runs) / count, 2),
     }
 
@@ -158,7 +212,8 @@ def _markdown(payload: dict) -> str:
         "",
         f"- 时间：{payload['meta']['finished_at']}",
         f"- 模型：{payload['meta']['model']}",
-        f"- 每组运行次数：**{payload['meta']['runs_per_profile']}**",
+        f"- 每组计划运行 **{payload['meta']['runs_per_profile']}** 次，已记录 {len(payload['runs'])} 次运行",
+        "- 已完成全部运行" if payload["meta"].get("complete", True) else "- 实验尚未完成，以下为中间结果",
         f"- 意图：{payload['meta']['intent']}",
         "",
         "## 基线（未改动的 fixture）",
@@ -174,20 +229,24 @@ def _markdown(payload: dict) -> str:
         "> `suite_passes` 单独看会骗人：一个**不写测试**的 arm 会继承基线的绿套件。",
         "> 所以它旁边始终列着 `tests_added`。",
         "",
-        "| arm | 测试通过 | 新增测试 | 多对多 | mapper | 规范 | lint | 达标 | 平均 ¥ |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| 组别 | 产物 | 测试通过 | 新增测试 | 多对多 | 映射 | 规范 | Ruff | 独立验证 | 达标 | 平均费用（元） |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, agg in payload["summary"].items():
+        cost = agg["avg_cost_cny"] if agg["avg_cost_cny"] is not None else "未知"
+        checks = f"{agg['tag_api_passed']}/{agg['runs']}" if payload["meta"]["intent"] == TAG_SCENARIO else "—"
         lines.append(
-            f"| `{name}` | {agg['suite_passes']}/{agg['runs']} | {agg['avg_tests_added']} "
+            f"| `{name}` | {agg['measured']}/{agg['runs']} | {agg['suite_passes']}/{agg['runs']} "
+            f"| {agg['avg_tests_added']} "
             f"| {agg['many_to_many']}/{agg['runs']} | {agg['mappers_ok']}/{agg['runs']} "
             f"| {agg['conventions_ok']}/{agg['runs']} | {agg['lint_clean']}/{agg['runs']} "
-            f"| {agg['task_satisfied']}/{agg['runs']} | {agg['avg_cost_cny']} |"
+            f"| {checks} | {agg['task_satisfied']}/{agg['runs']} | {cost} |"
         )
     lines += [
         "",
-        "`mapper` = 产物模型的 `configure_mappers()` 能否成功（在子进程里实跑）。",
-        "`达标` 要求多对多关系存在、mapper 验证通过且测试套件通过。",
+        "映射检查会实际调用产物模型的 `configure_mappers()`。平均费用按返回的 token 用量估算。",
+        "`达标` 要求多对多关系存在、mapper 验证通过且测试套件通过。"
+        "内置 Tag 场景还要求新增测试、规范检查、Ruff 和五项独立接口与关联验证全部通过。",
         "",
         "## 明细",
         "",
@@ -203,20 +262,44 @@ def _markdown(payload: dict) -> str:
             f"conventions_ok={m['conventions_ok']} lint={m['lint']['issue_count']} "
             f"verdict={run['outcome']['final_verdict']} "
             f"sprint={run['outcome']['current_sprint']}/{run['outcome']['total_sprints']} "
-            f"writes={run['outcome']['writes_completed']} ¥{run['total_cost_cny']}"
+            f"writes={run['outcome']['writes_completed']} estimated_cost_cny={run['total_cost_cny']}"
         )
         if m["suite"]["failed_tests"]:
             lines.append(f"  - 失败用例：{', '.join(m['suite']['failed_tests'][:8])}")
+        if "tag_api" in m:
+            api = m["tag_api"]
+            lines.append(f"  - 独立验证通过 {api['passed']}/{api['expected']} 项" if api else "  - 无可验证产物")
+            if api and api["failed_tests"]:
+                lines.append("  - 独立验证未通过 " + "、".join(api["failed_tests"]))
     return "\n".join(lines) + "\n"
+
+
+def _write_results(payload: dict, out: Path) -> None:
+    """Keep the most recent completed run on disk even if a later run stops."""
+    payload["summary"] = {
+        name: _aggregate(group)
+        for name in payload["meta"]["profiles"]
+        if (group := [r for r in payload["runs"] if r["profile"] == name])
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    for target, content in (
+        (out, json.dumps(payload, ensure_ascii=False, indent=2, default=str)),
+        (out.with_suffix(".md"), _markdown(payload)),
+    ):
+        with tempfile.NamedTemporaryFile(dir=out.parent, delete=False, mode="w", encoding="utf-8") as handle:
+            tmp = Path(handle.name)
+            handle.write(content)
+        try:
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _remeasure(previous: Path, out: Path) -> int:
     """Recompute the measures for runs that already happened.
 
-    The measures are code, and code changes.  Re-running a `full` arm to apply
-    a new measure would cost ~¥2.3 for no new information; re-measuring its
-    surviving artifact costs nothing and is exactly as valid — the artifact is
-    the thing being measured.
+    The surviving result checkout lets us apply new checks without another
+    model call. Missing artifacts are reported before replacing a report.
     """
     payload = json.loads(previous.read_text(encoding="utf-8"))
     baseline = payload["baseline"]
@@ -232,6 +315,8 @@ def _remeasure(previous: Path, out: Path) -> int:
             continue
         measure = measure_codebase(codebase)
         measure["measured"] = True
+        if payload["meta"].get("intent") == TAG_SCENARIO:
+            measure["tag_api"] = measure_tag_api(codebase)
         measure["tests_added"] = measure["test_functions"] - baseline_tests
         run["measure"] = measure
         print(f"re-measured {run['profile']}#{run['run_index']}", flush=True)
@@ -240,20 +325,16 @@ def _remeasure(previous: Path, out: Path) -> int:
         print(f"ERROR: artifact gone, cannot re-measure: {missing}", file=sys.stderr)
         return 4
 
-    payload["summary"] = {
-        name: _aggregate([r for r in payload["runs"] if r["profile"] == name])
-        for name in payload["meta"]["profiles"]
-    }
     payload["meta"]["remeasured_at"] = datetime.now(UTC).isoformat()
-
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-    out.with_suffix(".md").write_text(_markdown(payload), encoding="utf-8")
+    _write_results(payload, out)
     print(f"written {out} and {out.with_suffix('.md')}")
     return 0
 
 
 async def _main(args: argparse.Namespace) -> int:
+    if Path(args.out).suffix.lower() != ".json":
+        print("Use a .json output path so the summary cannot overwrite the data.", file=sys.stderr)
+        return 2
     if args.remeasure:
         return _remeasure(Path(args.remeasure), Path(args.out))
 
@@ -266,7 +347,10 @@ async def _main(args: argparse.Namespace) -> int:
         print(f"ERROR: fixture not found: {fixture}", file=sys.stderr)
         return 2
 
-    profile_names = args.profiles.split(",") if args.profiles else [p.name for p in PROFILES]
+    profile_names = [p.strip() for p in args.profiles.split(",")] if args.profiles else [p.name for p in PROFILES]
+    if len(set(profile_names)) != len(profile_names):
+        print("Duplicate experiment profile. Use --runs for repetitions.", file=sys.stderr)
+        return 2
     for name in profile_names:
         resolve_profile(name)  # 未知 arm 直接报错，不要静默变成别的 arm
 
@@ -275,6 +359,10 @@ async def _main(args: argparse.Namespace) -> int:
 
     workdir = Path(args.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
+    if args.pre_tag:
+        fixture = copy_fixture(fixture, workdir.resolve() / f"baseline-{uuid.uuid4().hex}", pre_tag=True)
+        if args.intent == DEFAULT_INTENT:
+            args.intent = TAG_SCENARIO
 
     print("=== 基线（fixture 未改动）===", flush=True)
     baseline = measure_baseline(str(fixture))
@@ -289,20 +377,14 @@ async def _main(args: argparse.Namespace) -> int:
 
     baseline_tests = baseline["test_functions"]
     runs: list[dict] = []
-    for name in profile_names:
-        for index in range(args.runs):
-            runs.append(
-                await _run_one(name, index, fixture, workdir, args.intent, baseline_tests)
-            )
-
-    summary = {
-        name: _aggregate([r for r in runs if r["profile"] == name]) for name in profile_names
-    }
-
     payload = {
         "meta": {
-            "finished_at": datetime.now(UTC).isoformat(),
+            "started_at": datetime.now(UTC).isoformat(),
             "model": _model_name(),
+            "reasoning_effort": settings.DEEPSEEK_REASONING_EFFORT or "provider_default",
+            "max_iterations": settings.MAX_ITERATIONS,
+            "token_budget": settings.TOKEN_BUDGET,
+            "timeout_seconds": settings.TIMEOUT_SECONDS,
             "intent": args.intent,
             "runs_per_profile": args.runs,
             "profiles": profile_names,
@@ -310,21 +392,28 @@ async def _main(args: argparse.Namespace) -> int:
         },
         "baseline": baseline,
         "runs": runs,
-        "summary": summary,
     }
 
     out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-
+    for index in range(args.runs):
+        # Rotate the starting profile so one model does not always see a cold cache.
+        offset = index % len(profile_names)
+        for name in profile_names[offset:] + profile_names[:offset]:
+            run = await _run_one(name, index + 1, fixture, workdir, args.intent, baseline_tests)
+            runs.append(run)
+            payload["meta"]["finished_at"] = datetime.now(UTC).isoformat()
+            payload["meta"]["complete"] = len(runs) == len(profile_names) * args.runs
+            _write_results(payload, out)
+            if run["outcome"]["error_code"] in {"model_insufficient_balance", "missing_model_config"}:
+                print("Stopping the experiment. Check the model configuration and balance.", file=sys.stderr)
+                return 2
     md = out.with_suffix(".md")
-    md.write_text(_markdown(payload), encoding="utf-8")
 
     print("")
     print(f"written json = {out}")
     print(f"written md   = {md}")
-    total_cost = sum(r["total_cost_cny"] for r in runs)
-    print(f"total cost   = ¥{total_cost:.4f}")
+    total_cost = _cost_total(runs)
+    print(f"estimated cost = ¥{total_cost:.6f}" if total_cost is not None else "estimated cost unavailable")
     return 0 if any(run["measure"]["measured"] for run in runs) else 1
 
 
@@ -338,6 +427,7 @@ def _model_name() -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the C3 ablation experiment.")
     parser.add_argument("--fixture", help="干净 fixture 路径（每组每次都会复制一份）")
+    parser.add_argument("--pre-tag", action="store_true", help="从示例仓库副本中移除已有 Tag 功能，再跑实验")
     parser.add_argument("--intent", default=DEFAULT_INTENT)
     parser.add_argument("--runs", type=int, default=1, help="每个 arm 跑几次")
     parser.add_argument("--profiles", default="", help="逗号分隔，默认三个全跑")
