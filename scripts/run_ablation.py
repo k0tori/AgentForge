@@ -40,8 +40,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from src.config import has_model_credential, settings  # noqa: E402
+from src.harness.ablation.archive import save_snapshot  # noqa: E402
 from src.harness.ablation.fixture import checkout_result, copy_fixture  # noqa: E402
 from src.harness.ablation.measure import measure_baseline, measure_codebase, measure_tag_api  # noqa: E402
+from src.harness.ablation.measure import task_satisfied as _satisfied  # noqa: E402
 from src.harness.ablation.profiles import PROFILES, resolve_profile  # noqa: E402
 from src.llm.redact import sanitize_payload  # noqa: E402
 from src.workflow.graph import run_task  # noqa: E402
@@ -93,6 +95,8 @@ async def _run_one(
     elapsed = time.monotonic() - start
     branch = state.get("result_branch")
     artifact = None
+    archive = None
+    digest = None
     # A late commit may still be inspectable. An execution error cannot be
     # scored as a delivered artifact even if a residual ref is present.
     if branch and not state.get("residual_branch") and (
@@ -103,6 +107,8 @@ async def _run_one(
         measure["tests_added"] = measure["test_functions"] - baseline_tests
         if intent == TAG_SCENARIO:
             measure["tag_api"] = measure_tag_api(str(artifact))
+            archive = run_dir / "result.zip"
+            digest = save_snapshot(artifact, archive)
     else:
         # Do not run the unchanged baseline and attribute its passes to a failed arm.
         measure = {
@@ -125,6 +131,8 @@ async def _run_one(
         "task_id": task_id,
         # Keep the result checkout so the measures can be recomputed for free.
         "codebase": str(artifact) if artifact else None,
+        "archive": str(archive) if archive else None,
+        "sha256": digest,
         "duration_seconds": round(elapsed, 3),
         "outcome": {
             "result_branch": branch,
@@ -163,19 +171,6 @@ async def _run_one(
 def _cost_total(runs: list[dict]) -> float | None:
     costs = [row.get("total_cost_cny") for row in runs]
     return None if any(c is None for c in costs) else sum(costs)
-
-
-def _satisfied(measure: dict) -> bool:
-    structural = (
-        measure.get("measured", True) and measure["many_to_many"] and measure["mappers_ok"] is True
-        and measure["suite_passes"]
-    )
-    if "tag_api" not in measure:
-        return structural
-    return bool(
-        structural and measure["lint_clean"] and measure["conventions_ok"] is True
-        and measure["tests_added"] > 0 and (measure["tag_api"] or {}).get("ok")
-    )
 
 
 def _aggregate(runs: list[dict]) -> dict:

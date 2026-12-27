@@ -1,6 +1,7 @@
 """Run the paid DeepSeek smoke in a disposable Compose project.
 
     python scripts/run_live_smoke.py --check-only
+    python scripts/run_live_smoke.py --verify-archive result.zip
     python scripts/run_live_smoke.py
 
 The launcher needs Docker Compose and pydantic-settings. Only the pytest
@@ -10,6 +11,8 @@ The generated project and held-out checks execute in networkless sandboxes.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -20,6 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from src.codebase_archive import MAX_GZIP  # noqa: E402
 from src.config import has_model_credential, settings  # noqa: E402
 from src.llm.redact import sanitize_delivery  # noqa: E402
 
@@ -85,11 +89,39 @@ def _docker(*args: str, timeout: int = 180, stdin: str = "", check: bool = True)
     return output
 
 
-def run(*, check_only: bool, model_cache: Path | None = None) -> int:
-    if not check_only and not has_model_credential():
+def _replay(api: str, archives: list[Path]) -> int:
+    accepted = True
+    for path in archives:
+        with path.open("rb") as file:
+            data = file.read(MAX_GZIP + 1)
+        if len(data) > MAX_GZIP:
+            raise RuntimeError("Result archive is too large")
+        output = _docker("exec", "-i", api, "python", "-m", "src.harness.ablation.archive",
+                         stdin=base64.b64encode(data).decode("ascii"), timeout=450)
+        evidence = [line.removeprefix("ARCHIVE_CHECK ") for line in output.splitlines()
+                    if line.startswith("ARCHIVE_CHECK ")]
+        if len(evidence) != 1:
+            raise RuntimeError("Missing archive verification result")
+        result = json.loads(evidence[0])
+        if result.get("sha256") != hashlib.sha256(data).hexdigest():
+            raise RuntimeError("Archive changed during verification")
+        print(path.name, evidence[0], flush=True)
+        accepted &= result.get("accepted") is True
+    return 0 if accepted else 1
+
+
+def run(*, check_only: bool, model_cache: Path | None = None, archives: list[Path] | None = None) -> int:
+    live = not check_only and archives is None
+    if archives is not None and (not archives or any(
+        p.is_symlink() or not p.is_file() or p.suffix.lower() != ".zip" or not 0 < p.stat().st_size <= MAX_GZIP
+        for p in archives
+    )):
+        print("Specify a non-empty Note–Tag result ZIP (up to 8 MiB).", file=sys.stderr)
+        return 2
+    if live and not has_model_credential():
         print("Real-model smoke not run. DEEPSEEK_API_KEY is missing.", file=sys.stderr)
         return 2
-    if not check_only and settings.DEEPSEEK_BASE_URL.rstrip("/") != _ENDPOINT:
+    if live and settings.DEEPSEEK_BASE_URL.rstrip("/") != _ENDPOINT:
         print("This smoke requires the official DeepSeek endpoint.", file=sys.stderr)
         return 2
 
@@ -111,6 +143,8 @@ def run(*, check_only: bool, model_cache: Path | None = None) -> int:
         _docker(*compose, "build", "api", "executor", "sandbox", timeout=2400)
         _docker(*compose, "run", "-d", "--name", api, "--entrypoint", "sleep", *mounts, "api", "1800", timeout=360)
         started = True
+        if archives is not None:
+            return _replay(api, archives)
         if model_cache:
             evidence = _docker("exec", api, "python", "/app/tests/e2e/prepare_retrieval.py", timeout=240)
             if "REAL_RETRIEVAL_READY" not in evidence:
@@ -140,12 +174,14 @@ def run(*, check_only: bool, model_cache: Path | None = None) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the isolated DeepSeek smoke. Live mode consumes tokens.")
-    parser.add_argument("--check-only", action="store_true", help="Validate isolation and collect tests without a key")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-only", action="store_true", help="Validate isolation and collect tests without a key")
+    mode.add_argument("--verify-archive", nargs="+", type=Path, help="Recheck pre-Tag experiment ZIPs without a key")
     parser.add_argument("--model-cache", type=Path, help="Hugging Face hub directory for offline MiniLM retrieval")
     args = parser.parse_args()
     try:
-        return run(check_only=args.check_only, model_cache=args.model_cache)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return run(check_only=args.check_only, model_cache=args.model_cache, archives=args.verify_archive)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(sanitize_delivery(str(exc)), file=sys.stderr)
         return 1
 

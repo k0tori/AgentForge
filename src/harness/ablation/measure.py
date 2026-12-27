@@ -278,6 +278,20 @@ def measure_codebase(codebase_path: str) -> dict:
     }
 
 
+def task_satisfied(measure: dict) -> bool:
+    """Use the same objective decision for a fresh branch and a replayed snapshot."""
+    structural = (
+        measure.get("measured", True) and measure["many_to_many"] and measure["mappers_ok"] is True
+        and measure["suite_passes"]
+    )
+    if "tag_api" not in measure:
+        return structural
+    return bool(
+        structural and measure["lint_clean"] and measure["conventions_ok"] is True
+        and measure["tests_added"] > 0 and (measure["tag_api"] or {}).get("ok")
+    )
+
+
 def measure_baseline(codebase_path: str) -> dict:
     """The same measures on the untouched fixture, for comparison.
 
