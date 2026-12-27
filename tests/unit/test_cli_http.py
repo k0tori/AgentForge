@@ -286,6 +286,96 @@ def test_compose_does_not_mount_a_home_directory():
     assert "/home/" not in compose
 
 
+TASK = "11111111-1111-1111-1111-111111111111"
+OTHER = "22222222-2222-2222-2222-222222222222"
+
+
+def test_detach_query_and_resume_without_a_second_submission(monkeypatch, tmp_path):
+    calls = []
+    states = iter(["running", "running", "completed"])
+
+    def fake_open(request, timeout):
+        calls.append(request.get_method())
+        if request.full_url.endswith("/codebases"):
+            return _Response(201, b'{"codebase_path": "/app/intake"}')
+        if request.full_url.endswith("/tasks/"):
+            return _Response(202, json.dumps({"task_id": TASK, "status": "pending"}).encode())
+        assert request.full_url.endswith("/tasks/" + TASK)
+        return _Response(200, _task_body(TASK, next(states), f"agentforge/{TASK}", error=None))
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(cli, "_sleep", lambda: None)
+    repo = _repo(tmp_path / "repo")
+    submitted = cli.execute(["change", "--executor", "pge", "--codebase", str(repo), "--no-wait"])
+    assert submitted["task_id"] == TASK
+    assert calls == ["POST", "POST"]
+    assert cli.execute(["--get-task", TASK])["status"] == "running"
+    assert cli.execute(["--wait-task", TASK])["status"] == "completed"
+    assert calls == ["POST", "POST", "GET", "GET", "GET"]
+    assert _agentforge_refs(repo) == ""
+
+
+def test_retry_detaches_using_the_new_task_id(monkeypatch):
+    def fake_open(request, timeout):
+        assert request.full_url.endswith(f"/tasks/{TASK}/retry")
+        return _Response(202, json.dumps({"task_id": OTHER, "status": "pending"}).encode())
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", fake_open)
+    assert cli.execute(["--retry-task", TASK, "--no-wait"])["task_id"] == OTHER
+
+
+def test_wait_timeout_preserves_task_id_and_resume_command(monkeypatch):
+    ticks = iter([0, 0, 2])
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(cli, "_sleep", lambda: None)
+    monkeypatch.setattr(cli, "_get_task", lambda *args: {"status": "running"})
+    with pytest.raises(cli.CliError) as exc:
+        cli.execute(["--wait-task", TASK, "--wait-timeout", "1"])
+    assert exc.value.summary["task_id"] == TASK
+    assert exc.value.summary["error_code"] == "api_timeout"
+    assert f"--wait-task {TASK}" in exc.value.summary["error"]
+
+
+@pytest.mark.parametrize("failure_count", [0, 1, 2])
+def test_batch_delete_exit_code_and_per_task_failures(monkeypatch, capsys, failure_count):
+    ids = [TASK, OTHER]
+
+    def fake_open(request, timeout):
+        assert request.get_method() == "POST"
+        assert request.full_url.endswith("/tasks/batch-delete")
+        assert json.loads(request.data) == {"task_ids": [TASK, OTHER, TASK]}
+        failed = [
+            {"task_id": tid, "error_code": "not_terminal", "detail": "sk-hidden123"}
+            for tid in ids[:failure_count]
+        ]
+        return _Response(200, json.dumps({"total": 2, "deleted": ids[failure_count:], "failed": failed}).encode())
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", fake_open)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--batch-delete", TASK, OTHER, TASK])
+    assert exc.value.code == int(bool(failure_count))
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == ("deleted", "partial", "failed")[failure_count]
+    assert result["deleted"] == ids[failure_count:]
+    assert [row["task_id"] for row in result["failed"]] == ids[:failure_count]
+    assert "sk-hidden" not in str(result)
+
+
+@pytest.mark.parametrize("args", [
+    ["--get-task", TASK, "--delete-task", OTHER],
+    ["--batch-delete", "bad-id"],
+    ["--batch-delete", *([TASK] * 101)],
+    ["--no-wait", "--push"],
+    ["--no-wait", "--get-task", TASK],
+    ["--wait-task", TASK, "--wait-timeout", "0"],
+    ["change", "--delete-task", TASK],
+])
+def test_invalid_or_ambiguous_actions_do_not_send_requests(monkeypatch, args):
+    monkeypatch.setattr(cli.urllib.request, "urlopen", lambda *a, **k: pytest.fail("unexpected HTTP call"))
+    with pytest.raises((SystemExit, cli.CliError)):
+        cli.execute(args)
+
+
 class _Response:
     def __init__(self, status: int, body: bytes) -> None:
         self.status = status
