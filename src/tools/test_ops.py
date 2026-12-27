@@ -174,14 +174,20 @@ def run_lint(path: str, allowed_workspace: str | None = None) -> dict:
 
     try:
         result = _invoke("ruff", p, timeout=30)
-        issues = [line for line in result.stdout.splitlines() if line.strip()]
+        # Concise diagnostics have path:line:column, including Windows
+        # drive paths. Ruff also prints success and summary lines to stdout.
+        issues = [line for line in result.stdout.splitlines() if re.search(r":\d+:\d+:\s+\S", line)]
+        if result.returncode and not issues:
+            # A broken configuration or unavailable command is still a failure.
+            detail = (result.stderr or result.stdout).strip()
+            issues = [detail[:500] or f"Ruff failed with exit code {result.returncode}"]
         return {
             "issues": issues[:MAX_LINT_ISSUES],
             "exit_code": result.returncode,
             "issue_count": len(issues),
         }
     except subprocess.TimeoutExpired:
-        return {"issues": ["Lint timed out (30s)"], "exit_code": -1, "issue_count": 0}
+        return {"issues": ["Lint timed out (30s)"], "exit_code": -1, "issue_count": 1}
 
 
 registry.register(

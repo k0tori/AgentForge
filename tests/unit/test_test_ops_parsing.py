@@ -13,6 +13,9 @@ simply being thrown away.
 
 from __future__ import annotations
 
+import subprocess
+
+from src.tools import test_ops
 from src.tools.test_ops import _parse_failed_tests
 
 PYTEST_V_OUTPUT = """\
@@ -70,3 +73,28 @@ def test_returns_empty_when_everything_passes():
 def test_respects_the_limit():
     output = "\n".join(f"FAILED tests/a.py::test_{i}" for i in range(50))
     assert len(_parse_failed_tests(output, limit=5)) == 5
+
+
+def test_ruff_counts_only_diagnostics_and_not_its_status_lines(tmp_path, monkeypatch):
+    result = subprocess.CompletedProcess([], 0, stdout="All checks passed!\n", stderr="")
+    monkeypatch.setattr(test_ops, "_invoke", lambda *args, **kwargs: result)
+    assert test_ops.run_lint(str(tmp_path)) == {"issues": [], "issue_count": 0, "exit_code": 0}
+    result.returncode = 1
+    real = [r"C:\repo\main.py:2:3: F401 [*] unused import", "a.py:3:9: invalid-syntax: unexpected token"]
+    result.stdout = "\n".join([*real, "Found 2 errors.", "[*] 1 fixable with the --fix option."])
+    assert test_ops.run_lint(str(tmp_path)) == {"issues": real, "issue_count": 2, "exit_code": 1}
+    result.returncode = 2
+    result.stdout = ""
+    result.stderr = "Invalid configuration"
+    assert test_ops.run_lint(str(tmp_path))["issues"] == ["Invalid configuration"]
+
+
+def test_real_ruff_returns_zero_for_clean_code_and_one_for_an_unused_import(tmp_path):
+    path = tmp_path / "example.py"
+    path.write_text("value = 1\n")
+    assert test_ops.run_lint(str(tmp_path))["issue_count"] == 0
+    path.write_text("import os\n")
+    lint = test_ops.run_lint(str(tmp_path))
+    assert lint["exit_code"] == 1
+    assert lint["issue_count"] == 1
+    assert "F401" in lint["issues"][0]
