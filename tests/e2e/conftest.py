@@ -20,6 +20,7 @@ from src.config import has_model_credential
 
 E2E_DIR = Path(__file__).resolve().parent
 SKIP_REASON = "real-model smoke not run: no DEEPSEEK_API_KEY is present"
+OPT_IN_REASON = "Paid tests require an explicit -m real_model selection. Use python scripts/run_live_smoke.py"
 
 
 def smoke_skip_reason() -> str | None:
@@ -30,8 +31,10 @@ def smoke_skip_reason() -> str | None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Skip the whole directory when no credential is already present."""
+    """Ordinary pytest runs stay free even in a configured working copy."""
     reason = smoke_skip_reason()
+    if reason is None and config.getoption("markexpr").strip() != "real_model":
+        reason = OPT_IN_REASON
     if reason is None:
         return
     skip = pytest.mark.skip(reason=reason)

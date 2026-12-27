@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from src.config import has_model_credential, settings
 from src.workflow.failures import TaskFailureError
 from src.workflow.preflight import require_pge_ready
-from tests.e2e.conftest import SKIP_REASON, pytest_collection_modifyitems, smoke_skip_reason
+from tests.e2e.conftest import OPT_IN_REASON, SKIP_REASON, pytest_collection_modifyitems, smoke_skip_reason
+from tests.e2e.test_real_deepseek import _assert_workspace_discarded
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -89,5 +91,27 @@ def test_only_model_tests_are_skipped_in_a_mixed_session(monkeypatch: pytest.Mon
 def test_hook_leaves_items_untouched_when_a_credential_is_present(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "already-present")
     items = [_FakeItem("e2e/test_real_deepseek.py", real_model=True)]
-    pytest_collection_modifyitems(config=None, items=items)  # type: ignore[arg-type]
+    pytest_collection_modifyitems(config=SimpleNamespace(getoption=lambda _: "real_model"), items=items)
     assert items[0].markers == []
+
+
+@pytest.mark.parametrize("markers", ["", "integration", "not real_model or integration", "not sandbox"])
+def test_default_pytest_never_spends_an_existing_credential(monkeypatch, markers):
+    monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "configured")
+    smoke = _FakeItem("e2e/test_real_deepseek.py", real_model=True)
+    offline = _FakeItem("unit/test_state.py")
+    pytest_collection_modifyitems(SimpleNamespace(getoption=lambda _: markers), [smoke, offline])
+    assert smoke.markers[0].kwargs["reason"] == OPT_IN_REASON
+    assert not offline.markers
+
+
+def test_smoke_does_not_accept_residual_files_or_an_unrelated_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "SANDBOX_WORKSPACE_ROOT", str(tmp_path))
+    path = tmp_path / ("a" * 32)
+    _assert_workspace_discarded(path)
+    path.mkdir()
+    _assert_workspace_discarded(path)
+    (path / ".hidden").touch()
+    for invalid in (path, tmp_path / "not-an-attempt", tmp_path.parent / ("b" * 32)):
+        with pytest.raises(AssertionError):
+            _assert_workspace_discarded(invalid)
