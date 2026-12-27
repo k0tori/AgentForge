@@ -17,6 +17,11 @@ from src.tools.registry import registry
 # Truncation limits for tool output
 MAX_TEST_OUTPUT_CHARS = 3000
 MAX_LINT_ISSUES = 50
+_STATUS_LINE = re.compile(
+    r"^(?P<node>[^\r\n]+?\.py::[^\r\n]+?)[ \t]+(?P<status>PASSED|FAILED|ERROR)"
+    r"(?:[ \t]+\[\s*\d+%\])?[ \t]*\r?$", re.MULTILINE,
+)
+_SUMMARY_NODE = re.compile(r"^(?:FAILED|ERROR)[ \t]+(.+?\.py(?:::.+?)?)(?: - .*|[ \t]*\r?)$", re.MULTILINE)
 
 
 def _validate_path(path: str, allowed_workspace: str | None) -> None:
@@ -109,26 +114,8 @@ def run_tests(path: str, test_file: str | None = None, allowed_workspace: str | 
 
     try:
         result = _invoke("pytest", p, timeout=120, target=target)
-        output = result.stdout + result.stderr
-
-        # Parse pytest summary line (more robust than counting occurrences)
-        # Examples: "5 passed, 2 failed", "5 passed", "2 failed, 1 error"
-        passed = 0
-        failed = 0
-
-        # Try to parse the summary line first
-        summary_match = re.search(r'(\d+)\s+passed', output)
-        if summary_match:
-            passed = int(summary_match.group(1))
-
-        summary_match = re.search(r'(\d+)\s+failed', output)
-        if summary_match:
-            failed = int(summary_match.group(1))
-
-        # Fallback to counting if no summary found
-        if passed == 0 and failed == 0:
-            passed = output.count(" PASSED")
-            failed = output.count(" FAILED")
+        output = result.stdout + "\n" + result.stderr
+        passed, failed = _test_counts(output)
 
         return {
             "passed": passed,
@@ -151,20 +138,30 @@ def run_tests(path: str, test_file: str | None = None, allowed_workspace: str | 
         }
 
 
+def _test_counts(output: str) -> tuple[int, int]:
+    """Use the last pytest summary. Earlier assertion text can quote unrelated counts."""
+    for line in reversed(output.splitlines()):
+        summary = line.strip("= ")
+        if re.match(r"^\d+ (?:passed|failed|skipped|errors?|warnings?|xfailed|xpassed|deselected)\b", summary):
+            counts = {key: int(value) for value, key in re.findall(r"(\d+) (passed|failed)\b", summary)}
+            return counts.get("passed", 0), counts.get("failed", 0)
+    statuses = [match["status"] for match in _STATUS_LINE.finditer(output)]
+    return statuses.count("PASSED"), statuses.count("FAILED")
+
+
 def _parse_failed_tests(output: str, limit: int = 20) -> list[str]:
     """Extract failing test node ids from pytest's ``-v`` output.
 
     pytest prints them as ``FAILED path::test_name - reason`` in the short test
     summary, and ``ERROR path::test_name`` for collection/setup errors.
     """
-    found: list[str] = []
-    for match in re.finditer(r"^(?:FAILED|ERROR)\s+(\S+)", output, re.MULTILINE):
-        node_id = match.group(1)
-        if node_id not in found:
-            found.append(node_id)
-        if len(found) >= limit:
-            break
-    return found
+    # A long traceback can exhaust the sandbox output allowance before
+    # pytest reaches its summary. Its verbose progress lines still have IDs.
+    ids = dict.fromkeys(m[1].strip() for m in _SUMMARY_NODE.finditer(output))
+    for row in _STATUS_LINE.finditer(output):
+        if row["status"] in {"FAILED", "ERROR"}:
+            ids.setdefault(row["node"].strip())
+    return list(ids)[:limit]
 
 
 def run_lint(path: str, allowed_workspace: str | None = None) -> dict:

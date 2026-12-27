@@ -141,6 +141,24 @@ def test_offline_sandbox_runs_the_bundled_toy_suite(tmp_path: Path, monkeypatch)
     assert "passed" in result.stdout
 
 
+def test_long_traceback_keeps_the_summary_and_real_exit_code(tmp_path: Path, monkeypatch):
+    _require_docker()
+    _build_image()
+    monkeypatch.setattr("src.config.settings.SANDBOX_IMAGE", IMAGE)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "test_verbose.py").write_text(
+        "def test_verbose():\n    print('context' * 5000)\n    assert False\n", encoding="utf-8",
+    )
+    result = execute_in_docker(
+        ["python", "-m", "pytest", "-v", "--tb=short"], workspace=str(workspace),
+        timeout=45, attempt_id=f"verbose-{uuid.uuid4().hex[:8]}",
+    )
+    assert result.truncated and result.returncode == 1
+    assert "FAILED test_verbose.py::test_verbose" in result.stdout
+    assert "1 failed" in result.stdout
+
+
 def test_deadline_kills_the_running_container(tmp_path: Path, monkeypatch):
     """Real container. The PGE deadline must remove it, not only mark a task failed."""
     from src.harness.deadline import DeadlineExceededError, bind_deadline, reset_deadline

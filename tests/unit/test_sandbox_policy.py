@@ -1,6 +1,8 @@
 """Policy checks for the sandbox command. These do not start a container."""
 from __future__ import annotations
 
+import io
+import threading
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,8 @@ from src.harness.sandbox.policy import (
     checked_image_digest,
     checked_sandbox_tag,
 )
+from src.harness.sandbox.protocol import MAX_OUTPUT_BYTES, MAX_RESPONSE_BYTES, encode
+from src.harness.sandbox.runtime import _STREAM_CEILING, _drain, _output_text
 from src.tools.test_ops import run_tests
 
 
@@ -23,6 +27,25 @@ def _executor_id(monkeypatch):
 
 def test_default_mode_is_docker():
     assert Settings.model_fields["SANDBOX_MODE"].default == "docker"
+
+
+@pytest.mark.parametrize("data", [b"a" * 50_000, "较长的诊断信息".encode() * 3000, b"\x00" * 20_000, b"\xff" * 20_000])
+def test_command_output_tail_is_bounded_even_after_json_escaping(data):
+    truncated, overflow = threading.Event(), threading.Event()
+    tail = bytearray()
+    _drain(io.BytesIO(data + b"\n1 failed, 2 passed"), tail, MAX_OUTPUT_BYTES, truncated, overflow)
+    assert len(tail) == MAX_OUTPUT_BYTES and truncated.is_set() and not overflow.is_set()
+    output = _output_text(tail, truncated)
+    assert output.endswith("1 failed, 2 passed")
+    frame = encode({"ok": True, "exit_code": 1, "stdout": output, "stderr": output, "truncated": True})
+    assert len(frame) <= MAX_RESPONSE_BYTES + 4
+
+
+def test_unbounded_output_is_still_stopped():
+    truncated, overflow = threading.Event(), threading.Event()
+    tail = bytearray()
+    _drain(io.BytesIO(b"x" * (_STREAM_CEILING + 1)), tail, 128, truncated, overflow)
+    assert len(tail) == 128 and truncated.is_set() and overflow.is_set()
 
 
 def test_run_command_has_no_socket_or_host_secrets(monkeypatch, tmp_path: Path):

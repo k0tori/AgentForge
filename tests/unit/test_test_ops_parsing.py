@@ -75,6 +75,38 @@ def test_respects_the_limit():
     assert len(_parse_failed_tests(output, limit=5)) == 5
 
 
+def test_verbose_progress_recovers_failure_ids_when_output_stops_mid_traceback(tmp_path, monkeypatch):
+    output = (
+        "tests/test_tag.py::test_create PASSED                  [ 33%]\n"
+        "tests/test_tag.py::test_detach[red blue] FAILED        [ 66%]\n"
+        "tests/test_tag.py::test_remove FAILED                 [100%]\n"
+        + "traceback\n" * 1700
+    )
+    result = subprocess.CompletedProcess([], 1, output[:16384], "broken pipe")
+    monkeypatch.setattr(test_ops, "_invoke", lambda *a, **kw: result)
+    suite = test_ops.run_tests(str(tmp_path))
+    assert (suite["passed"], suite["failed"]) == (1, 2)
+    assert suite["failed_tests"] == [
+        "tests/test_tag.py::test_detach[red blue]", "tests/test_tag.py::test_remove",
+    ]
+
+
+def test_pytest_summary_beats_numbers_quoted_in_assertion_output():
+    output = "E   assert '999 passed' == '10 failed'\n====== 2 failed, 3 passed in 0.92s ======\n"
+    assert test_ops._test_counts(output) == (3, 2)
+    assert test_ops._test_counts("=== 3 skipped in 0.01s ===") == (0, 0)
+    assert test_ops._test_counts("text about 100 passed, 1 failed") == (0, 0)
+
+
+def test_node_ids_with_spaces_are_kept_and_deduplicated():
+    output = (
+        "tests/test_a.py::test_one[red blue] FAILED [100%]\n"
+        "FAILED tests/test_a.py::test_one[red blue] - assertion failure\n"
+        "ERROR tests/test_b.py::test_missing - db setup\n"
+    )
+    assert _parse_failed_tests(output) == ["tests/test_a.py::test_one[red blue]", "tests/test_b.py::test_missing"]
+
+
 def test_ruff_counts_only_diagnostics_and_not_its_status_lines(tmp_path, monkeypatch):
     result = subprocess.CompletedProcess([], 0, stdout="All checks passed!\n", stderr="")
     monkeypatch.setattr(test_ops, "_invoke", lambda *args, **kwargs: result)

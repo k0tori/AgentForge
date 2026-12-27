@@ -4,6 +4,7 @@ The API process does not call these Docker helpers. The executor process does.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -18,6 +19,7 @@ from pathlib import Path
 from src.harness.deadline import DeadlineExceededError, deadline_exceeded
 from src.harness.sandbox.errors import SandboxUnavailableError
 from src.harness.sandbox.policy import build_docker_run
+from src.harness.sandbox.protocol import MAX_OUTPUT_BYTES, MAX_RESPONSE_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -322,18 +324,37 @@ def image_present(image: str) -> bool:
     return bool(status.get("ok")) and bool(status.get("image_present")) and status.get("image") == image
 
 
-def _drain(pipe, chunks: list[str], limit: int, overflow: threading.Event) -> None:
+# Retain a small tail for the pytest summary, but still stop a command
+# flooding either stream. The memory bound is independent of this ceiling.
+_STREAM_CEILING = 1024 * 1024
+
+
+def _drain(pipe, tail: bytearray, limit: int, truncated: threading.Event, overflow: threading.Event) -> None:
+    seen = 0
     try:
         while True:
-            chunk = pipe.read(2048)
+            chunk = pipe.read(4096)
             if not chunk:
                 return
-            chunks.append(chunk)
-            if sum(len(item) for item in chunks) > limit:
+            seen += len(chunk)
+            tail.extend(chunk)
+            if len(tail) > limit:
+                del tail[:len(tail) - limit]
+                truncated.set()
+            if seen > _STREAM_CEILING:
                 overflow.set()
                 return
     finally:
         pipe.close()
+
+
+def _output_text(tail: bytearray, truncated: threading.Event) -> str:
+    """Keep both escaped streams inside the fixed JSON response frame."""
+    text = tail.decode("utf-8", errors="replace")
+    while len(json.dumps(text, ensure_ascii=True)) > (MAX_RESPONSE_BYTES - 256) // 2:
+        truncated.set()
+        text = text[len(text) // 2:]
+    return text
 
 
 def execute_in_docker(
@@ -343,7 +364,7 @@ def execute_in_docker(
     timeout: int,
     attempt_id: str,
     cancel_event: threading.Event | None = None,
-    max_output: int = 16_384,
+    max_output: int = MAX_OUTPUT_BYTES,
 ) -> CommandResult:
     """Run argv in a new container. Raise if Docker cannot run it. Do not fall back to the host."""
     if not local_docker_ready():
@@ -358,13 +379,15 @@ def execute_in_docker(
     name = f"agentforge-sbx-{uuid.uuid4().hex[:12]}"
     command = build_docker_run(workspace, argv, name=name, attempt_id=attempt_id, image=_pinned_image)
     logger.info("Starting sandbox container")
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    stdout_chunks: list[str] = []
-    stderr_chunks: list[str] = []
+    limit = max(0, min(max_output, MAX_OUTPUT_BYTES))
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdout_tail = bytearray()
+    stderr_tail = bytearray()
+    truncated = threading.Event()
     overflow = threading.Event()
     readers = [
-        threading.Thread(target=_drain, args=(process.stdout, stdout_chunks, max_output, overflow), daemon=True),
-        threading.Thread(target=_drain, args=(process.stderr, stderr_chunks, max_output, overflow), daemon=True),
+        threading.Thread(target=_drain, args=(stream, tail, limit, truncated, overflow), daemon=True)
+        for stream, tail in ((process.stdout, stdout_tail), (process.stderr, stderr_tail))
     ]
     for reader in readers:
         reader.start()
@@ -377,17 +400,22 @@ def execute_in_docker(
                 cancelled = True
                 process.kill()
                 break
-            if overflow.is_set() or deadline_exceeded() or time.monotonic() - started > timeout:
+            if overflow.is_set():
+                process.kill()
+                break
+            if deadline_exceeded() or time.monotonic() - started > timeout:
                 timed_out = not (cancel_event is not None and cancel_event.is_set())
                 process.kill()
                 break
             time.sleep(0.2)
+        if process.poll() is None:
+            process.wait(timeout=5)
         for reader in readers:
             reader.join(timeout=5)
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True, timeout=30, check=False)
-    stdout = "".join(stdout_chunks)[:max_output]
-    stderr = "".join(stderr_chunks)[:max_output]
+    stdout = _output_text(stdout_tail, truncated)
+    stderr = _output_text(stderr_tail, truncated)
     if cancelled:
         raise SandboxUnavailableError("Sandbox client disconnected. The container was removed.")
     if timed_out:
@@ -396,7 +424,9 @@ def execute_in_docker(
         raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
     if process.returncode == 125 or "Cannot connect to the Docker daemon" in stderr:
         raise SandboxUnavailableError("Docker failed to start the sandbox")
-    return CommandResult(process.returncode or 0, stdout, stderr, truncated=overflow.is_set())
+    if overflow.is_set():
+        return CommandResult(1, stdout, "Sandbox output exceeded the per-stream byte limit.", truncated=True)
+    return CommandResult(process.returncode or 0, stdout, stderr, truncated=truncated.is_set())
 
 
 def reap_instance_containers(instance_id: str) -> None:
