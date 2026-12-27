@@ -26,6 +26,12 @@ def read_file(path: str, allowed_workspace: str | tuple[str, ...] | None = None)
     When `allowed_workspace` is given, the resolved path must stay inside it
     (symlinks are resolved, so a link pointing outside is rejected).
     """
+    return _read_text(path, allowed_workspace)
+
+
+def _read_text(
+    path: str, allowed_workspace: str | tuple[str, ...] | None, *, offset: int = 0, size: int = -1,
+) -> str:
     _enforce_read_boundary(path, allowed_workspace)
     p = Path(path)
     if not p.exists():
@@ -33,7 +39,15 @@ def read_file(path: str, allowed_workspace: str | tuple[str, ...] | None = None)
     if not p.is_file():
         raise IsADirectoryError(f"Not a file: {path}")
     try:
-        return p.read_text(encoding="utf-8")
+        with p.open("r", encoding="utf-8") as stream:
+            # Character offsets cannot be used as UTF-8 byte positions.
+            # Discard earlier pages without retaining a copy of the file.
+            while offset:
+                skipped = stream.read(min(offset, 64 * 1024))
+                if not skipped:
+                    return ""
+                offset -= len(skipped)
+            return stream.read(size)
     except UnicodeDecodeError:
         return f"[Binary file: {path} - cannot read as text]"
 
@@ -44,11 +58,10 @@ def _read_file_page(
     """Bound model reads in characters while keeping complete reads for internal callers."""
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise ValueError("offset must be a non-negative character index")
-    content = read_file(path, allowed_workspace=allowed_workspace)
-    end = offset + READ_PAGE_CHARS
-    page = content[offset:end]
-    if end < len(content):
-        page += f"\n[File continues. Call read_file on this path with offset={end}.]"
+    content = _read_text(path, allowed_workspace, offset=offset, size=READ_PAGE_CHARS + 1)
+    page = content[:READ_PAGE_CHARS]
+    if len(content) > READ_PAGE_CHARS:
+        page += f"\n[File continues. Call read_file on this path with offset={offset + READ_PAGE_CHARS}.]"
     return page
 
 

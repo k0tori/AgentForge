@@ -72,6 +72,37 @@ async def test_read_pages_cover_unicode_source_and_enforce_the_same_boundary(tmp
         await registry.execute("read_file", path=str(path), allowed_workspace=str(tmp_path / "nested"), offset=5)
 
 
+async def test_large_file_pages_use_bounded_text_reads(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from src.tools.file_ops import READ_PAGE_CHARS
+
+    path = tmp_path / "source.py"
+    prefix = "标签📗\n" * 18000
+    path.write_bytes((prefix.replace("\n", "\r\n") + "tail").encode("utf-8"))
+    reads = []
+    original = Path.open
+
+    class Guard:
+        def __enter__(self):
+            self.stream = original(path, encoding="utf-8")
+            return self
+
+        def __exit__(self, *_):
+            self.stream.close()
+
+        def read(self, count=-1):
+            reads.append(count)
+            assert 0 < count <= 65536
+            return self.stream.read(count)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "open", lambda p, *a, **kw: Guard() if p == path else original(p, *a, **kw))
+        assert await registry.execute("read_file", path=str(path), offset=len(prefix)) == "tail"
+        assert reads[-1] == READ_PAGE_CHARS + 1
+        assert await registry.execute("read_file", path=str(path), offset=10**20) == ""
+
+
 def test_every_tool_schema_matches_its_signature():
     """No tool may advertise a type its own signature contradicts."""
     for tool in registry.get_all_tools():
